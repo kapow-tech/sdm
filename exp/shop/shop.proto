@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package shop;
+
+option go_package = "github.com/kapow-tech/sdm/exp/shop;shop";
+
+import "google/protobuf/timestamp.proto";
+import "sdmprotos/annotations.proto";
+
+// Money has neither a primary_key nor a chain_identifier_key, so sdm treats it
+// as a value type: no tables of its own. It is stored inline wherever it is
+// used — as a JSONB column when the field is PII, or as a JSON string in
+// chain_*.field_value when the field is chain-stored.
+message Money {
+  string currency = 1;
+  int64 amount_minor = 2;
+}
+
+// Customer is the plain PII-backed shape: a text primary key, several PII
+// columns on pii_customers, and a handful of chain-stored fields covering each
+// type the generator has to serialise differently.
+message Customer {
+  // Tier is chain-stored, so it round-trips through chain_customers.field_value
+  // as the enum's registered name and is mapped back by the repo.
+  enum Tier {
+    TIER_UNSPECIFIED = 0;
+    BRONZE = 1;
+    SILVER = 2;
+    GOLD = 3;
+  }
+
+  string id = 1 [(sdm.primary_key) = true];
+
+  // unique drives FetchByEmail / ExistsByEmail; hashed adds a hashed_email
+  // chain row and a hashed_email column on the view, so callers can match on
+  // the digest without reading the address itself.
+  string email = 2 [
+    (sdm.pii) = true,
+    (sdm.unique) = true,
+    (sdm.hashed) = true
+  ];
+  string full_name = 3 [(sdm.pii) = true];
+  string phone = 4 [(sdm.pii) = true];
+
+  // query_index keeps the column on pii_customers (queryable) without marking
+  // it as personal data.
+  string country = 5 [(sdm.query_index) = true];
+
+  // A PII column with a real numeric type: nullable BIGINT, so it crosses the
+  // sqlc boundary as a pgtype.Int8 rather than a plain int64.
+  int64 loyalty_points = 11 [(sdm.pii) = true];
+
+  // A PII repeated scalar: a native Postgres text[] column, not a chain row.
+  repeated string aliases = 12 [(sdm.pii) = true];
+
+  // Everything below is chain-stored: versioned per field, with history.
+  Tier tier = 6;
+  Money lifetime_value = 7;
+  repeated string tags = 8;
+  google.protobuf.Timestamp signed_up_at = 9;
+  string metadata = 10 [(sdm.json) = true];
+
+  // A chain-stored number. chain_customers.field_value is TEXT, so this
+  // round-trips through its decimal text form.
+  double discount_rate = 13;
+}
+
+// Order exercises the trickier key shape: a BIGSERIAL primary key the database
+// assigns, plus a separate chain_identifier_key (order_ref) that the chain
+// table and the upsert conflict target both key on. It also carries a foreign
+// key into Customer and a PII-stored message and timestamp.
+message Order {
+  int64 id = 1 [
+    (sdm.primary_key) = true,
+    (sdm.auto_increment) = true
+  ];
+
+  string order_ref = 2 [
+    (sdm.chain_identifier_key) = true,
+    (sdm.unique) = true
+  ];
+
+  string customer_id = 3 [(sdm.references) = "Customer.id"];
+
+  Money total = 4 [(sdm.pii) = true];
+  google.protobuf.Timestamp placed_at = 5 [(sdm.pii) = true];
+
+  // A PII repeated message: one JSONB column holding a JSON array.
+  repeated Money refunds = 8 [(sdm.pii) = true];
+
+  string status = 6;
+
+  // A chain-stored repeated message: the same JSON array, but in
+  // chain_orders.field_value and versioned.
+  repeated Money adjustments = 7;
+}
+
+// Shipment is chain-only: no primary_key and no PII fields, so there is no
+// pii_shipments table. Every field lives in chain_shipments and the view is a
+// pivot over it, keyed by tracking_id.
+message Shipment {
+  string tracking_id = 1 [(sdm.chain_identifier_key) = true];
+  string carrier = 2;
+  string order_ref = 3 [(sdm.references) = "Order.order_ref"];
+  google.protobuf.Timestamp dispatched_at = 4;
+}

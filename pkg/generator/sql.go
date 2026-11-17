@@ -35,7 +35,7 @@ func generateSQL(gen *protogen.Plugin, file *protogen.File, opts Options) {
 
 			for _, field := range msg.Fields {
 				opts := getFieldOptions(field)
-				if opts.PrimaryKey || opts.Pii || opts.QueryIndex || opts.References != "" {
+				if isPiiColumn(opts) {
 					sqlType := sqlTypeForField(field, opts)
 					g.P(fmt.Sprintf("  %s %s,", field.Desc.Name(), sqlType))
 					if opts.PrimaryKey {
@@ -303,7 +303,7 @@ func generatePiiBackedView(g *protogen.GeneratedFile, msg *protogen.Message, mod
 		opts := getFieldOptions(field)
 		colName := string(field.Desc.Name())
 
-		if opts.PrimaryKey || opts.Pii || opts.QueryIndex || opts.References != "" {
+		if isPiiColumn(opts) {
 			selects = append(selects, fmt.Sprintf("p.%s", colName))
 		} else {
 			alias := "c_" + colName
@@ -409,9 +409,12 @@ func generateChainOnlyView(g *protogen.GeneratedFile, msg *protogen.Message, mod
 			valueExpr += "::jsonb"
 		}
 
+		// Block comment, not a line comment: these selects are joined with
+		// ",\n" and a `--` comment would swallow the separating comma, so the
+		// view would not parse.
 		comment := ""
 		if opts.References != "" {
-			comment = fmt.Sprintf(" -- references %s", opts.References)
+			comment = fmt.Sprintf(" /* references %s */", opts.References)
 		}
 		selects = append(selects, fmt.Sprintf("%s AS %s%s", valueExpr, colName, comment))
 

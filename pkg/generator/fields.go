@@ -201,6 +201,26 @@ func sqlTypeForField(field *protogen.Field, opts SdmOptions) string {
 	return base
 }
 
+// isPiiColumn reports whether a field gets its own column on pii_<name>s.
+//
+// This is the one predicate that decides PII table membership, and four places
+// have to agree on it or the generated code does not match the generated
+// schema: the CREATE TABLE column list, the view's "read from p.<col> rather
+// than joining the chain" branch, the Pii struct, and the repo's Pii struct
+// literal.
+//
+// chain_identifier_key is included because the column is load-bearing: the view
+// joins the chain on p.<key>, the upsert's ON CONFLICT targets it, and the
+// strict UPDATE keys on it. query_index is included because its whole purpose
+// is to be a queryable column that is not personal data.
+func isPiiColumn(opts SdmOptions) bool {
+	return opts.PrimaryKey ||
+		opts.Pii ||
+		opts.QueryIndex ||
+		opts.ChainIdentifierKey ||
+		opts.References != ""
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Per-message introspection
 // ─────────────────────────────────────────────────────────────────────────────
@@ -237,6 +257,17 @@ func isChainOnly(msg *protogen.Message) bool {
 // closure — it matches the same logic as the chain-only chainAccept inside generateRepo.
 func chainAcceptDefault(opts SdmOptions) bool {
 	return !opts.ChainIdentifierKey
+}
+
+// isChainColumn reports whether a field's value is appended to chain_<name>s as
+// a versioned field_value. It is the complement of isPiiColumn for PII-backed
+// messages; for chain-only messages everything but the chain identifier key is
+// chained, because there is no PII table to hold the rest.
+func isChainColumn(opts SdmOptions, chainOnly bool) bool {
+	if chainOnly {
+		return !opts.ChainIdentifierKey
+	}
+	return !isPiiColumn(opts)
 }
 
 // chainKeyCols returns the columns used as the chain key for a message.

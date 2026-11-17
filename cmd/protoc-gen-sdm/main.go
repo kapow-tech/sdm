@@ -2,6 +2,8 @@ package main
 
 import (
 	"flag"
+	"fmt"
+	"os"
 
 	"github.com/kapow-tech/sdm/pkg/generator"
 	"google.golang.org/protobuf/compiler/protogen"
@@ -16,19 +18,65 @@ func main() {
 		"emit audit_pii_<name>s tables, trigger, struct, and Repo.AuditLog method")
 	chainDrafts := flags.Bool("chain-drafts", false,
 		"emit chain status (DRAFTED/CREATED/DROPPED), DraftChain/CommitChain/DropChain, Upsert/Update; skip SaveAll/SaveChain")
+	engine := flags.String("engine", generator.EngineGorm,
+		"persistence layer to generate for: gorm (default) or sqlc")
+	// Required for engine=sqlc: the plugin cannot derive the import path the way
+	// `sdm generate` does, because protoc hands it no project root to look for
+	// a go.mod in.
+	sqlcImport := flags.String("sqlc-import", "",
+		"import path of the sqlc bindings package (required with engine=sqlc)")
+	sqlcPackage := flags.String("sqlc-package", "",
+		"Go package name of the sqlc bindings (defaults to the last element of sqlc-import)")
+
 	protogen.Options{
 		ParamFunc: flags.Set,
 	}.Run(func(gen *protogen.Plugin) error {
 		gen.SupportedFeatures = uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)
+
+		switch *engine {
+		case generator.EngineGorm, generator.EngineSqlc:
+		default:
+			return fmt.Errorf("unknown engine %q: expected %q or %q",
+				*engine, generator.EngineGorm, generator.EngineSqlc)
+		}
+		if *engine == generator.EngineSqlc && *sqlcImport == "" {
+			return fmt.Errorf("engine=sqlc needs --sdm_opt=sqlc-import=<import path of the sqlc bindings>")
+		}
+
 		opts := generator.Options{
 			CreateAuditTables: *createAuditTables,
 			ChainDrafts:       *chainDrafts,
+			Engine:            *engine,
+			SqlcImport:        *sqlcImport,
+			SqlcPackage:       *sqlcPackage,
 		}
+
+		// sdm_helpers.go is emitted once per output directory (one Go package).
+		// Keyed by directory rather than emitted for the first file only: with
+		// two packages the second would otherwise go without helpers.
+		emittedHelpers := map[string]bool{}
 		for _, f := range gen.Files {
 			if !f.Generate {
 				continue
 			}
 			generator.GenerateFile(gen, f, opts)
+			dir := generator.PackageDir(f)
+			if !emittedHelpers[dir] {
+				generator.GenerateHelpers(gen, f, opts)
+				emittedHelpers[dir] = true
+			}
+		}
+
+		// sqlc compiles every query file into one Queries type, so the queries
+		// that are not per-message are emitted exactly once per run.
+		if *engine == generator.EngineSqlc {
+			generator.GenerateSqlcSharedQueries(gen)
+		}
+
+		// Unlike `sdm generate`, the plugin cannot run sqlc itself: protoc owns
+		// the output, and nothing has been written to disk when this returns.
+		if *engine == generator.EngineSqlc {
+			fmt.Fprintln(os.Stderr, "protoc-gen-sdm: run `sqlc generate` after buf/protoc to produce the bindings")
 		}
 		return nil
 	})

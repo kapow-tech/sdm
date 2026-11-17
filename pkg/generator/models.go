@@ -87,7 +87,7 @@ func generateMessageModels(g *protogen.GeneratedFile, msg *protogen.Message, gen
 		g.P("type ", modelName, "Pii struct {")
 		for _, field := range msg.Fields {
 			opts := getFieldOptions(field)
-			if !(opts.PrimaryKey || opts.Pii || opts.QueryIndex || opts.References != "") {
+			if !isPiiColumn(opts) {
 				continue
 			}
 			var goType, tag string

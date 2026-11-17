@@ -11,9 +11,20 @@
 //	sql.go        — <prefix>_sdm_schema.sql emission (DDL + views)
 //	repo.go       — <prefix>_sdm_repo.go emission (GORM repository)
 //	fields.go     — per-field / per-message introspection used by all of the above
+//
+// With Options.Engine set to EngineSqlc the model/repo pair is replaced by a
+// sqlc pipeline — the DDL in sql.go stays as-is and becomes sqlc's schema:
+//
+//	sqlc_names.go   — table / view / query identifiers shared by the two halves
+//	sqlc_fields.go  — field partitions the queries and the repo must agree on
+//	sqlc_queries.go — <prefix>_sdm_queries.sql emission (sqlc-tagged queries)
+//	sqlc_repo.go    — <prefix>_sdm_repo.go emission (repo over sqlc + pgx)
+//	sqlc_config.go  — sqlc.yaml emission
 package generator
 
 import (
+	"strings"
+
 	"google.golang.org/protobuf/compiler/protogen"
 )
 
@@ -36,15 +47,54 @@ import (
 //   - Create (PII strict INSERT) chains into DraftChain after the PII write
 //   - Fetch / FetchBy* signatures gain a trailing `drafted bool` parameter
 //   - the View struct gains a HasPendingDrafts bool field
+//
+// Engine selects which persistence layer to emit for. EngineGorm (the zero
+// value, for back-compatibility) emits the GORM model + repo pair. EngineSqlc
+// emits sqlc-tagged query SQL next to the DDL and a repo built on the bindings
+// sqlc generates from it; SqlcImport and SqlcPackage then say where those
+// bindings live so the repo can import them.
 type Options struct {
 	CreateAuditTables bool
 	ChainDrafts       bool
+	Engine            string
+	// SqlcImport is the Go import path of the sqlc bindings package, e.g.
+	// "github.com/acme/app/gen/sdmdb". Required when Engine is EngineSqlc.
+	SqlcImport string
+	// SqlcPackage is the Go package name of those bindings. Defaults to the
+	// last path element of SqlcImport when empty.
+	SqlcPackage string
+}
+
+// Supported Options.Engine values. The empty string is treated as EngineGorm.
+const (
+	EngineGorm = "gorm"
+	EngineSqlc = "sqlc"
+)
+
+// engine normalises Options.Engine, mapping the zero value to EngineGorm.
+func (o Options) engine() string {
+	if o.Engine == "" {
+		return EngineGorm
+	}
+	return o.Engine
+}
+
+// sqlcPkg returns the Go package name to qualify sqlc identifiers with,
+// falling back to the final element of the import path.
+func (o Options) sqlcPkg() string {
+	if o.SqlcPackage != "" {
+		return o.SqlcPackage
+	}
+	if i := strings.LastIndex(o.SqlcImport, "/"); i >= 0 {
+		return o.SqlcImport[i+1:]
+	}
+	return o.SqlcImport
 }
 
 // DefaultOptions returns the options used when callers don't supply any —
 // audit tables are emitted by default; the chain draft workflow is opt-in.
 func DefaultOptions() Options {
-	return Options{CreateAuditTables: true, ChainDrafts: false}
+	return Options{CreateAuditTables: true, ChainDrafts: false, Engine: EngineGorm}
 }
 
 // GenerateFile generates the SDM artifacts for a single proto file.
@@ -54,10 +104,21 @@ func GenerateFile(gen *protogen.Plugin, file *protogen.File, opts Options) {
 		return
 	}
 
+	// The DDL is engine-independent: the sqlc pipeline consumes the very same
+	// CREATE TABLE / CREATE VIEW statements as its schema input.
+	generateSQL(gen, file, opts)
+
+	if opts.engine() == EngineSqlc {
+		// sqlc owns the row structs (it derives them from the DDL), so no
+		// model file is emitted — only the query SQL it compiles and the repo
+		// that orchestrates calls into the result.
+		generateSqlcQueries(gen, file, opts)
+		generateSqlcRepo(gen, file, opts)
+		return
+	}
+
 	// generate Go models
 	generateModels(gen, file, opts)
-	// generate SQL schema
-	generateSQL(gen, file, opts)
 	// generate GORM repository
 	generateRepo(gen, file, opts)
 }
