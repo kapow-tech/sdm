@@ -463,9 +463,6 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		if migrationsMode == config.MigrationsModeDeclarative {
-			return fmt.Errorf("migrations mode declarative is not implemented yet")
-		}
 
 		sqlcOut := cfg.Sqlc.Out
 		if sqlcOut == "" {
@@ -532,12 +529,17 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	}
 
 	var migrationFiles []generator.MigrationFile
-	if effEngine == config.EngineSqlc && migrationsMode == config.MigrationsModePerProto {
+	var migrationSchemas []generator.ProtoSchema
+	if effEngine == config.EngineSqlc {
 		schemas, err := generator.BuildProtoSchemas(gen.Files, genOpts)
 		if err != nil {
 			return fmt.Errorf("failed to build schema model: %w", err)
 		}
-		migrationFiles = generator.RenderPerProtoMigrations(schemas)
+		if migrationsMode == config.MigrationsModePerProto {
+			migrationFiles = generator.RenderPerProtoMigrations(schemas)
+		} else {
+			migrationSchemas = schemas
+		}
 	}
 
 	response := gen.Response()
@@ -595,6 +597,22 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		}
 		for _, p := range removed {
 			fmt.Printf("Removed: %s\n", p)
+		}
+	}
+
+	if effEngine == config.EngineSqlc && migrationsMode == config.MigrationsModeDeclarative {
+		written, warnings, err := generator.WriteDeclarativeMigrations(migrationsDir, migrationSchemas)
+		if err != nil {
+			return fmt.Errorf("failed to write migrations: %w", err)
+		}
+		for _, p := range written {
+			fmt.Printf("Generated: %s\n", p)
+		}
+		if len(written) == 0 {
+			fmt.Println("No schema changes; no migration written.")
+		}
+		for _, w := range warnings {
+			fmt.Printf("warning: %s\n", w)
 		}
 	}
 
