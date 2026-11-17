@@ -601,15 +601,18 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	}
 
 	if effEngine == config.EngineSqlc && migrationsMode == config.MigrationsModeDeclarative {
-		written, warnings, err := generator.WriteDeclarativeMigrations(migrationsDir, migrationSchemas)
+		written, notes, warnings, err := generator.WriteDeclarativeMigrations(migrationsDir, migrationSchemas)
 		if err != nil {
 			return fmt.Errorf("failed to write migrations: %w", err)
 		}
 		for _, p := range written {
 			fmt.Printf("Generated: %s\n", p)
 		}
-		if len(written) == 0 {
+		if len(written) == 0 && len(notes) == 0 {
 			fmt.Println("No schema changes; no migration written.")
+		}
+		for _, n := range notes {
+			fmt.Printf("note: %s\n", n)
 		}
 		for _, w := range warnings {
 			fmt.Printf("warning: %s\n", w)

@@ -1207,9 +1207,10 @@ sdm-owned files on disk. Files sdm does not own are ignored and never touched.
 
 - **Exact match: adopted.** sdm writes `sdm.migrations.state.json` with the
   current schema model and the highest owned migration number as the last
-  number. No migration files are written, and the CLI prints a note that the
-  existing per-proto migrations were adopted as the baseline. The next run is
-  a no-op; a later schema change gets the next number (highest + 1).
+  number. No migration files are written, and the CLI prints a `note:` line
+  saying the existing per-proto migrations were adopted as the baseline. It
+  is a note, not a warning, and `No schema changes` is not printed. The next
+  run is a no-op; a later schema change gets the next number (highest + 1).
 - **Any difference: error, nothing written.** A missing, extra or edited owned
   file makes sdm fail with an error that lists the missing, extra and
   different files. The error message explains the fix and points to these
@@ -1219,8 +1220,10 @@ sdm-owned files on disk. Files sdm does not own are ignored and never touched.
 Because sdm only writes SQL, destructive changes (dropping a column or table,
 changing a column type or primary key, turning chain-drafts off) are still
 emitted. Each carries a `WARNING:` comment in the migration and a
-`warning: ...` line on the CLI. Down restores the schema only, not data removed
-by Up — review the file before you apply it.
+`warning: ...` line on the CLI. `warning:` lines are reserved for these
+destructive changes; informational messages such as adoption use `note:`. Down
+restores the schema only, not data removed by Up — review the file before you
+apply it.
 
 `schema/<name>_sdm_schema.sql` is still written in both modes as a readable
 current-state reference; sqlc does not read it.

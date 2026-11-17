@@ -79,12 +79,12 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 	base := declSchemas(t, fixtureSources(), true, false)
 
 	// First run: baseline + state.
-	written, warns, err := WriteDeclarativeMigrations(dir, base)
+	written, notes, warns, err := WriteDeclarativeMigrations(dir, base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(written) != 3 || len(warns) != 0 {
-		t.Fatalf("baseline written %v warnings %v", written, warns)
+	if len(written) != 3 || len(warns) != 0 || len(notes) != 0 {
+		t.Fatalf("baseline written %v notes %v warnings %v", written, notes, warns)
 	}
 	statePath := filepath.Join(dir, MigrationsStateFile)
 	if _, err := os.Stat(statePath); err != nil {
@@ -122,12 +122,12 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 	before, beforeTimes := snapshot()
 
 	// Second identical run: nothing written, nothing touched.
-	written, _, err = WriteDeclarativeMigrations(dir, base)
+	written, notes0, warns0, err := WriteDeclarativeMigrations(dir, base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(written) != 0 {
-		t.Errorf("no-op run wrote %v", written)
+	if len(written) != 0 || len(notes0) != 0 || len(warns0) != 0 {
+		t.Errorf("no-op run: written %v notes %v warnings %v", written, notes0, warns0)
 	}
 	after, afterTimes := snapshot()
 	if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(beforeTimes, afterTimes) {
@@ -136,9 +136,12 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 
 	// Added field: exactly one new file, state updated.
 	src := variantSources(t, "  int64  amount     = 6;", "  int64  amount     = 6;\n  string note = 12 [(sdm.pii) = true];")
-	written, _, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
+	written, notes, warns, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(notes) != 0 || len(warns) != 0 {
+		t.Errorf("add-column: notes %v warnings %v", notes, warns)
 	}
 	want := filepath.Join(dir, "00004_invoice_add_note.sql")
 	if !reflect.DeepEqual(written, []string{want}) {
@@ -162,6 +165,27 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 	}
 }
 
+func TestWriteDeclarativeMigrationsDestructiveWarns(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "m")
+	if _, _, _, err := WriteDeclarativeMigrations(dir, declSchemas(t, fixtureSources(), true, false)); err != nil {
+		t.Fatal(err)
+	}
+	src := variantSources(t, "  string buyer_gst  = 3 [(sdm.pii) = true, (sdm.hashed) = true];\n", "")
+	written, notes, warns, err := WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 1 {
+		t.Errorf("written = %v, want one file", written)
+	}
+	if len(notes) != 0 {
+		t.Errorf("destructive change must not produce notes, got %v", notes)
+	}
+	if len(warns) == 0 {
+		t.Errorf("expected destructive-change warnings")
+	}
+}
+
 func TestWriteDeclarativeMigrationsGuards(t *testing.T) {
 	base := declSchemas(t, fixtureSources(), true, false)
 	src := variantSources(t, "  int64  amount     = 6;", "  int64  amount     = 6;\n  string note = 12 [(sdm.pii) = true];")
@@ -169,14 +193,14 @@ func TestWriteDeclarativeMigrationsGuards(t *testing.T) {
 
 	// Planned file already on disk.
 	dir := filepath.Join(t.TempDir(), "m")
-	if _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
+	if _, _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
 		t.Fatal(err)
 	}
 	clash := filepath.Join(dir, "00004_invoice_add_note.sql")
 	if err := os.WriteFile(clash, []byte("mine\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := WriteDeclarativeMigrations(dir, next); err == nil {
+	if _, _, _, err := WriteDeclarativeMigrations(dir, next); err == nil {
 		t.Errorf("expected error for existing file")
 	}
 	if b, _ := os.ReadFile(clash); string(b) != "mine\n" {
@@ -185,14 +209,14 @@ func TestWriteDeclarativeMigrationsGuards(t *testing.T) {
 
 	// Stale state.
 	dir2 := filepath.Join(t.TempDir(), "m")
-	if _, _, err := WriteDeclarativeMigrations(dir2, base); err != nil {
+	if _, _, _, err := WriteDeclarativeMigrations(dir2, base); err != nil {
 		t.Fatal(err)
 	}
 	extra := filepath.Join(dir2, "00009_x.sql")
 	if err := os.WriteFile(extra, []byte(MigrationHeader+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := WriteDeclarativeMigrations(dir2, next)
+	_, _, _, err := WriteDeclarativeMigrations(dir2, next)
 	if err == nil || !strings.Contains(err.Error(), "out of date") {
 		t.Errorf("expected out-of-date error, got %v", err)
 	}
@@ -231,15 +255,18 @@ func TestDeclarativeAdopt(t *testing.T) {
 	dir := perProtoDir(t, base)
 	before := dirSnapshot(t, dir)
 
-	written, warns, err := WriteDeclarativeMigrations(dir, base)
+	written, notes, warns, err := WriteDeclarativeMigrations(dir, base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(written) != 0 {
 		t.Errorf("adoption wrote migrations: %v", written)
 	}
-	if len(warns) != 1 || !strings.Contains(warns[0], "adopted") {
-		t.Errorf("want one adoption note, got %v", warns)
+	if len(notes) != 1 || !strings.Contains(notes[0], "adopted") {
+		t.Errorf("want one adoption note, got %v", notes)
+	}
+	if len(warns) != 0 {
+		t.Errorf("adoption must not warn, got %v", warns)
 	}
 	st, err := LoadMigrationsState(dir)
 	if err != nil || st == nil {
@@ -260,9 +287,9 @@ func TestDeclarativeAdopt(t *testing.T) {
 
 	// Second run is a no-op.
 	state1 := after[MigrationsStateFile]
-	written, warns, err = WriteDeclarativeMigrations(dir, base)
-	if err != nil || len(written) != 0 || len(warns) != 0 {
-		t.Fatalf("second run: written=%v warns=%v err=%v", written, warns, err)
+	written, notes, warns, err = WriteDeclarativeMigrations(dir, base)
+	if err != nil || len(written) != 0 || len(notes) != 0 || len(warns) != 0 {
+		t.Fatalf("second run: written=%v notes=%v warns=%v err=%v", written, notes, warns, err)
 	}
 	if got := dirSnapshot(t, dir); !reflect.DeepEqual(got, after) || got[MigrationsStateFile] != state1 {
 		t.Errorf("second run changed the directory")
@@ -270,7 +297,7 @@ func TestDeclarativeAdopt(t *testing.T) {
 
 	// A later add-column gets highest owned + 1.
 	src := variantSources(t, "  int64  amount     = 6;", "  int64  amount     = 6;\n  string note = 12 [(sdm.pii) = true];")
-	written, _, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
+	written, _, _, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +341,7 @@ func TestDeclarativeAdoptMismatch(t *testing.T) {
 			}
 			c.mutate(t, dir, names)
 			before := dirSnapshot(t, dir)
-			written, _, err := WriteDeclarativeMigrations(dir, base)
+			written, _, _, err := WriteDeclarativeMigrations(dir, base)
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -345,7 +372,7 @@ func TestDeclarativeAdoptIgnoresNonSdmFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
+	if _, _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
 		t.Fatal(err)
 	}
 	after := dirSnapshot(t, dir)
