@@ -187,6 +187,15 @@ sdm: "%s"
 #   # Their import path. Derived from the nearest enclosing go.mod when
 #   # omitted; set it for an unusual layout (a nested module, say).
 #   import: "github.com/acme/app/gen/sdmdb"
+
+# Goose migrations written for the sqlc engine; sqlc.yaml reads them as its
+# schema. Only read when engine is "sqlc".
+# migrations:
+#   # Where the migration files go (default: <output-sql>/migrations)
+#   dir: "gen/sql/migrations"
+#   # per-proto: one migration per proto file, regenerated every run (default).
+#   # declarative: new migrations are diffed against the last generated schema.
+#   mode: "per-proto"
 `, version)
 	if err := os.WriteFile("sdm.cfg.yaml", []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write sdm.cfg.yaml: %w", err)
@@ -448,7 +457,16 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	// SQL output root because sqlc wants them separated: it loads one as the
 	// schema it type-checks against and the other as the queries to compile.
 	var sqlcOutDir string
+	var migrationsDir, migrationsMode string
 	if effEngine == config.EngineSqlc {
+		migrationsDir, migrationsMode, err = resolveMigrations(cfg, configDir, outSQL)
+		if err != nil {
+			return err
+		}
+		if migrationsMode == config.MigrationsModeDeclarative {
+			return fmt.Errorf("migrations mode declarative is not implemented yet")
+		}
+
 		sqlcOut := cfg.Sqlc.Out
 		if sqlcOut == "" {
 			if out == "" {
@@ -479,7 +497,7 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 
 		if err := generator.WriteSqlcConfig(generator.SqlcConfigParams{
 			ConfigPath: filepath.Join(configDir, "sqlc.yaml"),
-			SchemaDir:  filepath.Join(outSQL, "schema"),
+			SchemaDir:  migrationsDir,
 			QueryDir:   filepath.Join(outSQL, "query"),
 			OutDir:     sqlcOut,
 			Package:    sqlcPkg,
@@ -511,6 +529,15 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	// aren't per-message are emitted exactly once for the whole run.
 	if effEngine == config.EngineSqlc {
 		generator.GenerateSqlcSharedQueries(gen)
+	}
+
+	var migrationFiles []generator.MigrationFile
+	if effEngine == config.EngineSqlc && migrationsMode == config.MigrationsModePerProto {
+		schemas, err := generator.BuildProtoSchemas(gen.Files, genOpts)
+		if err != nil {
+			return fmt.Errorf("failed to build schema model: %w", err)
+		}
+		migrationFiles = generator.RenderPerProtoMigrations(schemas)
 	}
 
 	response := gen.Response()
@@ -556,6 +583,21 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Generated: %s\n", name)
 	}
 
+	// Migrations are written after everything else and before sqlc runs, since
+	// sqlc reads them as its schema.
+	if migrationFiles != nil {
+		written, removed, err := generator.WritePerProtoMigrations(migrationsDir, migrationFiles)
+		if err != nil {
+			return fmt.Errorf("failed to write migrations: %w", err)
+		}
+		for _, p := range written {
+			fmt.Printf("Generated: %s\n", p)
+		}
+		for _, p := range removed {
+			fmt.Printf("Removed: %s\n", p)
+		}
+	}
+
 	// Close the loop: the SQL we just wrote is sqlc's input, so run sqlc here
 	// rather than leaving the user with half a pipeline. A missing binary is a
 	// warning, not an error — the SQL and the repo are still valid output, and
@@ -570,6 +612,34 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// resolveMigrations works out the goose migrations directory and mode for the
+// sqlc engine. The directory must not be the schema or query directory, since
+// sqlc would then see duplicate definitions.
+func resolveMigrations(cfg *config.Config, configDir, outSQL string) (dir, mode string, err error) {
+	mode = cfg.MigrationsModeOrDefault()
+	switch mode {
+	case config.MigrationsModePerProto, config.MigrationsModeDeclarative:
+	default:
+		return "", "", fmt.Errorf("unknown migrations mode %q: expected %q or %q",
+			mode, config.MigrationsModePerProto, config.MigrationsModeDeclarative)
+	}
+
+	dir = cfg.Migrations.Dir
+	if dir == "" {
+		dir = filepath.Join(outSQL, "migrations")
+	} else if !filepath.IsAbs(dir) {
+		dir = filepath.Join(configDir, dir)
+	}
+	dir = filepath.Clean(dir)
+
+	for _, reserved := range []string{filepath.Join(outSQL, "schema"), filepath.Join(outSQL, "query")} {
+		if dir == filepath.Clean(reserved) {
+			return "", "", fmt.Errorf("migrations dir %s must differ from %s: sqlc would see duplicate definitions", dir, reserved)
+		}
+	}
+	return dir, mode, nil
 }
 
 // runSqlcGenerate shells out to `sqlc generate` in dir, where sqlc.yaml was just
