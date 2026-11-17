@@ -1,6 +1,8 @@
 package generator
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -357,6 +359,34 @@ func TestDeclarativeAdoptMismatch(t *testing.T) {
 				t.Errorf("directory changed")
 			}
 		})
+	}
+}
+
+func TestDeclarativeUnreadableOwnedFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files regardless of mode")
+	}
+	base := declSchemas(t, fixtureSources(), true, false)
+	dir := perProtoDir(t, base)
+	files := RenderPerProtoMigrations(base)
+	p := filepath.Join(dir, files[0].Name)
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0644) })
+
+	_, _, _, err := WriteDeclarativeMigrations(dir, base)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("want fs.ErrPermission, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "failed to read migration") {
+		t.Errorf("error not wrapped as a read failure: %v", err)
+	}
+	if strings.Contains(err.Error(), "do not match") {
+		t.Errorf("I/O error reported as a mismatch: %v", err)
 	}
 }
 

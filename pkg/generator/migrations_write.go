@@ -169,34 +169,34 @@ func highestOwnedMigration(dir string) (int, error) {
 }
 
 // maxOwned returns the largest migration number in owned, or 0 if it is empty.
-func maxOwned(owned map[string]int) int {
+func maxOwned(owned map[string]ownedMigration) int {
 	highest := 0
-	for _, n := range owned {
-		if n > highest {
-			highest = n
+	for _, o := range owned {
+		if o.Number > highest {
+			highest = o.Number
 		}
 	}
 	return highest
 }
 
 // ownedMigrations maps the name of every sdm-owned migration file in dir to
-// its number.
-func ownedMigrations(dir string) (map[string]int, error) {
+// its number and content.
+func ownedMigrations(dir string) (map[string]ownedMigration, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	owned := map[string]int{}
+	owned := map[string]ownedMigration{}
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
-		n, ok, err := ownedMigrationNumber(dir, e.Name())
+		o, ok, err := ownedMigrationNumber(dir, e.Name())
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			owned[e.Name()] = n
+			owned[e.Name()] = o
 		}
 	}
 	return owned, nil
@@ -205,22 +205,19 @@ func ownedMigrations(dir string) (map[string]int, error) {
 // adoptPerProtoBaseline checks that the sdm-owned migrations already in dir
 // are exactly the baseline files a first declarative run would write. It
 // returns nil when they match, otherwise an error listing the differences.
-func adoptPerProtoBaseline(dir string, owned map[string]int, baseline []MigrationFile) error {
+func adoptPerProtoBaseline(dir string, owned map[string]ownedMigration, baseline []MigrationFile) error {
 	want := make(map[string]string, len(baseline))
 	for _, f := range baseline {
 		want[f.Name] = f.Content
 	}
 	var missing, extra, differ []string
 	for name, content := range want {
-		if _, ok := owned[name]; !ok {
+		o, ok := owned[name]
+		if !ok {
 			missing = append(missing, name)
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return err
-		}
-		if string(data) != content {
+		if string(o.Content) != content {
 			differ = append(differ, name)
 		}
 	}
