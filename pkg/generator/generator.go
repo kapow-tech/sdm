@@ -8,7 +8,9 @@
 //	generator.go  — entry points (Options, DefaultOptions, GenerateFile)
 //	helpers.go    — sdm_helpers.go emission + protojson serializers
 //	models.go     — <prefix>_sdm_model.go emission (Go structs)
-//	sql.go        — <prefix>_sdm_schema.sql emission (DDL + views)
+//	sql.go        — builds the DDL + views as SchemaObjects and renders <prefix>_sdm_schema.sql
+//	schema_model.go — SchemaObject / ProtoSchema model and BuildProtoSchemas (migration order)
+//	migrations.go — goose migration rendering (per-proto Up/Down) from the schema model
 //	repo.go       — <prefix>_sdm_repo.go emission (GORM repository)
 //	fields.go     — per-field / per-message introspection used by all of the above
 //
