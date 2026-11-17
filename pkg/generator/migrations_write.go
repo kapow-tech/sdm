@@ -2,6 +2,7 @@ package generator
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,7 +41,7 @@ func WritePerProtoMigrations(dir string, files []MigrationFile) (written []strin
 		if e.IsDir() || keep[name] {
 			continue
 		}
-		_, ok, err := ownedMigrationNumber(dir, name)
+		_, ok, err := readOwnedMigration(dir, name)
 		if err != nil {
 			return written, removed, err
 		}
@@ -158,8 +159,8 @@ func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, not
 	return written, nil, plan.Warnings, nil
 }
 
-// highestOwnedMigration returns the largest number among sdm-owned migration
-// files (name matches MigrationFilePattern and first line is MigrationHeader).
+// highestOwnedMigration returns the largest number among the migration files
+// in dir that readOwnedMigration reports as sdm-owned, or 0 if there are none.
 func highestOwnedMigration(dir string) (int, error) {
 	owned, err := ownedMigrations(dir)
 	if err != nil {
@@ -191,7 +192,7 @@ func ownedMigrations(dir string) (map[string]ownedMigration, error) {
 		if e.IsDir() {
 			continue
 		}
-		o, ok, err := ownedMigrationNumber(dir, e.Name())
+		o, ok, err := readOwnedMigration(dir, e.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -202,9 +203,10 @@ func ownedMigrations(dir string) (map[string]ownedMigration, error) {
 	return owned, nil
 }
 
-// adoptPerProtoBaseline checks that the sdm-owned migrations already in dir
-// are exactly the baseline files a first declarative run would write. It
-// returns nil when they match, otherwise an error listing the differences.
+// adoptPerProtoBaseline compares the owned migration contents that were
+// already read (owned) against the baseline files a first declarative run would
+// write. It does no I/O and uses dir only in the error message. It returns nil
+// when they match byte for byte, otherwise an error listing the differences.
 func adoptPerProtoBaseline(dir string, owned map[string]ownedMigration, baseline []MigrationFile) error {
 	want := make(map[string]string, len(baseline))
 	for _, f := range baseline {
@@ -242,6 +244,6 @@ func adoptPerProtoBaseline(dir string, owned map[string]ownedMigration, baseline
 			fmt.Fprintf(&b, "\n  %s: %s", g.label, strings.Join(g.names, ", "))
 		}
 	}
-	b.WriteString("\nTo fix: set migrations mode to per-proto and run sdm generate with the current protos and config so the migrations are regenerated, then switch the mode to declarative (see \"Switching from per-proto to declarative\" in the README). Nothing was written.")
-	return fmt.Errorf("%s", b.String())
+	b.WriteString("\nTo fix: (1) set migrations mode to per-proto and run sdm generate with the protos and config that match what is already deployed to the database, not the current working tree; (2) switch the mode to declarative; (3) run sdm generate again to adopt; (4) only then change the protos (see \"Switching from per-proto to declarative\" in the README). Nothing was written.")
+	return errors.New(b.String())
 }

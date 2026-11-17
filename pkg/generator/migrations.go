@@ -23,13 +23,13 @@ const migrationNumberWidth = 5
 var MigrationFilePattern = regexp.MustCompile(
 	fmt.Sprintf(`^(\d{%d})_[a-z0-9_]+\.sql$`, migrationNumberWidth))
 
-// ownedMigrationNumber reports whether dir/name is an sdm-owned migration: the
-// name matches MigrationFilePattern and the first line of the file is exactly
-// MigrationHeader (ignoring a trailing \r). If so it also returns the
-// migration number and the file content, so callers never read it again. This
-// is the only place the ownership rule lives. A read error is returned wrapped
-// as "failed to read migration <path>: %w".
-func ownedMigrationNumber(dir, name string) (ownedMigration, bool, error) {
+// readOwnedMigration reads dir/name and returns its number and content if it is
+// an sdm-owned migration: the name matches MigrationFilePattern and the first
+// line of the file is exactly MigrationHeader (ignoring a trailing \r). The
+// bool reports ownership; callers never need to read the file again. This is
+// the only place the ownership rule lives. A read error is returned wrapped as
+// "failed to read migration <path>: %w".
+func readOwnedMigration(dir, name string) (ownedMigration, bool, error) {
 	m := MigrationFilePattern.FindStringSubmatch(name)
 	if m == nil {
 		return ownedMigration{}, false, nil
