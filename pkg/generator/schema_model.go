@@ -23,42 +23,42 @@ const (
 // ColumnDef is one table column. Definition is everything after the column
 // name exactly as emitted, e.g. "TEXT NOT NULL DEFAULT ”".
 type ColumnDef struct {
-	Name       string
-	Definition string
+	Name       string `json:"name"`
+	Definition string `json:"definition"`
 }
 
 // SchemaObject is one database object the generator creates. The schema file
 // (<name>_sdm_schema.sql) is rendered from these, as are the goose migrations.
 type SchemaObject struct {
-	Kind SchemaObjectKind
+	Kind SchemaObjectKind `json:"kind"`
 	// Name is the object name, e.g. pii_users, chain_users_set_version_trigger.
-	Name string
+	Name string `json:"name"`
 	// Table is the owning table for triggers and indexes; empty otherwise.
-	Table string
+	Table string `json:"table,omitempty"`
 	// Create is the exact SQL as written to the schema file, without the
 	// trailing blank line.
-	Create string
+	Create string `json:"create"`
 	// Drop is the single statement that removes the object.
-	Drop string
+	Drop string `json:"drop"`
 	// Columns lists a table's columns in order (tables only).
-	Columns []ColumnDef
+	Columns []ColumnDef `json:"columns,omitempty"`
 	// Constraints lists a table's table-level constraints exactly as emitted,
 	// without indentation or trailing comma (tables only).
-	Constraints []string
+	Constraints []string `json:"constraints,omitempty"`
 }
 
 // ProtoSchema is the schema produced by one proto file.
 type ProtoSchema struct {
 	// Name is the migration slug: the lowercase base name of the proto file
 	// without extension, sanitised to [a-z0-9_] and made unique.
-	Name string
+	Name string `json:"name"`
 	// ProtoPath is the proto file path as compiled.
-	ProtoPath string
+	ProtoPath string `json:"proto_path"`
 	// DependsOn holds the Names of other ProtoSchemas this one references via
 	// sdm.references.
-	DependsOn []string
+	DependsOn []string `json:"depends_on,omitempty"`
 	// Objects are in create order, exactly the order of the schema file.
-	Objects []SchemaObject
+	Objects []SchemaObject `json:"objects"`
 }
 
 // BuildProtoSchema builds the schema of a single proto file. DependsOn is left
