@@ -66,13 +66,19 @@ func WritePerProtoMigrations(dir string, files []MigrationFile) (written []strin
 //     destructive-change warnings (same as DeclarativePlan.Warnings); notes is
 //     empty.
 //   - No-op (nothing changed): nothing is written; written, notes and warnings
-//     are all empty. The state file is written only when it changed.
+//     are all empty.
 //   - Adoption (no state file, and the sdm-owned files on disk match the
 //     baseline byte for byte): only the state file is written, no migrations.
 //     written and warnings are empty and notes holds one adoption message.
 //   - Conflict or mismatch (a planned file already exists, the state file's
 //     LastNumber is lower than the highest owned migration, or the owned files
 //     differ from the baseline): it returns an error and writes nothing.
+//   - I/O failure: if writing a migration or the state file fails partway,
+//     some files may already be written. The function returns those paths in
+//     written (plus warnings) together with the error.
+//
+// Outside adoption, the state file is rewritten only when its bytes change, so
+// a no-op run touches nothing.
 func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, notes, warnings []string, err error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, nil, nil, err
@@ -88,8 +94,8 @@ func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, not
 			return nil, nil, nil, err
 		}
 		if prev.LastNumber < highest {
-			return nil, nil, nil, fmt.Errorf("%s records last migration %05d but %s contains migration %05d: the state file looks out of date (restore it from version control)",
-				filepath.Join(dir, MigrationsStateFile), prev.LastNumber, dir, highest)
+			return nil, nil, nil, fmt.Errorf("%s records last migration %0*d but %s contains migration %0*d: the state file looks out of date (restore it from version control)",
+				filepath.Join(dir, MigrationsStateFile), migrationNumberWidth, prev.LastNumber, dir, migrationNumberWidth, highest)
 		}
 	}
 
@@ -107,12 +113,7 @@ func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, not
 			if err := adoptPerProtoBaseline(dir, owned, plan.Files); err != nil {
 				return nil, nil, nil, err
 			}
-			highest := 0
-			for _, n := range owned {
-				if n > highest {
-					highest = n
-				}
-			}
+			highest := maxOwned(owned)
 			plan.State.LastNumber = highest
 			data, err := plan.State.Marshal()
 			if err != nil {
@@ -164,13 +165,18 @@ func highestOwnedMigration(dir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return maxOwned(owned), nil
+}
+
+// maxOwned returns the largest migration number in owned, or 0 if it is empty.
+func maxOwned(owned map[string]int) int {
 	highest := 0
 	for _, n := range owned {
 		if n > highest {
 			highest = n
 		}
 	}
-	return highest, nil
+	return highest
 }
 
 // ownedMigrations maps the name of every sdm-owned migration file in dir to
