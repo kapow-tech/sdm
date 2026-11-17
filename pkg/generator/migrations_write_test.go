@@ -197,3 +197,165 @@ func TestWriteDeclarativeMigrationsGuards(t *testing.T) {
 		t.Errorf("expected out-of-date error, got %v", err)
 	}
 }
+
+// dirSnapshot returns name -> content for every file in dir.
+func dirSnapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[e.Name()] = string(b)
+	}
+	return out
+}
+
+// perProtoDir writes the per-proto migrations for schemas into a new dir.
+func perProtoDir(t *testing.T, schemas []ProtoSchema) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "migrations")
+	if _, _, err := WritePerProtoMigrations(dir, RenderPerProtoMigrations(schemas)); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestDeclarativeAdopt(t *testing.T) {
+	base := declSchemas(t, fixtureSources(), true, false)
+	dir := perProtoDir(t, base)
+	before := dirSnapshot(t, dir)
+
+	written, warns, err := WriteDeclarativeMigrations(dir, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 0 {
+		t.Errorf("adoption wrote migrations: %v", written)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "adopted") {
+		t.Errorf("want one adoption note, got %v", warns)
+	}
+	st, err := LoadMigrationsState(dir)
+	if err != nil || st == nil {
+		t.Fatalf("state not written: %v", err)
+	}
+	if st.LastNumber != len(before) {
+		t.Errorf("LastNumber = %d, want %d", st.LastNumber, len(before))
+	}
+	after := dirSnapshot(t, dir)
+	for name, content := range before {
+		if after[name] != content {
+			t.Errorf("%s changed", name)
+		}
+	}
+	if len(after) != len(before)+1 {
+		t.Errorf("expected only the state file to be added: %d -> %d", len(before), len(after))
+	}
+
+	// Second run is a no-op.
+	state1 := after[MigrationsStateFile]
+	written, warns, err = WriteDeclarativeMigrations(dir, base)
+	if err != nil || len(written) != 0 || len(warns) != 0 {
+		t.Fatalf("second run: written=%v warns=%v err=%v", written, warns, err)
+	}
+	if got := dirSnapshot(t, dir); !reflect.DeepEqual(got, after) || got[MigrationsStateFile] != state1 {
+		t.Errorf("second run changed the directory")
+	}
+
+	// A later add-column gets highest owned + 1.
+	src := variantSources(t, "  int64  amount     = 6;", "  int64  amount     = 6;\n  string note = 12 [(sdm.pii) = true];")
+	written, _, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(dir, MigrationFileName(len(before)+1, "invoice_add_note"))
+	if !reflect.DeepEqual(written, []string{want}) {
+		t.Errorf("written = %v, want [%s]", written, want)
+	}
+}
+
+func TestDeclarativeAdoptMismatch(t *testing.T) {
+	base := declSchemas(t, fixtureSources(), true, false)
+	cases := map[string]struct {
+		mutate func(t *testing.T, dir string, names []string)
+		want   string
+	}{
+		"edited": {func(t *testing.T, dir string, names []string) {
+			p := filepath.Join(dir, names[0])
+			b, _ := os.ReadFile(p)
+			if err := os.WriteFile(p, append(b, []byte("-- edited\n")...), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}, "different:"},
+		"missing": {func(t *testing.T, dir string, names []string) {
+			if err := os.Remove(filepath.Join(dir, names[len(names)-1])); err != nil {
+				t.Fatal(err)
+			}
+		}, "missing:"},
+		"extra": {func(t *testing.T, dir string, names []string) {
+			p := filepath.Join(dir, "00099_extra.sql")
+			if err := os.WriteFile(p, []byte(MigrationHeader+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}, "extra:"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := perProtoDir(t, base)
+			var names []string
+			for _, f := range RenderPerProtoMigrations(base) {
+				names = append(names, f.Name)
+			}
+			c.mutate(t, dir, names)
+			before := dirSnapshot(t, dir)
+			written, _, err := WriteDeclarativeMigrations(dir, base)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			for _, s := range []string{c.want, "per-proto", "declarative"} {
+				if !strings.Contains(err.Error(), s) {
+					t.Errorf("error missing %q: %v", s, err)
+				}
+			}
+			if len(written) != 0 {
+				t.Errorf("wrote %v", written)
+			}
+			if after := dirSnapshot(t, dir); !reflect.DeepEqual(before, after) {
+				t.Errorf("directory changed")
+			}
+		})
+	}
+}
+
+func TestDeclarativeAdoptIgnoresNonSdmFiles(t *testing.T) {
+	base := declSchemas(t, fixtureSources(), true, false)
+	dir := perProtoDir(t, base)
+	others := map[string]string{
+		"00050_handwritten.sql": "-- mine\nSELECT 1;\n", // pattern match, no header
+		"README.txt":            "notes\n",
+	}
+	for n, c := range others {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(c), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
+		t.Fatal(err)
+	}
+	after := dirSnapshot(t, dir)
+	for n, c := range others {
+		if after[n] != c {
+			t.Errorf("%s was touched", n)
+		}
+	}
+	st, err := LoadMigrationsState(dir)
+	if err != nil || st == nil || st.LastNumber != len(RenderPerProtoMigrations(base)) {
+		t.Errorf("state = %+v, err %v (handwritten file must not count)", st, err)
+	}
+}
