@@ -1183,14 +1183,14 @@ Choose a mode with `migrations.mode`:
   Later runs diff the current protos and config against that state: no change
   means no file ("No schema changes; no migration written."), otherwise exactly
   one new numbered migration holds the Up and matching Down for all changes.
-  Existing migration files are never rewritten or deleted (except when
-  adopting a per-proto directory; see "Switching from per-proto to
-  declarative" below); sdm refuses to run
-  if a planned file already exists, or if the state's last number is lower than
-  a migration already on disk (the state file looks out of date). Columns are
-  changed with `ALTER TABLE ADD/DROP/ALTER COLUMN`; a renamed field is a drop
-  plus an add; views and trigger functions that depend on changed tables are
-  dropped and recreated. **Commit `sdm.migrations.state.json`** with the
+  Existing migration files are never rewritten or deleted. sdm refuses to run
+  if a planned file already exists (unless it is adopting a matching per-proto
+  directory; see "Switching from per-proto to declarative" below), or if the
+  state's last number is lower than a migration already on disk (the state file
+  looks out of date). Columns are changed with
+  `ALTER TABLE ADD/DROP/ALTER COLUMN`; a renamed field is a drop plus an add;
+  views and trigger functions that depend on changed tables are dropped and
+  recreated. **Commit `sdm.migrations.state.json`** with the
   migrations: it is what the next run diffs against.
 
   Toggling `create-audit-tables` or `chain-drafts` is a schema change like any
@@ -1214,8 +1214,15 @@ sdm-owned files on disk. Files sdm does not own are ignored and never touched.
 - **Any difference: error, nothing written.** A missing, extra or edited owned
   file makes sdm fail with an error that lists the missing, extra and
   different files. The error message explains the fix and points to these
-  steps: run `sdm generate` in `per-proto` mode with the current protos and
-  config, then switch to `declarative`. No state and no files are written.
+  steps, in this order:
+  1. Set `mode: per-proto` and run `sdm generate` with the protos and config
+     that match what is already deployed to the database, not the current
+     working tree.
+  2. Switch the mode to `declarative`.
+  3. Run `sdm generate` again to adopt the migrations.
+  4. Only then change the protos.
+
+  No state and no files are written by the failed run.
 
 Because sdm only writes SQL, destructive changes (dropping a column or table,
 changing a column type or primary key, turning chain-drafts off) are still

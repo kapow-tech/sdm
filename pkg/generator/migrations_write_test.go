@@ -347,7 +347,7 @@ func TestDeclarativeAdoptMismatch(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected error")
 			}
-			for _, s := range []string{c.want, "per-proto", "declarative"} {
+			for _, s := range []string{c.want, "per-proto", "declarative", "deployed", "again"} {
 				if !strings.Contains(err.Error(), s) {
 					t.Errorf("error missing %q: %v", s, err)
 				}
