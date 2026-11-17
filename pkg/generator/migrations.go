@@ -26,25 +26,34 @@ var MigrationFilePattern = regexp.MustCompile(
 // ownedMigrationNumber reports whether dir/name is an sdm-owned migration: the
 // name matches MigrationFilePattern and the first line of the file is exactly
 // MigrationHeader (ignoring a trailing \r). If so it also returns the
-// migration number. This is the only place the ownership rule lives.
-func ownedMigrationNumber(dir, name string) (int, bool, error) {
+// migration number and the file content, so callers never read it again. This
+// is the only place the ownership rule lives. A read error is returned wrapped
+// as "failed to read migration <path>: %w".
+func ownedMigrationNumber(dir, name string) (ownedMigration, bool, error) {
 	m := MigrationFilePattern.FindStringSubmatch(name)
 	if m == nil {
-		return 0, false, nil
+		return ownedMigration{}, false, nil
 	}
-	data, err := os.ReadFile(filepath.Join(dir, name))
+	p := filepath.Join(dir, name)
+	data, err := os.ReadFile(p)
 	if err != nil {
-		return 0, false, err
+		return ownedMigration{}, false, fmt.Errorf("failed to read migration %s: %w", p, err)
 	}
 	first, _, _ := strings.Cut(string(data), "\n")
 	if strings.TrimSuffix(first, "\r") != MigrationHeader {
-		return 0, false, nil
+		return ownedMigration{}, false, nil
 	}
 	n, err := strconv.Atoi(m[1])
 	if err != nil {
-		return 0, false, err
+		return ownedMigration{}, false, fmt.Errorf("failed to parse number of migration %s: %w", p, err)
 	}
-	return n, true, nil
+	return ownedMigration{Number: n, Content: data}, true, nil
+}
+
+// ownedMigration is an sdm-owned migration file: its number and its content.
+type ownedMigration struct {
+	Number  int
+	Content []byte
 }
 
 // MigrationFile is one migration to write: a file name and its contents.
