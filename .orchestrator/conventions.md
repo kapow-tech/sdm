@@ -1,0 +1,2 @@
+- Keep the gorm engine output unchanged.
+- Run gofmt and go vet before finishing.
