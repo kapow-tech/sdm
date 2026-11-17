@@ -750,7 +750,9 @@ migrations:
   dir: "models/sql/migrations"
   # per-proto (default): one migration per proto file, regenerated every run.
   # declarative: each run diffs against the last generated schema and writes
-  # one new migration containing only the changes.
+  # one new migration containing only the changes. Switching an existing
+  # per-proto directory to declarative adopts it as the baseline if it matches
+  # the current protos exactly, otherwise sdm errors and writes nothing.
   mode: "per-proto"
 ```
 
@@ -1181,7 +1183,9 @@ Choose a mode with `migrations.mode`:
   Later runs diff the current protos and config against that state: no change
   means no file ("No schema changes; no migration written."), otherwise exactly
   one new numbered migration holds the Up and matching Down for all changes.
-  Existing migration files are never rewritten or deleted; sdm refuses to run
+  Existing migration files are never rewritten or deleted (except when
+  adopting a per-proto directory; see "Switching from per-proto to
+  declarative" below); sdm refuses to run
   if a planned file already exists, or if the state's last number is lower than
   a migration already on disk (the state file looks out of date). Columns are
   changed with `ALTER TABLE ADD/DROP/ALTER COLUMN`; a renamed field is a drop
@@ -1192,6 +1196,25 @@ Choose a mode with `migrations.mode`:
   Toggling `create-audit-tables` or `chain-drafts` is a schema change like any
   other, so in declarative mode the DDL described in the flips above is emitted
   as a new migration automatically.
+
+#### Switching from per-proto to declarative
+
+If you set `mode: declarative` on a directory that already holds per-proto
+migrations and has no `sdm.migrations.state.json`, sdm does not write a second
+baseline. It renders the declarative baseline in memory (the same files and
+names a first run would write) and compares it byte for byte with the
+sdm-owned files on disk. Files sdm does not own are ignored and never touched.
+
+- **Exact match: adopted.** sdm writes `sdm.migrations.state.json` with the
+  current schema model and the highest owned migration number as the last
+  number. No migration files are written, and the CLI prints a note that the
+  existing per-proto migrations were adopted as the baseline. The next run is
+  a no-op; a later schema change gets the next number (highest + 1).
+- **Any difference: error, nothing written.** A missing, extra or edited owned
+  file makes sdm fail with an error that lists the missing, extra and
+  different files. The error message explains the fix and points to these
+  steps: run `sdm generate` in `per-proto` mode with the current protos and
+  config, then switch to `declarative`. No state and no files are written.
 
 Because sdm only writes SQL, destructive changes (dropping a column or table,
 changing a column type or primary key, turning chain-drafts off) are still
@@ -1508,9 +1531,10 @@ so unlike `sdm generate` it cannot find your `go.mod` to derive the path:
 ```
 
 The plugin writes the per-proto goose migrations too, but it can only add files:
-stale migrations are not removed. Then run `sqlc generate` yourself. The plugin cannot: protoc owns the output, so
-nothing has reached disk by the time the plugin returns. `sdm generate` does not
-have that constraint and runs sqlc for you.
+stale migrations are not removed. Then run `sqlc generate` yourself. The
+plugin cannot run sqlc for you: protoc owns the output, so nothing has reached
+disk by the time the plugin returns. `sdm generate` does not have that
+constraint and runs sqlc for you.
 
 ## Project layout
 
