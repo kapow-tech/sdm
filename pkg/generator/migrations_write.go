@@ -58,44 +58,54 @@ func WritePerProtoMigrations(dir string, files []MigrationFile) (written []strin
 }
 
 // WriteDeclarativeMigrations plans and writes the next declarative migration
-// for current. Existing migration files are never rewritten or deleted: if a
-// planned file already exists, or the state file's LastNumber is lower than the
-// highest sdm-owned migration on disk, it returns an error and writes nothing.
-// The state file is written only when it changed, so a no-op run touches
-// nothing. Returned paths are in plan order.
-func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written []string, warnings []string, err error) {
+// for current. Existing migration files are never rewritten or deleted. The
+// outcomes are:
+//
+//   - Normal run: the new migration files and the state file are written.
+//     written lists the migration paths in plan order; warnings holds the
+//     destructive-change warnings (same as DeclarativePlan.Warnings); notes is
+//     empty.
+//   - No-op (nothing changed): nothing is written; written, notes and warnings
+//     are all empty. The state file is written only when it changed.
+//   - Adoption (no state file, and the sdm-owned files on disk match the
+//     baseline byte for byte): only the state file is written, no migrations.
+//     written and warnings are empty and notes holds one adoption message.
+//   - Conflict or mismatch (a planned file already exists, the state file's
+//     LastNumber is lower than the highest owned migration, or the owned files
+//     differ from the baseline): it returns an error and writes nothing.
+func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, notes, warnings []string, err error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	prev, err := LoadMigrationsState(dir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	if prev != nil {
 		highest, err := highestOwnedMigration(dir)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if prev.LastNumber < highest {
-			return nil, nil, fmt.Errorf("%s records last migration %05d but %s contains migration %05d: the state file looks out of date (restore it from version control)",
+			return nil, nil, nil, fmt.Errorf("%s records last migration %05d but %s contains migration %05d: the state file looks out of date (restore it from version control)",
 				filepath.Join(dir, MigrationsStateFile), prev.LastNumber, dir, highest)
 		}
 	}
 
 	plan, err := PlanDeclarativeMigrations(prev, current)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	if prev == nil {
 		owned, err := ownedMigrations(dir)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if len(owned) > 0 {
 			if err := adoptPerProtoBaseline(dir, owned, plan.Files); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			highest := 0
 			for _, n := range owned {
@@ -106,44 +116,45 @@ func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written []st
 			plan.State.LastNumber = highest
 			data, err := plan.State.Marshal()
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			statePath := filepath.Join(dir, MigrationsStateFile)
 			if err := os.WriteFile(statePath, data, 0644); err != nil {
-				return nil, nil, fmt.Errorf("failed to write %s: %w", statePath, err)
+				return nil, nil, nil, fmt.Errorf("failed to write %s: %w", statePath, err)
 			}
-			return nil, []string{fmt.Sprintf("adopted the existing per-proto migrations in %s as the declarative baseline (last migration %05d); no new migrations written", dir, highest)}, nil
+			note := fmt.Sprintf("adopted the existing per-proto migrations in %s as the declarative baseline (last migration %0*d); no new migrations written", dir, migrationNumberWidth, highest)
+			return nil, []string{note}, nil, nil
 		}
 	}
 
 	for _, f := range plan.Files {
 		p := filepath.Join(dir, f.Name)
 		if _, err := os.Lstat(p); err == nil {
-			return nil, nil, fmt.Errorf("refusing to overwrite existing migration %s: declarative mode never rewrites migrations", p)
+			return nil, nil, nil, fmt.Errorf("refusing to overwrite existing migration %s: declarative mode never rewrites migrations", p)
 		} else if !os.IsNotExist(err) {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
 	for _, f := range plan.Files {
 		p := filepath.Join(dir, f.Name)
 		if err := os.WriteFile(p, []byte(f.Content), 0644); err != nil {
-			return written, plan.Warnings, fmt.Errorf("failed to write migration %s: %w", p, err)
+			return written, nil, plan.Warnings, fmt.Errorf("failed to write migration %s: %w", p, err)
 		}
 		written = append(written, p)
 	}
 
 	data, err := plan.State.Marshal()
 	if err != nil {
-		return written, plan.Warnings, err
+		return written, nil, plan.Warnings, err
 	}
 	statePath := filepath.Join(dir, MigrationsStateFile)
 	if old, err := os.ReadFile(statePath); err != nil || !bytes.Equal(old, data) {
 		if err := os.WriteFile(statePath, data, 0644); err != nil {
-			return written, plan.Warnings, fmt.Errorf("failed to write %s: %w", statePath, err)
+			return written, nil, plan.Warnings, fmt.Errorf("failed to write %s: %w", statePath, err)
 		}
 	}
-	return written, plan.Warnings, nil
+	return written, nil, plan.Warnings, nil
 }
 
 // highestOwnedMigration returns the largest number among sdm-owned migration
