@@ -4,7 +4,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
 
+	"github.com/kapow-tech/sdm/pkg/config"
 	"github.com/kapow-tech/sdm/pkg/generator"
 	"google.golang.org/protobuf/compiler/protogen"
 	"google.golang.org/protobuf/types/pluginpb"
@@ -27,6 +29,12 @@ func main() {
 		"import path of the sqlc bindings package (required with engine=sqlc)")
 	sqlcPackage := flags.String("sqlc-package", "",
 		"Go package name of the sqlc bindings (defaults to the last element of sqlc-import)")
+	// Migrations (engine=sqlc only). The directory is relative to the plugin's
+	// output root.
+	migrationsDir := flags.String("migrations-dir", "migrations",
+		"directory for goose migrations, relative to the output root (engine=sqlc)")
+	migrationsMode := flags.String("migrations-mode", config.MigrationsModePerProto,
+		"migrations mode: per-proto (default); declarative needs `sdm generate`")
 
 	protogen.Options{
 		ParamFunc: flags.Set,
@@ -41,6 +49,15 @@ func main() {
 		}
 		if *engine == generator.EngineSqlc && *sqlcImport == "" {
 			return fmt.Errorf("engine=sqlc needs --sdm_opt=sqlc-import=<import path of the sqlc bindings>")
+		}
+
+		switch *migrationsMode {
+		case config.MigrationsModePerProto:
+		case config.MigrationsModeDeclarative:
+			return fmt.Errorf("migrations-mode=declarative needs `sdm generate`: the plugin cannot read prior state or delete files because protoc owns the output")
+		default:
+			return fmt.Errorf("unknown migrations-mode %q: expected %q",
+				*migrationsMode, config.MigrationsModePerProto)
 		}
 
 		opts := generator.Options{
@@ -71,6 +88,22 @@ func main() {
 		// that are not per-message are emitted exactly once per run.
 		if *engine == generator.EngineSqlc {
 			generator.GenerateSqlcSharedQueries(gen)
+		}
+
+		// Per-proto goose migrations. Unlike `sdm generate`, stale migrations
+		// cannot be cleaned up here: protoc owns the output and the plugin can
+		// only add files.
+		if *engine == generator.EngineSqlc {
+			schemas, err := generator.BuildProtoSchemas(generator.FilesInRequestOrder(gen), opts)
+			if err != nil {
+				return fmt.Errorf("failed to build schema model: %w", err)
+			}
+			for _, f := range generator.RenderPerProtoMigrations(schemas) {
+				gf := gen.NewGeneratedFile(path.Join(*migrationsDir, f.Name), "")
+				if _, err := gf.Write([]byte(f.Content)); err != nil {
+					return err
+				}
+			}
 		}
 
 		// Unlike `sdm generate`, the plugin cannot run sqlc itself: protoc owns

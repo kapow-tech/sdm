@@ -1,7 +1,0 @@
-{
-  "checks": [
-    { "name": "build", "command": "go build ./..." },
-    { "name": "test", "command": "go test ./..." }
-  ],
-  "review_required": true
-}

@@ -38,6 +38,34 @@ type Config struct {
 	// Sqlc configures where the sqlc bindings land. Only read when
 	// Engine == "sqlc".
 	Sqlc SqlcConfig `yaml:"sqlc"`
+	// Migrations configures the goose migrations written for the sqlc engine.
+	// Only read when Engine == "sqlc"; the gorm engine ignores it.
+	Migrations MigrationsConfig `yaml:"migrations"`
+}
+
+// MigrationsConfig describes where goose migrations are written and how they
+// are produced. Only read when Engine == "sqlc".
+type MigrationsConfig struct {
+	// Dir is the migrations directory, relative to the config file. Defaults to
+	// "<output-sql>/migrations".
+	Dir string `yaml:"dir"`
+	// Mode is "per-proto" (default) or "declarative".
+	Mode string `yaml:"mode"`
+}
+
+// Supported values for MigrationsConfig.Mode.
+const (
+	MigrationsModePerProto    = "per-proto"
+	MigrationsModeDeclarative = "declarative"
+)
+
+// MigrationsModeOrDefault returns the configured migrations mode, defaulting to
+// "per-proto" when unset.
+func (c *Config) MigrationsModeOrDefault() string {
+	if c.Migrations.Mode == "" {
+		return MigrationsModePerProto
+	}
+	return c.Migrations.Mode
 }
 
 // SqlcConfig describes the sqlc output package. SDM writes a sqlc.yaml next to
