@@ -495,7 +495,10 @@ current table(s) then:
 3. sets `N` to `EFFECTIVE`, from `N.effective_from` if it has one, else today;
 4. sets the version that was `EFFECTIVE` to `SUPERSEDED`, with `effective_to`
    where `N` starts — so the periods abut, are half-open `[from, to)`, and a
-   date is covered by exactly one version;
+   date is covered by exactly one version. The periods are dates, so two
+   versions applied on the same day leave the earlier one with an empty period
+   and `AsOf` on that day answers with the later: within a day, the version in
+   effect is the last one applied. `History` still has every one of them;
 5. requires the current row's `tx_hash` and `remark` to equal history row `N`'s.
    `Apply` copies both from it inside the database, so a row that disagrees was
    written by something else.
