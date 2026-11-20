@@ -16,4 +16,29 @@ extend google.protobuf.FieldOptions {
   string references = 50006; // FK annotation, format "MessageName.field_name" e.g. "Organisation.id"
   bool auto_increment = 50007; // generates BIGSERIAL in SQL and autoIncrement GORM tag
   bool json = 50008; // string field stored as Postgres JSONB and Go datatypes.JSON
+
+  // sql_type overrides the Postgres column type sdm would derive from the
+  // proto type, e.g. "numeric(78,0)", "date", "char(3)". Read only by the
+  // typed-versioned storage mode, where columns are real typed columns; the
+  // chain storage mode keeps every shared value in a TEXT field_value and
+  // ignores it.
+  string sql_type = 50009;
+
+  // check is a CHECK constraint expression for this column, e.g.
+  // "amount >= 0". Emitted verbatim after the column definition, so it may
+  // name only this column. Read only by the typed-versioned storage mode.
+  string check = 50010;
+
+  // field_group names the group of fields this one belongs to. It is accepted
+  // and recorded in sdm.migrations.state.json but has no effect on the
+  // generated schema yet; it exists so a later move from one open proposal
+  // per object to one per field group is a plain migration.
+  string field_group = 50011;
+}
+
+extend google.protobuf.MessageOptions {
+  // local marks an entity whose rows never leave this organisation: there is
+  // no shared tier and no chain, so the typed-versioned storage mode emits a
+  // single current table plus the history table, and tx_hash stays NULL.
+  bool local = 50100;
 }

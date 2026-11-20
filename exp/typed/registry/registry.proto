@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package registry;
+
+import "google/protobuf/timestamp.proto";
+import "sdmprotos/annotations.proto";
+
+option go_package = "github.com/kapow-tech/sdm/exp/typed/registry";
+
+// Money is a value type: no key annotation, so it gets no tables of its own
+// and is stored inline as JSONB wherever it is used.
+message Money {
+  string amount = 1;
+  string currency = 2;
+}
+
+// Organisation has shared fields only — no (sdm.pii) field — so it gets
+// organisations and organisations_history and no private tier.
+message Organisation {
+  string org_id  = 1 [(sdm.primary_key) = true];
+  string name    = 2 [(sdm.unique) = true];
+  string country = 3 [(sdm.sql_type) = "char(2)", (sdm.check) = "country = upper(country)"];
+  bool   active  = 4;
+}
+
+// Invoice has both tiers: the (sdm.pii) fields land in invoices_private and
+// everything else in invoices, with invoices_history holding both together.
+message Invoice {
+  // ApprovalStage is the application's approval ladder. It is declared here
+  // and never stored on a field, so sdm generates the Go enum and nothing at
+  // all in the database — which stage a proposal has reached is the
+  // application's business.
+  enum ApprovalStage {
+    APPROVAL_STAGE_UNSPECIFIED = 0;
+    MAKER = 1;
+    CHECKER = 2;
+    APPROVER = 3;
+  }
+
+  // Kind is stored: an enum used as a field type becomes a TEXT column
+  // holding the value's proto name.
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    GOODS = 1;
+    SERVICES = 2;
+  }
+
+  string invoice_id = 1 [(sdm.primary_key) = true];
+
+  // The private tier.
+  string seller_gst = 2 [(sdm.pii) = true, (sdm.query_index) = true];
+  string buyer_name = 3 [(sdm.pii) = true];
+
+  // The shared tier.
+  string org_id     = 4 [(sdm.references) = "Organisation.org_id", (sdm.query_index) = true];
+  string amount     = 5 [(sdm.sql_type) = "numeric(78,0)", (sdm.field_group) = "money"];
+  string currency   = 6 [(sdm.sql_type) = "char(3)", (sdm.check) = "currency = upper(currency)", (sdm.field_group) = "money"];
+  int64  line_count = 7 [(sdm.check) = "line_count >= 0"];
+  optional string note = 8;
+  bool   disputed   = 9;
+  bytes  doc_hash   = 10;
+  google.protobuf.Timestamp issued_at = 11 [(sdm.query_index) = true];
+  optional google.protobuf.Timestamp settled_at = 12;
+  repeated string tags = 13;
+  Kind   kind       = 14;
+  optional Money total = 15;
+  repeated Money lines = 16;
+  string metadata   = 17 [(sdm.json) = true];
+}
+
+// Reminder is local: (sdm.local) = true, so it gets one current table however
+// its fields are annotated, and tx_hash is never written.
+message Reminder {
+  option (sdm.local) = true;
+
+  string reminder_id = 1 [(sdm.primary_key) = true];
+  string invoice_id  = 2 [(sdm.references) = "Invoice.invoice_id", (sdm.query_index) = true];
+  string body        = 3;
+  optional int32 priority = 4;
+  google.protobuf.Timestamp due_at = 5 [(sdm.query_index) = true];
+  optional string payload = 6 [(sdm.json) = true];
+}

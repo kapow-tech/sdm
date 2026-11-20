@@ -94,6 +94,38 @@ var file_sdmprotos_annotations_proto_extTypes = []protoimpl.ExtensionInfo{
 		Tag:           "varint,50008,opt,name=json",
 		Filename:      "sdmprotos/annotations.proto",
 	},
+	{
+		ExtendedType:  (*descriptorpb.FieldOptions)(nil),
+		ExtensionType: (*string)(nil),
+		Field:         50009,
+		Name:          "sdm.sql_type",
+		Tag:           "bytes,50009,opt,name=sql_type",
+		Filename:      "sdmprotos/annotations.proto",
+	},
+	{
+		ExtendedType:  (*descriptorpb.FieldOptions)(nil),
+		ExtensionType: (*string)(nil),
+		Field:         50010,
+		Name:          "sdm.check",
+		Tag:           "bytes,50010,opt,name=check",
+		Filename:      "sdmprotos/annotations.proto",
+	},
+	{
+		ExtendedType:  (*descriptorpb.FieldOptions)(nil),
+		ExtensionType: (*string)(nil),
+		Field:         50011,
+		Name:          "sdm.field_group",
+		Tag:           "bytes,50011,opt,name=field_group",
+		Filename:      "sdmprotos/annotations.proto",
+	},
+	{
+		ExtendedType:  (*descriptorpb.MessageOptions)(nil),
+		ExtensionType: (*bool)(nil),
+		Field:         50100,
+		Name:          "sdm.local",
+		Tag:           "varint,50100,opt,name=local",
+		Filename:      "sdmprotos/annotations.proto",
+	},
 }
 
 // Extension fields to descriptorpb.FieldOptions.
@@ -116,6 +148,37 @@ var (
 	E_AutoIncrement = &file_sdmprotos_annotations_proto_extTypes[7] // generates BIGSERIAL in SQL and autoIncrement GORM tag
 	// optional bool json = 50008;
 	E_Json = &file_sdmprotos_annotations_proto_extTypes[8] // string field stored as Postgres JSONB and Go datatypes.JSON
+	// sql_type overrides the Postgres column type sdm would derive from the
+	// proto type, e.g. "numeric(78,0)", "date", "char(3)". Read only by the
+	// typed-versioned storage mode, where columns are real typed columns; the
+	// chain storage mode keeps every shared value in a TEXT field_value and
+	// ignores it.
+	//
+	// optional string sql_type = 50009;
+	E_SqlType = &file_sdmprotos_annotations_proto_extTypes[9]
+	// check is a CHECK constraint expression for this column, e.g.
+	// "amount >= 0". Emitted verbatim after the column definition, so it may
+	// name only this column. Read only by the typed-versioned storage mode.
+	//
+	// optional string check = 50010;
+	E_Check = &file_sdmprotos_annotations_proto_extTypes[10]
+	// field_group names the group of fields this one belongs to. It is accepted
+	// and recorded in sdm.migrations.state.json but has no effect on the
+	// generated schema yet; it exists so a later move from one open proposal
+	// per object to one per field group is a plain migration.
+	//
+	// optional string field_group = 50011;
+	E_FieldGroup = &file_sdmprotos_annotations_proto_extTypes[11]
+)
+
+// Extension fields to descriptorpb.MessageOptions.
+var (
+	// local marks an entity whose rows never leave this organisation: there is
+	// no shared tier and no chain, so the typed-versioned storage mode emits a
+	// single current table plus the history table, and tx_hash stays NULL.
+	//
+	// optional bool local = 50100;
+	E_Local = &file_sdmprotos_annotations_proto_extTypes[12]
 )
 
 var File_sdmprotos_annotations_proto protoreflect.FileDescriptor
@@ -135,26 +198,36 @@ const file_sdmprotos_annotations_proto_rawDesc = "" +
 	"references\x12\x1d.google.protobuf.FieldOptions\x18ֆ\x03 \x01(\tR\n" +
 	"references:F\n" +
 	"\x0eauto_increment\x12\x1d.google.protobuf.FieldOptions\x18׆\x03 \x01(\bR\rautoIncrement:3\n" +
-	"\x04json\x12\x1d.google.protobuf.FieldOptions\x18؆\x03 \x01(\bR\x04jsonB%Z#github.com/kapow-tech/sdm/sdmprotosb\x06proto3"
+	"\x04json\x12\x1d.google.protobuf.FieldOptions\x18؆\x03 \x01(\bR\x04json::\n" +
+	"\bsql_type\x12\x1d.google.protobuf.FieldOptions\x18ن\x03 \x01(\tR\asqlType:5\n" +
+	"\x05check\x12\x1d.google.protobuf.FieldOptions\x18چ\x03 \x01(\tR\x05check:@\n" +
+	"\vfield_group\x12\x1d.google.protobuf.FieldOptions\x18ۆ\x03 \x01(\tR\n" +
+	"fieldGroup:7\n" +
+	"\x05local\x12\x1f.google.protobuf.MessageOptions\x18\xb4\x87\x03 \x01(\bR\x05localB%Z#github.com/kapow-tech/sdm/sdmprotosb\x06proto3"
 
 var file_sdmprotos_annotations_proto_goTypes = []any{
-	(*descriptorpb.FieldOptions)(nil), // 0: google.protobuf.FieldOptions
+	(*descriptorpb.FieldOptions)(nil),   // 0: google.protobuf.FieldOptions
+	(*descriptorpb.MessageOptions)(nil), // 1: google.protobuf.MessageOptions
 }
 var file_sdmprotos_annotations_proto_depIdxs = []int32{
-	0, // 0: sdm.primary_key:extendee -> google.protobuf.FieldOptions
-	0, // 1: sdm.chain_identifier_key:extendee -> google.protobuf.FieldOptions
-	0, // 2: sdm.pii:extendee -> google.protobuf.FieldOptions
-	0, // 3: sdm.query_index:extendee -> google.protobuf.FieldOptions
-	0, // 4: sdm.hashed:extendee -> google.protobuf.FieldOptions
-	0, // 5: sdm.unique:extendee -> google.protobuf.FieldOptions
-	0, // 6: sdm.references:extendee -> google.protobuf.FieldOptions
-	0, // 7: sdm.auto_increment:extendee -> google.protobuf.FieldOptions
-	0, // 8: sdm.json:extendee -> google.protobuf.FieldOptions
-	9, // [9:9] is the sub-list for method output_type
-	9, // [9:9] is the sub-list for method input_type
-	9, // [9:9] is the sub-list for extension type_name
-	0, // [0:9] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0,  // 0: sdm.primary_key:extendee -> google.protobuf.FieldOptions
+	0,  // 1: sdm.chain_identifier_key:extendee -> google.protobuf.FieldOptions
+	0,  // 2: sdm.pii:extendee -> google.protobuf.FieldOptions
+	0,  // 3: sdm.query_index:extendee -> google.protobuf.FieldOptions
+	0,  // 4: sdm.hashed:extendee -> google.protobuf.FieldOptions
+	0,  // 5: sdm.unique:extendee -> google.protobuf.FieldOptions
+	0,  // 6: sdm.references:extendee -> google.protobuf.FieldOptions
+	0,  // 7: sdm.auto_increment:extendee -> google.protobuf.FieldOptions
+	0,  // 8: sdm.json:extendee -> google.protobuf.FieldOptions
+	0,  // 9: sdm.sql_type:extendee -> google.protobuf.FieldOptions
+	0,  // 10: sdm.check:extendee -> google.protobuf.FieldOptions
+	0,  // 11: sdm.field_group:extendee -> google.protobuf.FieldOptions
+	1,  // 12: sdm.local:extendee -> google.protobuf.MessageOptions
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	0,  // [0:13] is the sub-list for extension extendee
+	0,  // [0:0] is the sub-list for field type_name
 }
 
 func init() { file_sdmprotos_annotations_proto_init() }
@@ -169,7 +242,7 @@ func file_sdmprotos_annotations_proto_init() {
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sdmprotos_annotations_proto_rawDesc), len(file_sdmprotos_annotations_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   0,
-			NumExtensions: 9,
+			NumExtensions: 13,
 			NumServices:   0,
 		},
 		GoTypes:           file_sdmprotos_annotations_proto_goTypes,

@@ -35,6 +35,19 @@ type Config struct {
 	//                      repo built on the sqlc-generated pgx bindings.
 	// Empty means "gorm" so configs written before this knob keep working.
 	Engine string `yaml:"engine"`
+	// Storage selects the table layout the sqlc engine emits. Only read when
+	// Engine == "sqlc"; the gorm engine ignores it.
+	//
+	//   "chain" (default) — the historical layout: a pii_<name>s table plus a
+	//                       chain_<name>s table of per-field EAV rows, read
+	//                       back through a view.
+	//   "typed-versioned" — one typed row per object in <name>s (and
+	//                       <name>s_private for the pii tier) plus a
+	//                       <name>s_history table holding every proposal and
+	//                       version as a full typed snapshot.
+	//
+	// Empty means "chain" so configs written before this knob keep working.
+	Storage string `yaml:"storage"`
 	// Sqlc configures where the sqlc bindings land. Only read when
 	// Engine == "sqlc".
 	Sqlc SqlcConfig `yaml:"sqlc"`
@@ -101,6 +114,21 @@ const (
 	EngineGorm = "gorm"
 	EngineSqlc = "sqlc"
 )
+
+// Supported values for Config.Storage.
+const (
+	StorageChain          = "chain"
+	StorageTypedVersioned = "typed-versioned"
+)
+
+// StorageOrDefault returns the configured storage layout, defaulting to
+// "chain" when the YAML key is absent.
+func (c *Config) StorageOrDefault() string {
+	if c.Storage == "" {
+		return StorageChain
+	}
+	return c.Storage
+}
 
 // AuditTablesEnabled returns the effective value of CreateAuditTables,
 // defaulting to true when unset.

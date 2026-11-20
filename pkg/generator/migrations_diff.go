@@ -66,7 +66,17 @@ func PlanDeclarativeMigrations(prev *MigrationsState, current []ProtoSchema) (De
 		return DeclarativePlan{}, err
 	}
 	if len(p.steps) == 0 {
-		return DeclarativePlan{State: *prev}, nil
+		// Nothing to migrate, but the state still records what the generator
+		// was told, and some of that has no effect on the schema — a field
+		// group, say. Keeping the migration number and refreshing the protos
+		// writes that down without inventing a migration for it. The state
+		// file is only rewritten when its bytes change, so a run that truly
+		// changed nothing touches nothing.
+		return DeclarativePlan{State: MigrationsState{
+			Version:    MigrationsStateVersion,
+			LastNumber: prev.LastNumber,
+			Protos:     current,
+		}}, nil
 	}
 
 	var up, down []string

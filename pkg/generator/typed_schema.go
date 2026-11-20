@@ -1,0 +1,377 @@
+package generator
+
+import (
+	"fmt"
+	"strings"
+
+	"google.golang.org/protobuf/compiler/protogen"
+)
+
+// The DDL of the typed-versioned storage mode. Built as SchemaObjects, exactly
+// like the chain layout in sql.go, so the schema file, the per-proto
+// migrations and the declarative diff all read from one description of the
+// database and a new field reaches the current table and the history table in
+// the same migration.
+//
+// Every entity kind produces the same shape — current table(s), history table,
+// indexes, two trigger functions — so a migration looks the same whether the
+// entity has a private tier or not.
+
+// typedStatuses is the status set the history table's CHECK constraint
+// permits. The first four are the application's to set; the last two are the
+// database's, assigned when a version is applied.
+var typedStatuses = []string{"DRAFT", "IN_APPROVAL", "APPROVED", "REJECTED", "EFFECTIVE", "SUPERSEDED"}
+
+// typedOpenStatuses are the statuses that make a proposal open: at most one
+// version per object may be in one of them.
+var typedOpenStatuses = []string{"DRAFT", "IN_APPROVAL", "APPROVED"}
+
+// typedAppStatuses are the statuses the application may set through SetStatus.
+var typedAppStatuses = []string{"DRAFT", "IN_APPROVAL", "APPROVED", "REJECTED"}
+
+// SQLSTATEs the generated triggers raise. The repo maps each one onto a
+// sentinel error, so a caller distinguishes "not approved" from "stale"
+// without matching on a message.
+const (
+	typedErrcodeNotApproved    = "SD001" // no APPROVED history row for this version
+	typedErrcodeStale          = "SD002" // the object moved on since base_version
+	typedErrcodeReservedStatus = "SD003" // EFFECTIVE / SUPERSEDED set by the application
+	typedErrcodeFrozen         = "SD004" // snapshot edited after leaving DRAFT
+	typedErrcodeMismatch       = "SD005" // current row's tx_hash / remark differ from history
+)
+
+// sqlList renders a SQL string list for an IN predicate.
+func sqlList(vals []string) string {
+	quoted := make([]string, len(vals))
+	for i, v := range vals {
+		quoted[i] = "'" + v + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// buildTypedMessageObjects builds the DDL of one entity under the
+// typed-versioned storage mode.
+func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObject {
+	n := newTypedNames(msg)
+	pk := typedPKField(msg)
+	if pk == nil {
+		// ValidateTypedStorage reports this; emitting nothing keeps the
+		// generator from panicking when a caller skipped validation.
+		return nil
+	}
+
+	var objs []SchemaObject
+
+	// ── Current table(s) ──────────────────────────────────────────────────
+	// One row per object: the typed snapshot of the version in effect, plus
+	// which version that is and where it came from.
+	objs = append(objs, typedCurrentTable(msg, n, pk, false))
+	if n.Kind.hasPrivate() {
+		// No foreign key to the shared table on purpose: the private tier is
+		// written before the chain confirms the shared one, and has to survive
+		// a rebuild of the shared table.
+		objs = append(objs, typedCurrentTable(msg, n, pk, true))
+	}
+
+	// ── History table ─────────────────────────────────────────────────────
+	objs = append(objs, typedHistoryTable(msg, n, pk))
+
+	// ── Indexes ───────────────────────────────────────────────────────────
+	for _, field := range msg.Fields {
+		if !getFieldOptions(field).QueryIndex {
+			continue
+		}
+		table := n.Table
+		if typedIsPrivateField(n.Kind, field) {
+			table = n.Private
+		}
+		col := string(field.Desc.Name())
+		name := fmt.Sprintf("%s_%s_idx", table, col)
+		w := &sqlWriter{}
+		w.P("CREATE INDEX IF NOT EXISTS ", name, " ON ", table, " (", col, ");")
+		objs = append(objs, indexObject(name, table, w.String()))
+	}
+
+	// One open proposal per object. The repo turns the resulting unique
+	// violation into ErrOpenProposal.
+	w := &sqlWriter{}
+	w.P("CREATE UNIQUE INDEX IF NOT EXISTS ", n.OpenIndex())
+	w.P("  ON ", n.History, " (", n.PKCol, ")")
+	w.P("  WHERE status IN (", sqlList(typedOpenStatuses), ");")
+	objs = append(objs, indexObject(n.OpenIndex(), n.History, w.String()))
+
+	// Backs AsOf: the version whose effective period covers a date.
+	w = &sqlWriter{}
+	w.P("CREATE INDEX IF NOT EXISTS ", n.AsOfIndex())
+	w.P("  ON ", n.History, " (", n.PKCol, ", effective_from DESC)")
+	w.P("  WHERE status IN ('EFFECTIVE', 'SUPERSEDED');")
+	objs = append(objs, indexObject(n.AsOfIndex(), n.History, w.String()))
+
+	// ── Triggers ──────────────────────────────────────────────────────────
+	objs = append(objs, typedGuardFunction(msg, n, pk))
+	w = &sqlWriter{}
+	w.P("DROP TRIGGER IF EXISTS ", n.GuardTrigger(), " ON ", n.History, ";")
+	w.P("CREATE TRIGGER ", n.GuardTrigger())
+	w.P("BEFORE INSERT OR UPDATE ON ", n.History)
+	w.P("FOR EACH ROW EXECUTE FUNCTION ", n.GuardFn(), "();")
+	objs = append(objs, triggerObject(n.GuardTrigger(), n.History, w.String()))
+
+	objs = append(objs, typedApplyFunction(msg, n))
+	w = &sqlWriter{}
+	w.P("DROP TRIGGER IF EXISTS ", n.ApplyTrigger(), " ON ", n.Table, ";")
+	w.P("CREATE TRIGGER ", n.ApplyTrigger())
+	w.P("BEFORE INSERT OR UPDATE ON ", n.Table)
+	w.P("FOR EACH ROW EXECUTE FUNCTION ", n.ApplyFn(), "();")
+	objs = append(objs, triggerObject(n.ApplyTrigger(), n.Table, w.String()))
+
+	if n.Kind.hasPrivate() {
+		// The same function on both current tables. It is idempotent per
+		// version, so whichever table is written first does the promotion and
+		// the second one finds it done.
+		w = &sqlWriter{}
+		w.P("DROP TRIGGER IF EXISTS ", n.PrivateApplyTrigger(), " ON ", n.Private, ";")
+		w.P("CREATE TRIGGER ", n.PrivateApplyTrigger())
+		w.P("BEFORE INSERT OR UPDATE ON ", n.Private)
+		w.P("FOR EACH ROW EXECUTE FUNCTION ", n.ApplyFn(), "();")
+		objs = append(objs, triggerObject(n.PrivateApplyTrigger(), n.Private, w.String()))
+	}
+
+	return objs
+}
+
+// indexObject wraps an index's CREATE in a SchemaObject.
+func indexObject(name, table, create string) SchemaObject {
+	return SchemaObject{
+		Kind:   KindIndex,
+		Name:   name,
+		Table:  table,
+		Create: create,
+		Drop:   "DROP INDEX IF EXISTS " + name + ";",
+	}
+}
+
+// typedCurrentTable builds <name>s or <name>s_private.
+//
+// <name>s carries the version bookkeeping every caller reads with the row:
+// version (which history version this row holds), tx_hash (the transaction
+// that produced it, NULL for a local entity or a change not made on chain) and
+// remark (the remark of the version in effect). <name>s_private carries
+// version only — the rest describes the object, not the tier.
+func typedCurrentTable(msg *protogen.Message, n typedNames, pk *protogen.Field, private bool) SchemaObject {
+	cols := []ColumnDef{typedColumnDef(pk, false)}
+	fields := typedTierFields(msg, private)
+	for _, f := range fields {
+		cols = append(cols, typedColumnDef(f, false))
+	}
+	cols = append(cols, ColumnDef{"version", "INTEGER NOT NULL"})
+	table := n.Table
+	if private {
+		table = n.Private
+	} else {
+		cols = append(cols,
+			ColumnDef{"tx_hash", "BYTEA"},
+			ColumnDef{"remark", "TEXT"},
+		)
+	}
+
+	constraints := []string{fmt.Sprintf("PRIMARY KEY (%s)", n.PKCol)}
+	for _, f := range fields {
+		o := getFieldOptions(f)
+		col := string(f.Desc.Name())
+		if o.Unique {
+			constraints = append(constraints, fmt.Sprintf("UNIQUE (%s)", col))
+		}
+		if o.References != "" {
+			refTable, refCol := typedParseReference(o.References)
+			constraints = append(constraints,
+				fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s(%s)", col, refTable, refCol))
+		}
+	}
+	return tableObject(table, cols, constraints, false)
+}
+
+// typedHistoryTable builds <name>s_history: one row per version, holding the
+// full typed snapshot of both tiers plus the proposal's own bookkeeping.
+//
+// The snapshot columns keep each field's declared nullability, so a NOT NULL
+// field has to be supplied by the proposal that carries it. No uniqueness or
+// foreign-key constraints are placed on them: the table holds many versions of
+// the same object, and a rejected proposal must be storable whatever it says.
+func typedHistoryTable(msg *protogen.Message, n typedNames, pk *protogen.Field) SchemaObject {
+	cols := []ColumnDef{
+		typedColumnDef(pk, false),
+		{"version", "INTEGER NOT NULL"},
+		// NULL for the first version of an object: it was based on nothing.
+		{"base_version", "INTEGER"},
+	}
+	for _, f := range typedSnapshotFields(msg) {
+		cols = append(cols, typedColumnDef(f, false))
+	}
+	cols = append(cols,
+		ColumnDef{"status", fmt.Sprintf("TEXT NOT NULL CHECK (status IN (%s))", sqlList(typedStatuses))},
+		ColumnDef{"effective_from", "DATE"},
+		ColumnDef{"effective_to", "DATE"},
+		ColumnDef{"source", "TEXT CHECK (source IN ('USER', 'CHAIN'))"},
+		ColumnDef{"tx_hash", "BYTEA"},
+		ColumnDef{"proposed_by", "TEXT"},
+		ColumnDef{"proposed_by_org", "TEXT"},
+		ColumnDef{"proposed_at", "TIMESTAMPTZ"},
+		// Appended to by the application through SetStatus: a list of
+		// {actor, actor_org, decision, remark, at}.
+		ColumnDef{"actions", "JSONB NOT NULL DEFAULT '[]'"},
+		ColumnDef{"remark", "TEXT"},
+	)
+	return tableObject(n.History, cols,
+		[]string{fmt.Sprintf("PRIMARY KEY (%s, version)", n.PKCol)}, false)
+}
+
+// typedGuardFunction builds the BEFORE INSERT OR UPDATE trigger function on
+// the history table. It enforces the two things the application must not do:
+// set a status the database owns, and edit a snapshot that has left DRAFT.
+func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field) SchemaObject {
+	// The frozen tuple: the object's identity, what it was based on, its
+	// version, and every snapshot column. Everything else on the row —
+	// status, the effective dates, source, tx_hash, the proposer columns,
+	// actions and remark — is bookkeeping the approval flow still writes.
+	var frozen []string
+	frozen = append(frozen, n.PKCol, "version", "base_version")
+	for _, f := range typedSnapshotFields(msg) {
+		frozen = append(frozen, string(f.Desc.Name()))
+	}
+	newTuple := make([]string, len(frozen))
+	oldTuple := make([]string, len(frozen))
+	for i, c := range frozen {
+		newTuple[i] = "NEW." + c
+		oldTuple[i] = "OLD." + c
+	}
+
+	w := &sqlWriter{}
+	w.P("CREATE OR REPLACE FUNCTION ", n.GuardFn(), "()")
+	w.P("RETURNS TRIGGER AS $$")
+	w.P("BEGIN")
+	w.P("  IF TG_OP = 'INSERT' THEN")
+	w.P("    IF NEW.status IN ('EFFECTIVE', 'SUPERSEDED') THEN")
+	w.P("      RAISE EXCEPTION 'sdm: ", n.History, ".status % is set by the database when a version is applied, not by the application', NEW.status")
+	w.P("        USING ERRCODE = '", typedErrcodeReservedStatus, "';")
+	w.P("    END IF;")
+	w.P("    RETURN NEW;")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  -- ", n.ApplyFn(), " sets sdm.promoting for the duration of the")
+	w.P("  -- promotion it performs; nothing else may move a row into either of")
+	w.P("  -- the two statuses the database owns.")
+	w.P("  IF NEW.status IS DISTINCT FROM OLD.status")
+	w.P("     AND NEW.status IN ('EFFECTIVE', 'SUPERSEDED')")
+	w.P("     AND COALESCE(current_setting('sdm.promoting', true), '') <> '1' THEN")
+	w.P("    RAISE EXCEPTION 'sdm: ", n.History, ".status % is set by the database when a version is applied, not by the application', NEW.status")
+	w.P("      USING ERRCODE = '", typedErrcodeReservedStatus, "';")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  -- A draft is editable; once it is in approval or beyond, the values")
+	w.P("  -- under review are what everyone approved or rejected.")
+	w.P("  IF OLD.status <> 'DRAFT'")
+	w.P("     AND (", strings.Join(newTuple, ", "), ")")
+	w.P("         IS DISTINCT FROM")
+	w.P("         (", strings.Join(oldTuple, ", "), ") THEN")
+	w.P("    RAISE EXCEPTION 'sdm: the snapshot of ", n.History, " % version % cannot change once it leaves DRAFT', OLD.", n.PKCol, ", OLD.version")
+	w.P("      USING ERRCODE = '", typedErrcodeFrozen, "';")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  RETURN NEW;")
+	w.P("END;")
+	w.P("$$ LANGUAGE plpgsql;")
+	return functionObject(n.GuardFn(), w.String())
+}
+
+// typedApplyFunction builds the BEFORE INSERT OR UPDATE trigger function on
+// the current table(s): the half of the state machine the database owns.
+//
+// Writing a current row with version N means "N is now the version in effect".
+// The function checks that this is true and then makes it so:
+//
+//  1. history row (id, N) must exist and be APPROVED;
+//  2. the object's current version must equal N's base_version — otherwise the
+//     proposal was written against a version that has since been replaced;
+//  3. N becomes EFFECTIVE, from its own effective_from or from today;
+//  4. the version that was EFFECTIVE becomes SUPERSEDED, with effective_to set
+//     to where N starts, so the periods abut and AsOf has exactly one answer;
+//  5. on the shared table, tx_hash and remark must match history row N — Apply
+//     copies them from it, so a row that disagrees was written by hand.
+//
+// Steps 2 to 4 happen once per version even when the entity has two current
+// tables: the second write finds N already EFFECTIVE and only re-checks the
+// agreement in step 5.
+func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
+	w := &sqlWriter{}
+	w.P("CREATE OR REPLACE FUNCTION ", n.ApplyFn(), "()")
+	w.P("RETURNS TRIGGER AS $$")
+	w.P("DECLARE")
+	w.P("  h            ", n.History, ";")
+	w.P("  cur_version  INTEGER;")
+	w.P("  eff_from     DATE;")
+	w.P("BEGIN")
+	w.P("  SELECT * INTO h FROM ", n.History)
+	w.P("   WHERE ", n.PKCol, " = NEW.", n.PKCol, " AND version = NEW.version")
+	w.P("   FOR UPDATE;")
+	w.P("  IF NOT FOUND THEN")
+	w.P("    RAISE EXCEPTION 'sdm: no ", n.History, " row for % version %', NEW.", n.PKCol, ", NEW.version")
+	w.P("      USING ERRCODE = '", typedErrcodeNotApproved, "';")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  -- Apply copies these from the history row, so a disagreement means")
+	w.P("  -- the current row was written by something else.")
+	w.P("  IF TG_TABLE_NAME = '", n.Table, "' THEN")
+	w.P("    IF NEW.tx_hash IS DISTINCT FROM h.tx_hash OR NEW.remark IS DISTINCT FROM h.remark THEN")
+	w.P("      RAISE EXCEPTION 'sdm: ", n.Table, ".tx_hash and remark must match ", n.History, " % version %', NEW.", n.PKCol, ", NEW.version")
+	w.P("        USING ERRCODE = '", typedErrcodeMismatch, "';")
+	w.P("    END IF;")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  -- Already promoted: the other current table of this entity is being")
+	w.P("  -- written for the same version, in the same transaction.")
+	w.P("  IF h.status = 'EFFECTIVE' THEN")
+	w.P("    RETURN NEW;")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  IF h.status <> 'APPROVED' THEN")
+	w.P("    RAISE EXCEPTION 'sdm: ", n.History, " % version % is %, not APPROVED', NEW.", n.PKCol, ", NEW.version, h.status")
+	w.P("      USING ERRCODE = '", typedErrcodeNotApproved, "';")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  -- The current version is read from the shared table whichever table")
+	w.P("  -- is being written, and read rather than taken from OLD: an")
+	w.P("  -- INSERT ... ON CONFLICT DO UPDATE fires this trigger on its INSERT")
+	w.P("  -- pass too, where OLD does not exist although the row does.")
+	w.P("  SELECT version INTO cur_version FROM ", n.Table)
+	w.P("   WHERE ", n.PKCol, " = NEW.", n.PKCol, " FOR UPDATE;")
+	w.P("  IF cur_version IS DISTINCT FROM h.base_version THEN")
+	w.P("    RAISE EXCEPTION 'sdm: stale proposal: ", n.Table, " % is at version %, version % was based on %', NEW.", n.PKCol, ", cur_version, NEW.version, h.base_version")
+	w.P("      USING ERRCODE = '", typedErrcodeStale, "';")
+	w.P("  END IF;")
+	w.P("")
+	w.P("  eff_from := COALESCE(h.effective_from, CURRENT_DATE);")
+	w.P("")
+	w.P("  PERFORM set_config('sdm.promoting', '1', true);")
+	w.P("  UPDATE ", n.History, " SET status = 'SUPERSEDED', effective_to = eff_from")
+	w.P("   WHERE ", n.PKCol, " = NEW.", n.PKCol, " AND status = 'EFFECTIVE' AND version <> NEW.version;")
+	w.P("  UPDATE ", n.History, " SET status = 'EFFECTIVE', effective_from = eff_from")
+	w.P("   WHERE ", n.PKCol, " = NEW.", n.PKCol, " AND version = NEW.version;")
+	w.P("  PERFORM set_config('sdm.promoting', '', true);")
+	w.P("")
+	w.P("  RETURN NEW;")
+	w.P("END;")
+	w.P("$$ LANGUAGE plpgsql;")
+	return functionObject(n.ApplyFn(), w.String())
+}
+
+// typedParseReference splits a "Message.field" (sdm.references) annotation into
+// the current table and column a foreign key points at. Unlike the chain
+// layout's parseReference it targets <name>s, because the typed layout has no
+// pii_ prefix.
+func typedParseReference(ref string) (table, column string) {
+	parts := strings.SplitN(ref, ".", 2)
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return strings.ToLower(parts[0]) + "s", parts[1]
+}

@@ -15,6 +15,7 @@ func TestResolveMigrations(t *testing.T) {
 	tests := []struct {
 		name     string
 		cfg      config.Config
+		storage  string
 		wantDir  string
 		wantMode string
 		wantErr  string
@@ -37,6 +38,19 @@ func TestResolveMigrations(t *testing.T) {
 			wantMode: config.MigrationsModePerProto,
 		},
 		{
+			name:     "typed-versioned defaults to declarative",
+			storage:  config.StorageTypedVersioned,
+			wantDir:  filepath.Join(outSQL, "migrations"),
+			wantMode: config.MigrationsModeDeclarative,
+		},
+		{
+			name:     "typed-versioned keeps an explicit per-proto",
+			storage:  config.StorageTypedVersioned,
+			cfg:      config.Config{Migrations: config.MigrationsConfig{Mode: "per-proto"}},
+			wantDir:  filepath.Join(outSQL, "migrations"),
+			wantMode: config.MigrationsModePerProto,
+		},
+		{
 			name:    "unknown mode",
 			cfg:     config.Config{Migrations: config.MigrationsConfig{Mode: "bogus"}},
 			wantErr: "per-proto",
@@ -54,7 +68,11 @@ func TestResolveMigrations(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir, mode, err := resolveMigrations(&tt.cfg, cfgDir, outSQL)
+			storage := tt.storage
+			if storage == "" {
+				storage = config.StorageChain
+			}
+			dir, mode, err := resolveMigrations(&tt.cfg, cfgDir, outSQL, storage)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("err = %v, want containing %q", err, tt.wantErr)

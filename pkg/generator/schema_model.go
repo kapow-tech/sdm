@@ -47,6 +47,52 @@ type SchemaObject struct {
 	Constraints []string `json:"constraints,omitempty"`
 }
 
+// FieldState is what the generator was told about one field of one entity,
+// recorded in the migration state. Objects already say what was emitted; this
+// says what asked for it, which is the part a later migration has to reason
+// about — a type override is a decision, not a derivation, and a field group
+// has no effect on the schema yet at all.
+type FieldState struct {
+	// Name is the column name.
+	Name string `json:"name"`
+	// Tier is "shared" or "private": which current table the column is on.
+	Tier string `json:"tier"`
+	// ColumnType is the type the column was emitted with.
+	ColumnType string `json:"column_type"`
+	// SQLType is the (sdm.sql_type) override, when one was given. Empty means
+	// ColumnType was derived from the proto type.
+	SQLType string `json:"sql_type,omitempty"`
+	// Check is the (sdm.check) expression, when one was given.
+	Check string `json:"check,omitempty"`
+	// FieldGroup is the (sdm.field_group) the field was put in. Recorded and
+	// otherwise unused: the open-proposal index is per object today, and
+	// widening it to one proposal per field group is meant to be a plain
+	// migration rather than a re-derivation.
+	FieldGroup string `json:"field_group,omitempty"`
+	// Nullable is whether the column permits NULL — that is, whether the
+	// proto field was declared `optional`.
+	Nullable bool `json:"nullable,omitempty"`
+	// PrimaryKey marks the column that is the object's identity.
+	PrimaryKey bool `json:"primary_key,omitempty"`
+}
+
+// EntityState is what the generator was told about one entity. Only the
+// typed-versioned storage mode records it; the chain layout leaves it empty,
+// so a state file written by either mode reads back the same way.
+type EntityState struct {
+	// Message is the proto message name.
+	Message string `json:"message"`
+	// Kind is "shared", "shared+private" or "local".
+	Kind string `json:"kind"`
+	// Table, Private and History are the entity's tables. Private is empty
+	// for an entity without a private tier.
+	Table   string `json:"table"`
+	Private string `json:"private,omitempty"`
+	History string `json:"history"`
+	// Fields are in proto declaration order.
+	Fields []FieldState `json:"fields"`
+}
+
 // ProtoSchema is the schema produced by one proto file.
 type ProtoSchema struct {
 	// Name is the migration slug: the lowercase base name of the proto file
@@ -59,6 +105,9 @@ type ProtoSchema struct {
 	DependsOn []string `json:"depends_on,omitempty"`
 	// Objects are in create order, exactly the order of the schema file.
 	Objects []SchemaObject `json:"objects"`
+	// Entities records the per-entity decisions of the typed-versioned
+	// storage mode. Empty under the chain layout.
+	Entities []EntityState `json:"entities,omitempty"`
 }
 
 // BuildProtoSchema builds the schema of a single proto file. DependsOn is left
@@ -68,6 +117,7 @@ func BuildProtoSchema(file *protogen.File, opts Options) ProtoSchema {
 		Name:      protoSlug(file.Desc.Path()),
 		ProtoPath: file.Desc.Path(),
 		Objects:   buildFileObjects(file, opts),
+		Entities:  buildFileEntities(file, opts),
 	}
 }
 

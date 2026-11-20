@@ -19,6 +19,21 @@ func loadYAML(t *testing.T, body string) *Config {
 	return cfg
 }
 
+func TestStorageConfig(t *testing.T) {
+	t.Run("absent", func(t *testing.T) {
+		cfg := loadYAML(t, "engine: sqlc\n")
+		if got := cfg.StorageOrDefault(); got != StorageChain {
+			t.Errorf("storage = %q, want %q", got, StorageChain)
+		}
+	})
+	t.Run("typed-versioned", func(t *testing.T) {
+		cfg := loadYAML(t, "engine: sqlc\nstorage: typed-versioned\n")
+		if got := cfg.StorageOrDefault(); got != StorageTypedVersioned {
+			t.Errorf("storage = %q, want %q", got, StorageTypedVersioned)
+		}
+	})
+}
+
 func TestMigrationsConfig(t *testing.T) {
 	t.Run("without block", func(t *testing.T) {
 		cfg := loadYAML(t, "engine: sqlc\n")

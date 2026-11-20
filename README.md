@@ -47,6 +47,7 @@ A runnable end-to-end demo lives at
 - [How it fits together](#how-it-fits-together)
 - [Quick start](#quick-start)
 - [Engines: GORM or sqlc](#engines-gorm-or-sqlc)
+- [Storage layouts: chain or typed-versioned](#storage-layouts-chain-or-typed-versioned)
 - [Features](#features)
   - [Field annotations](#field-annotations-sdmprotosannotationsproto)
   - [Type handling](#type-handling)
@@ -302,6 +303,312 @@ cd exp && make demo
 
 See [exp/README.md](exp/README.md).
 
+## Storage layouts: chain or typed-versioned
+
+The `sqlc` engine can write an entity's shared data two ways. They are not
+variations of one schema — the tables, the repository surface and what the
+database enforces are all different — so which one a project is on is a
+decision about the project, not a tuning knob.
+
+| | `storage: chain` (default) | `storage: typed-versioned` |
+|---|---|---|
+| A shared field is | a row of `(key, field_name, field_value TEXT, version)` in `chain_<name>s` | a typed column on `<name>s` |
+| An object is read by | a view with one `DISTINCT ON` subquery per field | selecting a row |
+| Column types | everything is `TEXT`; `''` stands for "unset" | `bytea`, `integer`, `bigint`, `boolean`, `text`, `timestamptz`, or whatever `(sdm.sql_type)` says |
+| `NOT NULL`, `CHECK`, `UNIQUE`, foreign keys | not possible | ordinary column and table constraints |
+| History | one row per field change | one row per version, holding the full typed snapshot |
+| Versions | `MAX(version) + 1` in a trigger, per `(key, field_name)` | allocated under a row lock, per object |
+| Writes | `SaveAll` — the values go in | `Propose` → `SetStatus` → `Apply` — a change is proposed, decided on, then put into effect |
+
+Measured in a consumer with 20k invoices (240k chain rows):
+
+| | `chain` | `typed-versioned` |
+|---|---|---|
+| list page, sorted or filtered on a shared field | 2–7 s | ~1–3 ms |
+| lookup by an indexed field | 4–5 s | ~1 ms |
+| storage for the shared data | 104 MB | 7.6 MB |
+| statements per write | ~30 | 4 |
+
+`chain` is the default and is untouched: a project that does not set the key
+gets exactly what it got before. The two are mutually exclusive, and
+`chain-drafts` belongs to `chain` only — asking for both is an error rather
+than a silent precedence rule, because the draft/commit workflow stages
+per-field chain rows and the typed layout proposes whole versions instead.
+
+`create-audit-tables` is a chain-layout knob too, and is ignored here rather
+than rejected, since its default is on: the history table *is* the audit trail
+under this layout, and it records every version with the actor, the
+organisation and the decision trail that produced it. Set it to `false` to say
+so plainly in the config.
+
+### Turning it on
+
+```yaml
+# sdm.cfg.yaml
+engine: "sqlc"            # required: the gorm generator has only the chain layout
+storage: "typed-versioned"
+chain-drafts: false       # must not be true
+```
+
+`migrations.mode` defaults to `declarative` under this layout rather than
+`per-proto`: a field is a column on the current table *and* on the history
+table, so adding one is a diff against the previous schema that has to reach
+both in the same migration. A run that changes no proto writes no migration.
+
+There is a `--storage` flag on `sdm generate` with the same precedence as
+`--engine`, and `--sdm_opt=storage=typed-versioned` for direct buf/protoc use.
+
+### Proto → schema
+
+Each message is an entity. Which tables it gets depends only on its fields:
+
+| Entity kind | Tables |
+|---|---|
+| has `(sdm.pii)` fields | `<name>s` (the shared tier), `<name>s_private` (the pii tier), `<name>s_history` |
+| shared fields only | `<name>s`, `<name>s_history` |
+| local — `option (sdm.local) = true` | `<name>s`, `<name>s_history` |
+
+Every kind gets a history table and the same two triggers, so a migration has
+the same shape whichever kind it is for. `(sdm.local)` says the object never
+leaves this organisation: there is no shared tier for the pii tier to be
+separate from, so every field lands on the one current table and `tx_hash` is
+never written.
+
+An entity needs **exactly one** `(sdm.primary_key)` field, which is the object's
+identity and the column the history table is keyed by together with the version.
+`(sdm.chain_identifier_key)` and `(sdm.auto_increment)` on the key belong to the
+chain layout and are rejected here — a proposal has to name the object it is
+for before the row exists. Problems like these are reported against the proto,
+all of them at once, before anything is generated.
+
+#### Types
+
+| Proto | Column |
+|---|---|
+| `string` | `TEXT` |
+| `bool` | `BOOLEAN` |
+| `bytes` | `BYTEA` |
+| `int32` (and the other 32-bit integers) | `INTEGER` |
+| `int64` (and the other 64-bit integers) | `BIGINT` |
+| `double` / `float` | `DOUBLE PRECISION` / `REAL` |
+| `google.protobuf.Timestamp` | `TIMESTAMPTZ` |
+| an enum used as a field type | `TEXT`, holding the value's proto name |
+| a nested message, a repeated message, or `(sdm.json)` | `JSONB` |
+| a repeated scalar | the scalar's type as an array, e.g. `TEXT[]` |
+
+A field is `NOT NULL` unless it is declared `optional`. That is the whole rule,
+and it applies to messages and timestamps as well as to scalars: a value that
+may be absent has to say so in the proto, and a field that does not say so and
+is left unset is refused by the database rather than stored as a zero.
+
+An enum **declared** on a message and never used as a field type produces the Go
+enum and nothing in the database — which is where an application's approval
+stages belong, since what they mean is the application's business.
+
+#### New annotations
+
+| Annotation | Effect |
+|---|---|
+| `(sdm.sql_type) = "numeric(78,0)"` | Overrides the derived column type, verbatim. The value is still written and read as the proto type, cast through it, so a `string` field stored as `numeric(78,0)` or `char(3)` stays a `string` in Go. |
+| `(sdm.check) = "amount >= 0"` | A `CHECK` constraint on the column, emitted verbatim after its definition, so it may name only this column. |
+| `(sdm.field_group) = "money"` | Recorded in `sdm.migrations.state.json` and otherwise unused today. It exists so that moving from one open proposal per object to one per field group is a plain migration rather than a re-derivation. |
+| `option (sdm.local) = true` | A message option, not a field one: the entity is local (see above). |
+
+`(sdm.primary_key)`, `(sdm.unique)`, `(sdm.query_index)`, `(sdm.references)`
+and `(sdm.json)` all apply, to real columns. `(sdm.unique)` is a `UNIQUE`
+constraint, `(sdm.query_index)` an index, and `(sdm.references)` a foreign key
+to the referenced entity's primary key — all on the current table the column is
+on. The history table carries none of them: it holds many versions of one
+object, and a proposal naming something that does not exist has to be storable
+so that it can be rejected.
+
+### Table shapes
+
+**`<name>s`** — one row per object, holding the version in effect:
+
+```
+<pk>              the primary-key field, typed
+<shared fields>   the typed fields of this tier
+version   int     NOT NULL — which history version this row holds
+tx_hash   bytea   the transaction that produced it; NULL for a local entity
+                  and for a change not made on chain
+remark    text    the remark of the version in effect
+```
+
+**`<name>s_private`** — the same row's pii tier, with `version` and nothing
+else added. It has **no** foreign key to the shared table, deliberately: it is
+written before the chain confirms the shared row, and has to survive a rebuild
+of it.
+
+**`<name>s_history`** — one row per version, kept forever:
+
+```
+<pk>, version                 primary key (<pk>, version)
+base_version      int         the version this one was proposed against;
+                              NULL for the first
+<every field>                 the full typed snapshot, both tiers together
+status            text        NOT NULL, CHECK over the six statuses below
+effective_from    date        when this version took effect
+effective_to      date        when it stopped; NULL while it still is
+source            text        CHECK ('USER', 'CHAIN')
+tx_hash           bytea
+proposed_by       text
+proposed_by_org   text
+proposed_at       timestamptz
+actions           jsonb       NOT NULL DEFAULT '[]' — the decision trail
+remark            text
+```
+
+Plus two indexes on the history table: `<name>s_history_one_open`, a partial
+unique index on the primary key where the status is one of the open ones, which
+is what allows **one open proposal per object**; and
+`<name>s_history_effective_idx` for the as-of read. The one-open index is named
+after neither its columns nor its predicate, so widening it to
+`(<pk>, field_group)` later is a plain `CREATE`/`DROP INDEX` rather than a
+rename every caller has to learn about.
+
+### Who owns which status
+
+```
+                 ┌──────── the application's ────────┐  ┌─ the database's ─┐
+   Propose ─────► DRAFT ──► IN_APPROVAL ──► APPROVED ─────► EFFECTIVE
+                    │             │             │               │
+                    └─────────────┴──► REJECTED │               ▼
+                                                            SUPERSEDED
+```
+
+The application sets `DRAFT`, `IN_APPROVAL`, `APPROVED` and `REJECTED`. The
+database does not check the transitions between them — which ones are legal,
+who may make them, how many approvals a change needs, whether maker may be
+checker — it only keeps the set of values closed. All of that is the
+application's, and deliberately so.
+
+`EFFECTIVE` and `SUPERSEDED` are the database's. Writing a current row with
+`version = N` is what asks for `N` to take effect, and the trigger on the
+current table(s) then:
+
+1. requires history row `(id, N)` to exist and be `APPROVED`, or raises;
+2. requires the object's current version to equal `N.base_version` — or no
+   current row and `base_version IS NULL` — or raises, because a proposal
+   written against a version that has since been replaced would otherwise
+   discard whatever happened in between;
+3. sets `N` to `EFFECTIVE`, from `N.effective_from` if it has one, else today;
+4. sets the version that was `EFFECTIVE` to `SUPERSEDED`, with `effective_to`
+   where `N` starts — so the periods abut, are half-open `[from, to)`, and a
+   date is covered by exactly one version;
+5. requires the current row's `tx_hash` and `remark` to equal history row `N`'s.
+   `Apply` copies both from it inside the database, so a row that disagrees was
+   written by something else.
+
+Steps 2 to 4 happen exactly once per version even for an entity with two
+current tables: whichever is written first does the promotion, and the second
+finds it done.
+
+The application cannot set the two statuses the database owns by any route. A
+trigger on the history table rejects them on insert, and on update unless the
+promotion above is what is doing it. The same trigger freezes a version's
+snapshot once it leaves `DRAFT`: a draft is editable, and what is under review
+is what everyone approved or rejected.
+
+### Repo API
+
+Per entity, where `<pk>` is the primary key's Go type:
+
+```go
+// reads — the version in effect
+Get(ctx, id <pk>) (*XCurrent, error)
+GetWithOpen(ctx, id <pk>) (*XCurrent, *XVersion, error)
+List(ctx, XFilter, XOrder, sdm.Page) ([]XCurrent, error)
+Count(ctx, XFilter) (int64, error)
+
+// writes — this organisation's own changes
+Propose(ctx, m *X, baseVersion int32, status sdm.ProposalStatus,
+        opts ...sdm.ProposeOption) (int32, error)
+SetStatus(ctx, id <pk>, version int32, status sdm.ProposalStatus, a sdm.Action) error
+Apply(ctx, id <pk>, version int32) error
+
+// a change that arrives already decided, from another organisation
+ApplyFromChain(ctx, m *X, actor, actorOrg string, txHash []byte, remark string) (int32, error)
+
+// every version
+History(ctx, id <pk>) ([]XVersion, error)
+GetVersion(ctx, id <pk>, version int32) (*XVersion, error)
+AsOf(ctx, id <pk>, on time.Time) (*XVersion, error)
+
+Queries() *sdmdb.Queries
+```
+
+`XCurrent` and `XVersion` wrap the proto message rather than restating its
+fields — the typed columns *are* the message — and add the bookkeeping:
+`Version`, `TxHash`, `Remark` on the first; the status, the effective period,
+the source, the proposer and the `actions` trail on the second.
+
+`XFilter` has a pointer per indexed column and `XOrder` a constant per
+sortable one, both closed sets the generator derives from the annotations. That
+is what keeps `List` honest: a narrowed, sorted page is an index scan, and the
+statement it builds can never name a column outside the set.
+
+`Propose` takes `baseVersion` — the version the proposer read, or `0` for a new
+object — and either `sdm.StatusDraft` or `sdm.StatusInApproval`. Options cover
+the rest: `sdm.WithEffectiveFrom(d)` for a change agreed now and due later,
+`sdm.WithRemark(s)` for the note that travels with the version. Who is
+proposing comes from the context, via `sdm.CtxWithActor` and the new
+`sdm.CtxWithActorOrg`; `SetStatus` reads the same two for the action it appends.
+
+The errors are sentinels in `pkg/sdm`, matched with `errors.Is` and wrapped
+around what the database said:
+
+| Error | When |
+|---|---|
+| `sdm.ErrOpenProposal` | the object already has a `DRAFT`, `IN_APPROVAL` or `APPROVED` version |
+| `sdm.ErrNotApproved` | `Apply` was given a version that is not `APPROVED` |
+| `sdm.ErrStale` | the object moved on since the version was proposed |
+| `sdm.ErrReservedStatus` | something tried to set `EFFECTIVE` or `SUPERSEDED` |
+| `sdm.ErrSnapshotFrozen` | something tried to change a version that has left `DRAFT` |
+| `sdm.ErrVersionMismatch` | a current row disagrees with the version it holds |
+| `sdm.ErrNoSuchVersion`, `sdm.ErrNotOpen`, `sdm.ErrBadStatus` | the named version does not exist; there is no open version to change; a status was passed where it is not allowed |
+
+A missing object reports `pgx.ErrNoRows`, as in the chain layout.
+
+`ApplyFromChain` writes the history row — `source` `CHAIN`, already `APPROVED`,
+carrying the transaction — and applies it in one transaction. It is a no-op,
+reporting the version already in effect, when the values equal what the current
+row holds. That comparison happens in the database, column by column, so a
+value Postgres keeps in its own form — a `JSONB` document reparsed, a `numeric`
+without its leading zeros, a padded `char(n)` — still counts as equal to the
+value that produced it, and replaying the chain does not add a version per
+replay.
+
+The repo runs its statements itself rather than through the methods sqlc
+derives from them, because `List` appends the conditions and the `ORDER BY` its
+filter and order ask for and no static statement can stand in for every
+combination. The query file is emitted from the same strings all the same:
+`sqlc generate` type-checks every statement in it against the schema, so a
+column that does not exist fails generation rather than a request, and the
+bindings stay reachable through `Queries()`.
+
+### What is out of scope
+
+The approval flow itself: which stages there are and in what order, how many
+approvals a change needs, who may approve or edit, whether maker may be
+checker, and the transitions between `DRAFT`, `IN_APPROVAL`, `APPROVED` and
+`REJECTED`. Also: choosing the effective date (a gateway typically uses the
+approval date; a future date is possible through `effective_from`, and nothing
+schedules it — the version becomes effective when `Apply` runs), sharing with
+other organisations, and erasure.
+
+### A worked example
+
+`exp/typed/` is runnable: one entity of each kind, every field type that takes
+its own code path, the state machine asserted against a Postgres in Docker, and
+the read budget measured over 20k objects.
+
+```bash
+make exp-typed
+```
+
+See [exp/typed/README.md](exp/typed/README.md).
+
 ## Features
 
 ### Field annotations (`sdmprotos/annotations.proto`)
@@ -317,6 +624,13 @@ See [exp/README.md](exp/README.md).
 | `(sdm.unique) = true` | Emits a SQL `UNIQUE` constraint **and** generates `FetchBy{Field}` / `ExistsBy{Field}` methods. |
 | `(sdm.references) = "Type.field"` | Emits a foreign key. The referenced field must be `UNIQUE` or `PRIMARY KEY`. Reference fields are placed in the PII table. |
 | `(sdm.json) = true` | String field stored as Postgres `JSONB`; Go side uses `datatypes.JSON`. |
+| `(sdm.sql_type) = "numeric(78,0)"` | Overrides the derived column type, verbatim. Read only by `storage: typed-versioned`, where columns are real typed columns; the chain layout keeps every shared value in a `TEXT` `field_value` and ignores it. |
+| `(sdm.check) = "amount >= 0"` | A `CHECK` constraint on the column. Read only by `storage: typed-versioned`. |
+| `(sdm.field_group) = "money"` | Recorded in the migration state and otherwise unused today; see [Storage layouts](#storage-layouts-chain-or-typed-versioned). |
+
+There is one **message** option, `option (sdm.local) = true`: the entity's rows
+never leave this organisation. Read only by `storage: typed-versioned`, where
+it means one current table and no `tx_hash`.
 
 **Where does each field land?**
 
@@ -729,6 +1043,16 @@ chain-drafts: false
 # instead of the GORM model + repo pair. See "Engines" above.
 engine: "gorm"
 
+# Table layout for the sqlc engine: "chain" (default) or
+# "typed-versioned". "chain" keeps each shared field as a row of
+# (key, field_name, field_value, version) and rebuilds the object
+# through a view. "typed-versioned" gives every entity typed tables
+# instead — <name>s for the row in effect, <name>s_private for its
+# (sdm.pii) fields, <name>s_history for every version as a full typed
+# snapshot — and a repo whose writes go through Propose / SetStatus /
+# Apply. Not compatible with chain-drafts. See "Storage layouts" above.
+storage: "chain"
+
 # Only read when engine is "sqlc".
 sqlc:
   # Where sqlc writes its bindings (default: <output>/sdmdb)
@@ -750,14 +1074,16 @@ migrations:
   dir: "models/sql/migrations"
   # per-proto (default): one migration per proto file, regenerated every run.
   # declarative: each run diffs against the last generated schema and writes
-  # one new migration containing only the changes.
+  # one new migration containing only the changes. The default under
+  # storage: typed-versioned, where a field is a column on two tables.
   mode: "per-proto"
 ```
 
 All paths are resolved relative to the directory containing `sdm.cfg.yaml`.
 The knobs are also exposed to direct buf/protoc usage:
 `--sdm_opt=create-audit-tables=false`, `--sdm_opt=chain-drafts=true`,
-`--sdm_opt=engine=sqlc`, `--sdm_opt=sqlc-import=github.com/acme/app/models/sdmdb`,
+`--sdm_opt=engine=sqlc`, `--sdm_opt=storage=typed-versioned`,
+`--sdm_opt=sqlc-import=github.com/acme/app/models/sdmdb`,
 `--sdm_opt=migrations-dir=migrations`, `--sdm_opt=migrations-mode=per-proto`.
 `migrations-mode=declarative` is rejected by the plugin (it needs prior state
 and must not rewrite files protoc owns); use `sdm generate`.
@@ -940,6 +1266,7 @@ for _, r := range audit {
 | `--proto` | (config) | Override the input proto path. |
 | `--out` | (config) | Override the output directory for Go files. |
 | `--engine` | (config, then `gorm`) | Generate for `gorm` or `sqlc`. Overrides the `engine` config key, so a proto set can be generated both ways without editing config. |
+| `--storage` | (config, then `chain`) | Table layout for the sqlc engine: `chain` or `typed-versioned`. Overrides the `storage` config key, with the same precedence as `--engine`. |
 
 `create-audit-tables` and `chain-drafts` are read from `sdm.cfg.yaml` only —
 there is no per-invocation flag for them on the `sdm generate` side, but
@@ -951,7 +1278,10 @@ through `buf` / `protoc`.
 What follows describes the default `engine: gorm`. With `engine: sqlc` the
 schema file is identical, the model and repo files are replaced, and more
 artifacts appear (queries, migrations, `sqlc.yaml`, bindings) — see
-[Engines](#engines-gorm-or-sqlc) for that layout.
+[Engines](#engines-gorm-or-sqlc) for that layout. With `storage:
+typed-versioned` the same four files appear with the same names and hold
+something else entirely — typed tables and a history table, propose / approve /
+apply — see [Storage layouts](#storage-layouts-chain-or-typed-versioned).
 
 Per recorded message (per `.proto` file), four Go/SQL files are emitted:
 
@@ -1031,6 +1361,11 @@ bindings, and `sdm_helpers.go` carries `SdmDB`, the transaction helper and the
   View struct as `HasPendingDrafts`.
 
 ## Repository surface (per message)
+
+This section describes `storage: chain`, the default. The typed layout has a
+different surface — `Propose` / `SetStatus` / `Apply` rather than `Save`, and
+`Get` / `List` rather than `Fetch` — which
+[Storage layouts](#storage-layouts-chain-or-typed-versioned) sets out.
 
 The exact method set depends on the `chain-drafts` knob — OFF mode emits
 the familiar `Save` / `SaveAll` pair; ON mode emits the draft-workflow
@@ -1464,6 +1799,30 @@ these are stable in Postgres ≥ 12. The CI demo runs against
 - **No native enum mapping in DDL**. Enum fields are stored as TEXT in PII
   / chain. `AsBaseModel` recovers the typed enum via the proto-generated
   `<EnumType>_value` map.
+
+Under `storage: typed-versioned` the list above mostly does not apply — there
+is no chain table, no view and no `audit_pii_*` — and these take its place:
+
+- **One single-column primary key per entity**. The history table is keyed by
+  `(that column, version)`, and a composite identity has nowhere to go in it.
+  A composite key is reported against the proto, not generated badly.
+- **`(sdm.json)` and `JSONB` do not round-trip byte for byte**. Postgres
+  reparses the document and renders it in its own form. The document survives;
+  the exact bytes do not. Nothing in the generated code compares those fields
+  as text — `ApplyFromChain` asks the database whether values are equal — but
+  a caller that diffs them itself should compare them as JSON.
+- **No per-field history**. A version is a snapshot of the whole object, so
+  "when did this one field last change" is a question about consecutive
+  snapshots rather than a row to look up. `(sdm.field_group)` is the first
+  step towards per-group proposals; per-field history is not planned.
+- **`effective_from` is not scheduled**. A future date is recorded and read by
+  `AsOf`, but the version becomes `EFFECTIVE` when `Apply` runs, not when the
+  date arrives. Nothing in sdm wakes up.
+- **The approval flow is the application's**. sdm keeps the status set closed,
+  freezes a snapshot that has left `DRAFT`, allows one open proposal per
+  object, and owns `EFFECTIVE` and `SUPERSEDED`. Which transitions are legal,
+  who may make them and how many approvals a change needs are not sdm's to
+  know.
 
 ## Using with buf directly
 

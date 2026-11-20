@@ -64,6 +64,10 @@ func buildFileObjects(file *protogen.File, opts Options) []SchemaObject {
 		if !isSdmRecord(msg) {
 			continue
 		}
+		if opts.typed() {
+			objs = append(objs, buildTypedMessageObjects(msg, opts)...)
+			continue
+		}
 		objs = append(objs, buildMessageObjects(msg, opts)...)
 	}
 	return objs

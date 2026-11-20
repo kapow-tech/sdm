@@ -11,6 +11,14 @@ build:
 exp:
 	$(MAKE) -C exp demo
 
+# exp-typed does the same for storage: typed-versioned — typed tables plus a
+# history table of full snapshots — and runs the integration tests over it.
+# See exp/typed/README.md.
+exp-typed:
+	$(MAKE) -C exp/typed test
+
 exp-clean:
 	$(MAKE) -C exp clean
 	-$(MAKE) -C exp pg-down
+	$(MAKE) -C exp/typed clean
+	-$(MAKE) -C exp/typed pg-down

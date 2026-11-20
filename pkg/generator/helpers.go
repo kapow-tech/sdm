@@ -12,6 +12,10 @@ import (
 // one helpers file per message type, causing "pgArrayLiteral redeclared" errors.
 func GenerateHelpers(gen *protogen.Plugin, file *protogen.File, opts Options) {
 	if opts.engine() == EngineSqlc {
+		if opts.typed() {
+			generateTypedHelpers(gen, file, opts)
+			return
+		}
 		generateSqlcHelpers(gen, file, opts)
 		return
 	}

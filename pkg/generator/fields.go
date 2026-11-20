@@ -22,6 +22,15 @@ type SdmOptions struct {
 	AutoIncrement      bool
 	Json               bool // stored as Postgres JSONB and Go datatypes.JSON
 	References         string
+	// SQLType overrides the Postgres column type derived from the proto type,
+	// e.g. "numeric(78,0)". Read only by the typed-versioned storage mode.
+	SQLType string
+	// Check is a CHECK constraint expression for this column, emitted verbatim.
+	// Read only by the typed-versioned storage mode.
+	Check string
+	// FieldGroup names the group this field belongs to. Recorded in the
+	// migration state and otherwise unused today.
+	FieldGroup string
 }
 
 // getFieldOptions extracts the sdm annotations from a proto field. Boolean
@@ -54,6 +63,9 @@ func getFieldOptions(field *protogen.Field) SdmOptions {
 		AutoIncrement:      getBool(sdm.E_AutoIncrement),
 		Json:               getBool(sdm.E_Json),
 		References:         getString(sdm.E_References),
+		SQLType:            getString(sdm.E_SqlType),
+		Check:              getString(sdm.E_Check),
+		FieldGroup:         getString(sdm.E_FieldGroup),
 	}
 }
 
@@ -219,6 +231,25 @@ func isPiiColumn(opts SdmOptions) bool {
 		opts.QueryIndex ||
 		opts.ChainIdentifierKey ||
 		opts.References != ""
+}
+
+// isLocalEntity reports whether a message carries (sdm.local) = true: an entity
+// whose rows never leave this organisation. The typed-versioned storage mode
+// gives it a single current table and leaves tx_hash NULL; the chain storage
+// mode ignores the option.
+func isLocalEntity(msg *protogen.Message) bool {
+	opts := msg.Desc.Options()
+	if proto.HasExtension(opts, sdm.E_Local) {
+		return proto.GetExtension(opts, sdm.E_Local).(bool)
+	}
+	return false
+}
+
+// isOptionalField reports whether a field was declared with the proto3
+// `optional` keyword. That is the only thing that makes a typed column
+// nullable: everything else is NOT NULL.
+func isOptionalField(field *protogen.Field) bool {
+	return field.Desc.HasOptionalKeyword()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -1,5 +1,10 @@
 # exp — the sdm pipeline on the sqlc engine
 
+> This directory covers `storage: chain`, the default layout. The other one —
+> `storage: typed-versioned`, typed tables plus a history table of full
+> snapshots — has its own runnable project next door, in
+> [typed/](typed/README.md).
+
 A scratch project that runs the whole chain, end to end, against a real
 Postgres. It exists so the sqlc path can be checked rather than reasoned about:
 dummy protos go in, SQL and typed Go come out, and a demo asserts that every
@@ -37,6 +42,8 @@ generated schema, and runs both demos. Other targets:
 | `make pg-up` / `pg-down` | start / remove the Postgres container |
 | `make pg-reset` | drop and recreate the database, for a clean run |
 | `make clean` | delete everything generated |
+
+The typed layout's project is separate: `make -C typed test`.
 
 To point at your own database, set `DATABASE_URL` and run
 `go run ./cmd/demo` from this directory.

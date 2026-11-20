@@ -27,6 +27,7 @@ var (
 	protoFile string
 	outputDir string
 	engine    string
+	storage   string
 	version   = "dev"
 )
 
@@ -70,6 +71,7 @@ func newRootCmd() *cobra.Command {
 	generateCmd.Flags().StringVar(&protoFile, "proto", "", "Input proto file")
 	generateCmd.Flags().StringVar(&cfgFile, "cfg", "sdm.cfg.yaml", "Config file sdm.cfg.yaml")
 	generateCmd.Flags().StringVar(&engine, "engine", "", "Persistence engine to generate for: gorm (default) or sqlc")
+	generateCmd.Flags().StringVar(&storage, "storage", "", "Table layout for the sqlc engine: chain (default) or typed-versioned")
 
 	rootCmd.AddCommand(configCmd)
 	rootCmd.AddCommand(setupCmd)
@@ -193,9 +195,23 @@ sdm: "%s"
 # migrations:
 #   # Where the migration files go (default: <output-sql>/migrations)
 #   dir: "gen/sql/migrations"
-#   # per-proto: one migration per proto file, regenerated every run (default).
+#   # per-proto: one migration per proto file, regenerated every run (default,
+#   #   except with storage typed-versioned, where declarative is the default).
 #   # declarative: new migrations are diffed against the last generated schema.
 #   mode: "per-proto"
+
+# Table layout for the sqlc engine: "chain" (the default) or "typed-versioned".
+#
+# "chain" keeps each shared field as a row of (key, field_name, field_value,
+# version) in chain_<name>s and rebuilds the object through a view.
+#
+# "typed-versioned" gives every entity typed tables instead: <name>s holds one
+# row per object (plus <name>s_private for its (sdm.pii) fields), and
+# <name>s_history holds every proposal and version as a full typed snapshot.
+# Writes go through Propose / SetStatus / Apply rather than Save, real column
+# types and constraints apply, and a filtered or sorted page is an index scan.
+# Not compatible with chain-drafts.
+# storage: "chain"
 `, version)
 	if err := os.WriteFile("sdm.cfg.yaml", []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write sdm.cfg.yaml: %w", err)
@@ -447,10 +463,46 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("unknown engine %q: expected %q or %q", effEngine, config.EngineGorm, config.EngineSqlc)
 	}
 
+	// Table layout. Same precedence as the engine: the flag wins over the
+	// config key, so one proto set can be generated both ways without editing
+	// the config.
+	effStorage := cfg.StorageOrDefault()
+	if storage != "" {
+		effStorage = storage
+	}
+	switch effStorage {
+	case config.StorageChain, config.StorageTypedVersioned:
+	default:
+		return fmt.Errorf("unknown storage %q: expected %q or %q",
+			effStorage, config.StorageChain, config.StorageTypedVersioned)
+	}
+	if effStorage == config.StorageTypedVersioned {
+		if effEngine != config.EngineSqlc {
+			return fmt.Errorf("storage %q needs engine %q: the gorm generator has only the %q layout",
+				config.StorageTypedVersioned, config.EngineSqlc, config.StorageChain)
+		}
+		if cfg.ChainDraftsEnabled() {
+			return fmt.Errorf("chain-drafts is not supported with storage %q: the draft/commit workflow "+
+				"stages per-field chain rows, and the typed layout proposes whole versions instead "+
+				"(see Propose / SetStatus / Apply). Turn one of the two off in %s",
+				config.StorageTypedVersioned, cfgFile)
+		}
+	}
+
 	genOpts := generator.Options{
 		CreateAuditTables: cfg.AuditTablesEnabled(),
 		ChainDrafts:       cfg.ChainDraftsEnabled(),
 		Engine:            effEngine,
+		Storage:           effStorage,
+	}
+
+	// The typed layout has rules the chain layout does not — a single-column
+	// primary key above all — and reporting them here, against the proto, is
+	// far kinder than letting the generated SQL fail to compile.
+	if effStorage == config.StorageTypedVersioned {
+		if err := generator.ValidateTypedStorage(gen.Files); err != nil {
+			return err
+		}
 	}
 
 	// sqlc layout. Schema and query SQL go into sibling directories under the
@@ -459,7 +511,7 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	var sqlcOutDir string
 	var migrationsDir, migrationsMode string
 	if effEngine == config.EngineSqlc {
-		migrationsDir, migrationsMode, err = resolveMigrations(cfg, configDir, outSQL)
+		migrationsDir, migrationsMode, err = resolveMigrations(cfg, configDir, outSQL, effStorage)
 		if err != nil {
 			return err
 		}
@@ -525,7 +577,7 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	// sqlc compiles every query file into one Queries type, so the queries that
 	// aren't per-message are emitted exactly once for the whole run.
 	if effEngine == config.EngineSqlc {
-		generator.GenerateSqlcSharedQueries(gen)
+		generator.GenerateSqlcSharedQueries(gen, genOpts)
 	}
 
 	var migrationFiles []generator.MigrationFile
@@ -635,8 +687,16 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 // resolveMigrations works out the goose migrations directory and mode for the
 // sqlc engine. The directory must not be the schema or query directory, since
 // sqlc would then see duplicate definitions.
-func resolveMigrations(cfg *config.Config, configDir, outSQL string) (dir, mode string, err error) {
+func resolveMigrations(cfg *config.Config, configDir, outSQL, storage string) (dir, mode string, err error) {
 	mode = cfg.MigrationsModeOrDefault()
+	// The typed layout defaults to declarative: its migrations have to carry
+	// a column onto the current and the history table together, which is a
+	// diff against the previous schema, and a run that changes no proto should
+	// write no migration. per-proto still works if a project asks for it, with
+	// the behaviour it always has — every migration rewritten every run.
+	if storage == config.StorageTypedVersioned && cfg.Migrations.Mode == "" {
+		mode = config.MigrationsModeDeclarative
+	}
 	switch mode {
 	case config.MigrationsModePerProto, config.MigrationsModeDeclarative:
 	default:

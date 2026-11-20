@@ -22,6 +22,17 @@
 //	sqlc_queries.go — <prefix>_sdm_queries.sql emission (sqlc-tagged queries)
 //	sqlc_repo.go    — <prefix>_sdm_repo.go emission (repo over sqlc + pgx)
 //	sqlc_config.go  — sqlc.yaml emission
+//
+// With Options.Storage set to StorageTypedVersioned the sqlc pipeline swaps
+// its table layout: instead of a pii_ table plus per-field chain rows read
+// back through a view, each entity gets typed current tables and a history
+// table of full snapshots.
+//
+//	typed_model.go   — entity kinds, field partitions, column types, validation
+//	typed_schema.go  — the DDL as SchemaObjects (tables, indexes, triggers)
+//	typed_queries.go — the statement set, shared by the query file and the repo
+//	typed_repo.go    — <prefix>_sdm_repo.go emission (propose / approve / apply)
+//	typed_helpers.go — sdm_helpers.go emission for the typed mode
 package generator
 
 import (
@@ -59,6 +70,14 @@ type Options struct {
 	CreateAuditTables bool
 	ChainDrafts       bool
 	Engine            string
+	// Storage selects the table layout, and is read only when Engine is
+	// EngineSqlc. StorageChain (the zero value) is the historical pii_ +
+	// chain_ pair read through a view. StorageTypedVersioned emits typed
+	// current tables plus a per-entity history table of full snapshots, and
+	// a repo whose writes go through propose / approve / apply rather than
+	// save. The two are mutually exclusive, and ChainDrafts belongs to
+	// StorageChain only.
+	Storage string
 	// SqlcImport is the Go import path of the sqlc bindings package, e.g.
 	// "github.com/acme/app/gen/sdmdb". Required when Engine is EngineSqlc.
 	SqlcImport string
@@ -73,12 +92,34 @@ const (
 	EngineSqlc = "sqlc"
 )
 
+// Supported Options.Storage values. The empty string is treated as
+// StorageChain.
+const (
+	StorageChain          = "chain"
+	StorageTypedVersioned = "typed-versioned"
+)
+
 // engine normalises Options.Engine, mapping the zero value to EngineGorm.
 func (o Options) engine() string {
 	if o.Engine == "" {
 		return EngineGorm
 	}
 	return o.Engine
+}
+
+// storage normalises Options.Storage, mapping the zero value to StorageChain.
+func (o Options) storage() string {
+	if o.Storage == "" {
+		return StorageChain
+	}
+	return o.Storage
+}
+
+// typed reports whether the typed-versioned layout is in effect. It is a
+// property of the sqlc engine only: the GORM generator has no typed path, so
+// asking for it there would silently produce the chain layout.
+func (o Options) typed() bool {
+	return o.engine() == EngineSqlc && o.storage() == StorageTypedVersioned
 }
 
 // sqlcPkg returns the Go package name to qualify sqlc identifiers with,
@@ -96,7 +137,7 @@ func (o Options) sqlcPkg() string {
 // DefaultOptions returns the options used when callers don't supply any —
 // audit tables are emitted by default; the chain draft workflow is opt-in.
 func DefaultOptions() Options {
-	return Options{CreateAuditTables: true, ChainDrafts: false, Engine: EngineGorm}
+	return Options{CreateAuditTables: true, ChainDrafts: false, Engine: EngineGorm, Storage: StorageChain}
 }
 
 // GenerateFile generates the SDM artifacts for a single proto file.
@@ -111,6 +152,16 @@ func GenerateFile(gen *protogen.Plugin, file *protogen.File, opts Options) {
 	generateSQL(gen, file, opts)
 
 	if opts.engine() == EngineSqlc {
+		if opts.typed() {
+			// The typed layout's repo executes the statements itself, so that
+			// a filtered, sorted page can be one indexed query rather than a
+			// query per combination of column and direction. The query file is
+			// still emitted with the same statements, which is what has sqlc
+			// type-check every one of them against the schema.
+			generateTypedQueries(gen, file, opts)
+			generateTypedRepo(gen, file, opts)
+			return
+		}
 		// sqlc owns the row structs (it derives them from the DDL), so no
 		// model file is emitted — only the query SQL it compiles and the repo
 		// that orchestrates calls into the result.

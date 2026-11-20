@@ -164,7 +164,7 @@ func generateAll(t testing.TB, gen *protogen.Plugin, opts Options) map[string]st
 		}
 	}
 	if opts.engine() == EngineSqlc {
-		GenerateSqlcSharedQueries(gen)
+		GenerateSqlcSharedQueries(gen, opts)
 	}
 	resp := gen.Response()
 	if resp.Error != nil {
