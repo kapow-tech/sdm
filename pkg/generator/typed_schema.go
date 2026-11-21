@@ -13,9 +13,12 @@ import (
 // database and a new field reaches the current table and the history table in
 // the same migration.
 //
-// Every entity kind produces the same shape — current table(s), history table,
-// indexes, two trigger functions — so a migration looks the same whether the
-// entity has a private tier or not.
+// Every versioned entity produces the same shape — current table(s), history
+// table, indexes, two trigger functions — so a migration looks the same
+// whether the entity has a private tier or not. An unversioned entity
+// ((sdm.versioned) = false) is that shape with the lifecycle removed: the
+// current table(s) without their version column, the same column and index
+// annotations on them, and nothing else.
 
 // typedStatuses is the status set the history table's CHECK constraint
 // permits. The first four are the application's to set; the last two are the
@@ -89,7 +92,9 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 	}
 
 	// ── History table ─────────────────────────────────────────────────────
-	objs = append(objs, typedHistoryTable(msg, n, pk))
+	if n.Versioned {
+		objs = append(objs, typedHistoryTable(msg, n, pk))
+	}
 
 	// ── Indexes ───────────────────────────────────────────────────────────
 	for _, field := range msg.Fields {
@@ -105,6 +110,13 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 		w := &sqlWriter{}
 		w.P("CREATE INDEX IF NOT EXISTS ", name, " ON ", table, " (", col, ");")
 		objs = append(objs, indexObject(name, table, w.String()))
+	}
+
+	if !n.Versioned {
+		// No lifecycle: no proposal to keep one of, no periods to look up by
+		// date, and nothing for a trigger to defend. The current table(s) are
+		// written directly, with their own constraints doing the work.
+		return objs
 	}
 
 	// One open proposal per object. The repo turns the resulting unique
@@ -172,13 +184,20 @@ func indexObject(name, table, create string) SchemaObject {
 // that produced it, NULL for a local entity or a change not made on chain) and
 // remark (the remark of the version in effect). <name>s_private carries
 // version only — the rest describes the object, not the tier.
+//
+// An unversioned entity's tables are these minus the version column: there is
+// no history row for it to name. tx_hash and remark stay, because a plain
+// table may still be written from a chain transaction and the note that came
+// with it is worth keeping next to the row.
 func typedCurrentTable(msg *protogen.Message, n typedNames, pk *protogen.Field, private bool) SchemaObject {
 	cols := []ColumnDef{typedColumnDef(pk, false)}
 	fields := typedTierFields(msg, private)
 	for _, f := range fields {
 		cols = append(cols, typedColumnDef(f, false))
 	}
-	cols = append(cols, ColumnDef{"version", "INTEGER NOT NULL"})
+	if n.Versioned {
+		cols = append(cols, ColumnDef{"version", "INTEGER NOT NULL"})
+	}
 	table := n.Table
 	if private {
 		table = n.Private
@@ -339,8 +358,17 @@ func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field)
 //     that disagrees was written by hand.
 //
 // Steps 2 to 4 happen once per version even when the entity has two current
-// tables: the second write finds N already EFFECTIVE and only re-checks the
-// agreement in step 5.
+// tables: the second write finds N already EFFECTIVE and takes the shortcut
+// below instead.
+//
+// That shortcut is not a way past the checks. A write naming a version that is
+// already EFFECTIVE has to carry that version's values — the columns of the
+// table being written, compared against the history snapshot — or it raises
+// SD005. So the private row of the apply that is in progress passes, and a
+// replayed apply of a version already in effect passes, while an UPDATE that
+// edits a current row in place does not: the row and the version it names
+// would no longer agree, and the whole point of the layout is that they
+// always do.
 func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
 	w := &sqlWriter{}
 	w.P("CREATE OR REPLACE FUNCTION ", n.ApplyFn(), "()")
@@ -370,9 +398,34 @@ func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
 	w.P("    END IF;")
 	w.P("  END IF;")
 	w.P("")
-	w.P("  -- Already promoted: the other current table of this entity is being")
-	w.P("  -- written for the same version, in the same transaction.")
+	// The already-promoted path. The write is allowed through only if it
+	// carries the snapshot of the version it names, which is what makes a
+	// hand edit of a current row impossible and a replayed apply harmless.
+	sharedTuple := typedTriggerTuple(typedTierFields(msg, false))
+	w.P("  -- Already promoted: either the other current table of this entity is")
+	w.P("  -- being written for the same version in the same transaction, or an")
+	w.P("  -- apply is being replayed. Allowed, but only with this version's own")
+	w.P("  -- values: a current row may never drift from the version it names, so")
+	w.P("  -- an in-place edit that keeps the version number is refused here.")
 	w.P("  IF h.status = 'EFFECTIVE' THEN")
+	w.P("    IF TG_TABLE_NAME = '", n.Table, "' THEN")
+	w.P("      IF (", sharedTuple("NEW"), ")")
+	w.P("         IS DISTINCT FROM")
+	w.P("         (", sharedTuple("h"), ") THEN")
+	w.P("        RAISE EXCEPTION 'sdm: ", n.Table, " % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.", n.PKCol, ", NEW.version")
+	w.P("          USING ERRCODE = '", typedErrcodeMismatch, "';")
+	w.P("      END IF;")
+	if n.Kind.hasPrivate() {
+		privTuple := typedTriggerTuple(typedTierFields(msg, true))
+		w.P("    ELSE")
+		w.P("      IF (", privTuple("NEW"), ")")
+		w.P("         IS DISTINCT FROM")
+		w.P("         (", privTuple("h"), ") THEN")
+		w.P("        RAISE EXCEPTION 'sdm: ", n.Private, " % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.", n.PKCol, ", NEW.version")
+		w.P("          USING ERRCODE = '", typedErrcodeMismatch, "';")
+		w.P("      END IF;")
+	}
+	w.P("    END IF;")
 	w.P("    RETURN NEW;")
 	w.P("  END IF;")
 	w.P("")
@@ -413,6 +466,24 @@ func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
 	w.P("END;")
 	w.P("$$ LANGUAGE plpgsql;")
 	return functionObject(n.ApplyFn(), w.String())
+}
+
+// typedTriggerTuple returns a function rendering one record of these fields
+// qualified by a plpgsql alias — (NEW.a, NEW.b) against (h.a, h.b) — for the
+// IS DISTINCT FROM comparisons the triggers make. An empty field list yields
+// NULL, which is distinct from nothing, so the comparison is trivially false
+// and an entity with no columns of that tier is not special-cased.
+func typedTriggerTuple(fields []*protogen.Field) func(alias string) string {
+	return func(alias string) string {
+		if len(fields) == 0 {
+			return "NULL"
+		}
+		parts := make([]string, len(fields))
+		for i, f := range fields {
+			parts[i] = alias + "." + string(f.Desc.Name())
+		}
+		return strings.Join(parts, ", ")
+	}
 }
 
 // typedParseReference splits a "Message.field" (sdm.references) annotation into

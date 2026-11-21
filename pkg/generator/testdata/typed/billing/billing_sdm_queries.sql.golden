@@ -456,3 +456,320 @@ SELECT h.invoice_id,
  ORDER BY h.version DESC
  LIMIT 1;
 
+/*
+   ─────────────────────────────── Mandate (shared+private) ───────────────────────────────
+*/
+
+-- name: GetMandate :one
+-- Reads the version of one Mandate that is in effect: the typed snapshot of both tiers,
+-- the version number it holds, and the transaction and remark that
+-- produced it.
+SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+ WHERE s.mandate_id = $1;
+
+-- name: ListMandates :many
+-- One page of the Mandate rows in effect, ordered by primary key.
+-- Repo.List builds on this statement, appending the conditions and the
+-- ORDER BY its filter and order ask for; the column list and the join are
+-- the same, so what a page returns does not depend on how it was narrowed.
+SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+ ORDER BY s.mandate_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountMandates :one
+-- How many Mandate objects exist. Repo.Count narrows it with the
+-- same conditions List would apply, so a page and its total agree.
+SELECT COUNT(*)
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id;
+
+-- name: GetMandateWithOpen :one
+-- The version in effect together with the open proposal, if there is one.
+-- Both sides are optional: an object whose first version is still a draft
+-- has a proposal and no current row, and an object nobody is editing has a
+-- current row and no proposal. At most one proposal can be open, which is
+-- what mandates_history_one_open enforces.
+SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark,
+       h.mandate_id AS open_mandate_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.ledger_id AS open_ledger_id,
+       h.status_note AS open_status_note,
+       h.holder AS open_holder,
+       h.status AS open_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN mandates s ON s.mandate_id = k.id
+  LEFT JOIN mandates_private p ON p.mandate_id = k.id
+  LEFT JOIN mandates_history h ON h.mandate_id = k.id
+       AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');
+
+-- name: GetMandateVersion :one
+-- One named version of one Mandate, whatever its status.
+SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2;
+
+-- name: GetMandateCurrentVersion :one
+-- Which version of one Mandate is in effect, and nothing else. The
+-- chain path asks this to check an event's base_version against the version
+-- it would replace. No row means the object has no version in effect yet.
+SELECT version FROM mandates
+ WHERE mandate_id = $1;
+
+-- name: InsertMandateVersion :one
+-- Writes a proposal of this organisation's own into the history table: the
+-- full typed snapshot of both tiers, plus who proposed it and what it
+-- was based on. The status arrives as a parameter, and mandates_history_guard
+-- rejects the two values only the database may assign. actions starts empty
+-- and SetStatus appends to it; tx_hashes starts empty and the chain path
+-- appends to it.
+INSERT INTO mandates_history (
+  mandate_id, version, base_version, ledger_id, status_note, holder, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'USER', '{}', NOW()
+)
+RETURNING version;
+
+-- name: LockMandateVersions :one
+-- Takes a row lock on the newest version of one Mandate and returns
+-- its number. Propose runs this before it allocates the next version, so
+-- two proposals cannot read the same highest version and compute the same
+-- successor. An object with no history yet locks nothing — there is no row
+-- to lock — and there mandates_history_one_open is what serialises the writers:
+-- the one that loses sees an open proposal.
+SELECT version FROM mandates_history
+ WHERE mandate_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE;
+
+-- name: MatchMandateCurrent :one
+-- The version of one Mandate in effect, and whether its shared values
+-- are already the ones supplied. ApplyFromChain asks this to tell a replayed
+-- chain change from a real one: equal values mean there is nothing to
+-- record, and different ones mean the version in effect is what the new one
+-- is based on. No row means the object has no version in effect yet.
+--
+-- Only the shared columns are compared. They are the whole of what travels
+-- on chain; the private tier never does, so an organisation that did not
+-- propose a version holds none of its private values and comparing those
+-- would call every change it receives different.
+SELECT s.version,
+       (s.ledger_id IS NOT DISTINCT FROM $2
+        AND s.status_note IS NOT DISTINCT FROM $3) AS matches
+  FROM mandates s
+ WHERE s.mandate_id = $1;
+
+-- name: ProbeMandateChainVersion :one
+-- What this organisation already holds for one version of a
+-- Mandate, taking a row lock on it: the status it is in, whether the
+-- transaction being recorded is already in its trail, and whether its shared
+-- values are the ones the event carries. RecordFromChain asks this first —
+-- no row means the version is new here and has to be written; a replay means
+-- there is nothing to do; and values that differ mean the two organisations
+-- are not looking at the same proposal.
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.ledger_id IS NOT DISTINCT FROM $4
+        AND h.status_note IS NOT DISTINCT FROM $5) AS matches
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   FOR UPDATE;
+
+-- name: RecordMandateChainVersion :one
+-- Writes a version that arrived from the chain: the shared values from the
+-- event, source CHAIN, the status the chain says it is in, and the one
+-- transaction that carried it as the start of its trail.
+-- The private tier is not on the event and never is: it is carried forward
+-- from this organisation's own mandates_private row, so an organisation
+-- that holds the private data keeps holding it across a change made
+-- elsewhere, and one that does not records NULL rather than a blank.
+INSERT INTO mandates_history (
+  mandate_id, version, base_version, holder, ledger_id, status_note, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, p.holder, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$11::bytea] END, $12::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN mandates_private p ON p.mandate_id = k.id
+RETURNING version;
+
+-- name: AdvanceMandateChainVersion :execrows
+-- Records one chain step on a version this organisation already holds: the
+-- status it has reached, the transaction appended to its trail and the
+-- decision appended to its actions. The snapshot is not touched — whoever
+-- proposed the version is who holds its values, and mandates_history_guard
+-- would refuse a change to them past DRAFT anyway.
+--
+-- The WHERE narrows to the open statuses, so a step can never reopen a
+-- version that was rejected or one the database has already applied.
+UPDATE mandates_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');
+
+-- name: DiscardMandateDraft :execrows
+-- Deletes an abandoned draft, and only a draft. A draft that is thrown away
+-- should not hold the version number it was given — the next proposal takes
+-- it instead, so the numbers this organisation allocates stay the ones the
+-- chain will carry. Every other version is kept: a proposal that was
+-- submitted, even one that was rejected, is part of the record.
+DELETE FROM mandates_history
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status = 'DRAFT';
+
+-- name: SetMandateStatus :execrows
+-- Moves one version between the statuses the application owns and appends
+-- the decision to actions. Which transitions are legal, who may make them
+-- and how many approvals a change needs are the application's to decide;
+-- the database only keeps the set of values closed and refuses to touch a
+-- version it has already applied.
+UPDATE mandates_history
+   SET status = $3,
+       actions = actions || $4::jsonb
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
+
+-- name: ApplyMandate :execrows
+-- Writes the shared tier of one approved version into mandates.
+-- The values are copied from the history row inside the database, so the
+-- current row holds exactly what was approved; mandates_apply_version then
+-- checks that the version may take effect and marks it EFFECTIVE, retiring
+-- the one it replaces. Affects no rows when that version does not exist.
+INSERT INTO mandates (
+  mandate_id, ledger_id, status_note, version, tx_hash, remark
+)
+SELECT h.mandate_id, h.ledger_id, h.status_note, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+    ON CONFLICT (mandate_id) DO UPDATE SET
+       ledger_id = EXCLUDED.ledger_id,
+       status_note = EXCLUDED.status_note,
+       version = EXCLUDED.version,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark;
+
+-- name: ApplyMandatePrivate :execrows
+-- Writes the private tier of one approved version into mandates_private.
+-- The values are copied from the history row inside the database, so the
+-- current row holds exactly what was approved; mandates_apply_version then
+-- checks that the version may take effect and marks it EFFECTIVE, retiring
+-- the one it replaces. Affects no rows when that version does not exist.
+--
+-- It also affects no rows when the version's private columns are all NULL:
+-- this organisation does not hold the private data for it, which is the
+-- normal case for a change another organisation proposed. The shared row is
+-- written either way, and that is what puts the version into effect.
+INSERT INTO mandates_private (
+  mandate_id, holder, version
+)
+SELECT h.mandate_id, h.holder, h.version
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   AND (h.holder IS NOT NULL)
+    ON CONFLICT (mandate_id) DO UPDATE SET
+       holder = EXCLUDED.holder,
+       version = EXCLUDED.version;
+
+-- name: ListMandateHistory :many
+-- Every version of one Mandate, oldest first: the proposals that
+-- were rejected and the drafts that were abandoned as well as the ones that
+-- took effect. Nothing is ever deleted from this table.
+SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1
+ ORDER BY h.version;
+
+-- name: GetMandateAsOf :one
+-- The version of one Mandate that was in effect on a given date.
+-- Only applied versions have a period, so drafts and rejected proposals are
+-- not candidates. The periods abut and do not overlap, so a date before the
+-- first version returns nothing and any later date returns exactly one row.
+SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1
+   AND h.status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1;
+

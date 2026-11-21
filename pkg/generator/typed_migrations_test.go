@@ -1,6 +1,7 @@
 package generator
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -39,34 +40,38 @@ func TestTypedNoProtoChangeNoMigration(t *testing.T) {
 func TestTypedAddFieldTouchesEveryTable(t *testing.T) {
 	cases := []struct {
 		name string
-		// field is inserted into the entity named by message.
-		file, field string
+		// field is inserted into message, which lives in file.
+		file, message, field string
 		// tables the new column must reach.
 		tables []string
 	}{
 		{
-			name:   "shared field of an entity with both tiers",
-			file:   "billing/billing.proto",
-			field:  `  string buyer_ref = 20;`,
-			tables: []string{"invoices", "invoices_history"},
+			name:    "shared field of an entity with both tiers",
+			file:    "billing/billing.proto",
+			message: "Invoice",
+			field:   `  string buyer_ref = 20;`,
+			tables:  []string{"invoices", "invoices_history"},
 		},
 		{
-			name:   "pii field of an entity with both tiers",
-			file:   "billing/billing.proto",
-			field:  `  string buyer_phone = 20 [(sdm.pii) = true];`,
-			tables: []string{"invoices_private", "invoices_history"},
+			name:    "pii field of an entity with both tiers",
+			file:    "billing/billing.proto",
+			message: "Invoice",
+			field:   `  string buyer_phone = 20 [(sdm.pii) = true];`,
+			tables:  []string{"invoices_private", "invoices_history"},
 		},
 		{
-			name:   "field of a shared-only entity",
-			file:   "org/org.proto",
-			field:  `  string registry_no = 20;`,
-			tables: []string{"organisations", "organisations_history"},
+			name:    "field of a shared-only entity",
+			file:    "org/org.proto",
+			message: "Organisation",
+			field:   `  string registry_no = 20;`,
+			tables:  []string{"organisations", "organisations_history"},
 		},
 		{
-			name:   "field of a local entity",
-			file:   "reminder/reminder.proto",
-			field:  `  optional string channel = 20;`,
-			tables: []string{"reminders", "reminders_history"},
+			name:    "field of a local entity",
+			file:    "reminder/reminder.proto",
+			message: "Reminder",
+			field:   `  optional string channel = 20;`,
+			tables:  []string{"reminders", "reminders_history"},
 		},
 	}
 
@@ -78,7 +83,7 @@ func TestTypedAddFieldTouchesEveryTable(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			after, err := PlanDeclarativeMigrations(&before.State,
-				typedSchemas(t, withField(t, tc.file, tc.field)))
+				typedSchemas(t, withField(t, tc.file, tc.message, tc.field)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -110,7 +115,7 @@ func TestTypedAddFieldTouchesEveryTable(t *testing.T) {
 // TestTypedDropFieldWarns checks that losing a column is reported as the
 // destructive change it is, on both tables.
 func TestTypedDropFieldWarns(t *testing.T) {
-	withExtra := withField(t, "org/org.proto", `  string registry_no = 20;`)
+	withExtra := withField(t, "org/org.proto", "Organisation", `  string registry_no = 20;`)
 	with, err := PlanDeclarativeMigrations(nil, typedSchemas(t, withExtra))
 	if err != nil {
 		t.Fatal(err)
@@ -194,18 +199,28 @@ func TestTypedSQLTypeChangeMigrates(t *testing.T) {
 
 // withField returns the fixture set with one extra field spliced into the last
 // message of one file, just before its closing brace.
-func withField(t *testing.T, file, field string) map[string]string {
+func withField(t *testing.T, file, message, field string) map[string]string {
 	t.Helper()
 	out := typedSources()
 	src, ok := out[file]
 	if !ok {
 		t.Fatalf("no fixture %s", file)
 	}
-	i := strings.LastIndex(src, "}")
-	if i < 0 {
-		t.Fatalf("%s: no closing brace", file)
+	// The message's own closing brace: the first one at column zero after its
+	// declaration. The fixtures indent everything inside a message, so this
+	// does not need a proto parser — but it does need to be the named
+	// message's brace rather than the file's last one, because a file holds
+	// several entities.
+	start := strings.Index(src, "message "+message+" {")
+	if start < 0 {
+		t.Fatalf("%s: no message %s", file, message)
 	}
-	out[file] = src[:i] + field + "\n" + src[i:]
+	end := strings.Index(src[start:], "\n}\n")
+	if end < 0 {
+		t.Fatalf("%s: message %s has no closing brace", file, message)
+	}
+	at := start + end + 1
+	out[file] = src[:at] + field + "\n" + src[at:]
 	return out
 }
 
@@ -258,4 +273,124 @@ func sqlTypeOf(state MigrationsState, message, field string) string {
 		return f.SQLType
 	}
 	return ""
+}
+
+// TestTypedVersioningSwitchMigrates covers (sdm.versioned) changing in each
+// direction: the history table, the triggers and the version column come and
+// go together, and the direction that loses versions is refused unless the
+// caller said to allow it.
+func TestTypedVersioningSwitchMigrates(t *testing.T) {
+	versioned := typedSources()
+	unversioned := withOption(t, "reminder/reminder.proto", "Reminder",
+		`  option (sdm.versioned) = false;`)
+
+	t.Run("versioned to unversioned", func(t *testing.T) {
+		before := baselineState(t, typedSchemas(t, versioned))
+		plan, err := PlanDeclarativeMigrations(before, typedSchemas(t, unversioned))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Files) != 1 {
+			t.Fatalf("planned %d migrations, want 1", len(plan.Files))
+		}
+		up, _, _ := strings.Cut(plan.Files[0].Content, "-- +goose Down")
+		for _, want := range []string{
+			"DROP TABLE IF EXISTS reminders_history",
+			"DROP TRIGGER IF EXISTS reminders_apply_version_trigger ON reminders",
+			"DROP TRIGGER IF EXISTS reminders_history_guard_trigger ON reminders_history",
+			"DROP FUNCTION IF EXISTS reminders_apply_version()",
+			"DROP FUNCTION IF EXISTS reminders_history_guard()",
+			"ALTER TABLE reminders DROP COLUMN version",
+		} {
+			if !strings.Contains(up, want) {
+				t.Errorf("the migration does not %q:\n%s", want, up)
+			}
+		}
+		if got := plan.HistoryDrops; len(got) != 1 || got[0] != "reminders_history" {
+			t.Errorf("HistoryDrops = %v, want [reminders_history]", got)
+		}
+	})
+
+	t.Run("unversioned to versioned", func(t *testing.T) {
+		before := baselineState(t, typedSchemas(t, unversioned))
+		plan, err := PlanDeclarativeMigrations(before, typedSchemas(t, versioned))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Files) != 1 {
+			t.Fatalf("planned %d migrations, want 1", len(plan.Files))
+		}
+		up, _, _ := strings.Cut(plan.Files[0].Content, "-- +goose Down")
+		for _, want := range []string{
+			"CREATE TABLE IF NOT EXISTS reminders_history",
+			"CREATE TRIGGER reminders_apply_version_trigger",
+			"CREATE TRIGGER reminders_history_guard_trigger",
+			"ALTER TABLE reminders ADD COLUMN version INTEGER NOT NULL",
+		} {
+			if !strings.Contains(up, want) {
+				t.Errorf("the migration does not %q:\n%s", want, up)
+			}
+		}
+		// Nothing is lost going this way, so nothing has to be allowed.
+		if len(plan.HistoryDrops) != 0 {
+			t.Errorf("HistoryDrops = %v, want none", plan.HistoryDrops)
+		}
+	})
+
+	t.Run("dropping history needs the flag", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, _, err := WriteDeclarativeMigrations(dir, typedSchemas(t, versioned), DeclarativeOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		written, _, err := WriteDeclarativeMigrations(dir, typedSchemas(t, unversioned), DeclarativeOptions{})
+		if err == nil {
+			t.Fatal("dropping a history table without --allow-drop-history was allowed")
+		}
+		if !strings.Contains(err.Error(), "reminders_history") ||
+			!strings.Contains(err.Error(), "--allow-drop-history") {
+			t.Errorf("the refusal does not say what to do about it: %v", err)
+		}
+		if len(written) != 0 {
+			t.Errorf("the refused run wrote %v", written)
+		}
+		after, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(after) != len(before) {
+			t.Errorf("the refused run left %d files, want the %d it started with", len(after), len(before))
+		}
+
+		written, _, err = WriteDeclarativeMigrations(dir, typedSchemas(t, unversioned),
+			DeclarativeOptions{AllowDropHistory: true})
+		if err != nil {
+			t.Fatalf("with --allow-drop-history: %v", err)
+		}
+		if len(written) != 1 {
+			t.Errorf("with --allow-drop-history wrote %v, want one migration", written)
+		}
+	})
+}
+
+// withOption returns the fixture sources with one message option added to the
+// named message.
+func withOption(t *testing.T, file, message, option string) map[string]string {
+	t.Helper()
+	out := typedSources()
+	src, ok := out[file]
+	if !ok {
+		t.Fatalf("no fixture %s", file)
+	}
+	at := strings.Index(src, "message "+message+" {")
+	if at < 0 {
+		t.Fatalf("%s: no message %s", file, message)
+	}
+	at += len("message " + message + " {")
+	out[file] = src[:at] + "\n" + option + src[at:]
+	return out
 }

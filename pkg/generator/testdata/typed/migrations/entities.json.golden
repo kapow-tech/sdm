@@ -32,6 +32,84 @@
             "column_type": "BOOLEAN"
           }
         ]
+      },
+      {
+        "message": "Ledger",
+        "kind": "shared+private",
+        "table": "ledgers",
+        "private": "ledgers_private",
+        "unversioned": true,
+        "fields": [
+          {
+            "name": "ledger_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "account_ref",
+            "tier": "private",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "org_id",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "label",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "currency",
+            "tier": "shared",
+            "column_type": "char(3)",
+            "sql_type": "char(3)",
+            "check": "currency = upper(currency)"
+          },
+          {
+            "name": "balance",
+            "tier": "shared",
+            "column_type": "BIGINT",
+            "check": "balance \u003e= 0"
+          },
+          {
+            "name": "note",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "message": "Device",
+        "kind": "local",
+        "table": "devices",
+        "unversioned": true,
+        "fields": [
+          {
+            "name": "device_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "owner",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "label",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "last_seen_ms",
+            "tier": "shared",
+            "column_type": "BIGINT"
+          }
+        ]
       }
     ]
   },
@@ -139,6 +217,37 @@
             "name": "metadata",
             "tier": "shared",
             "column_type": "JSONB"
+          }
+        ]
+      },
+      {
+        "message": "Mandate",
+        "kind": "shared+private",
+        "table": "mandates",
+        "private": "mandates_private",
+        "history": "mandates_history",
+        "fields": [
+          {
+            "name": "mandate_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "ledger_id",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "status_note",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "holder",
+            "tier": "private",
+            "column_type": "TEXT",
+            "nullable": true
           }
         ]
       }

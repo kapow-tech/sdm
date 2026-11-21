@@ -81,7 +81,7 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 	base := declSchemas(t, fixtureSources(), true, false)
 
 	// First run: baseline + state.
-	written, warns, err := WriteDeclarativeMigrations(dir, base)
+	written, warns, err := WriteDeclarativeMigrations(dir, base, DeclarativeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 	before, beforeTimes := snapshot()
 
 	// Second identical run: nothing written, nothing touched.
-	written, warns0, err := WriteDeclarativeMigrations(dir, base)
+	written, warns0, err := WriteDeclarativeMigrations(dir, base, DeclarativeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 
 	// Added field: exactly one new file, state updated.
 	src := variantSources(t, "  int64  amount     = 6;", "  int64  amount     = 6;\n  string note = 12 [(sdm.pii) = true];")
-	written, warns, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
+	written, warns, err = WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false), DeclarativeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,11 +169,11 @@ func TestWriteDeclarativeMigrations(t *testing.T) {
 
 func TestWriteDeclarativeMigrationsDestructiveWarns(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "m")
-	if _, _, err := WriteDeclarativeMigrations(dir, declSchemas(t, fixtureSources(), true, false)); err != nil {
+	if _, _, err := WriteDeclarativeMigrations(dir, declSchemas(t, fixtureSources(), true, false), DeclarativeOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	src := variantSources(t, "  string buyer_gst  = 3 [(sdm.pii) = true, (sdm.hashed) = true];\n", "")
-	written, warns, err := WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false))
+	written, warns, err := WriteDeclarativeMigrations(dir, declSchemas(t, src, true, false), DeclarativeOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,14 +192,14 @@ func TestWriteDeclarativeMigrationsGuards(t *testing.T) {
 
 	// Planned file already on disk.
 	dir := filepath.Join(t.TempDir(), "m")
-	if _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
+	if _, _, err := WriteDeclarativeMigrations(dir, base, DeclarativeOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	clash := filepath.Join(dir, "00004_invoice_add_note.sql")
 	if err := os.WriteFile(clash, []byte("mine\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := WriteDeclarativeMigrations(dir, next); err == nil {
+	if _, _, err := WriteDeclarativeMigrations(dir, next, DeclarativeOptions{}); err == nil {
 		t.Errorf("expected error for existing file")
 	}
 	if b, _ := os.ReadFile(clash); string(b) != "mine\n" {
@@ -208,14 +208,14 @@ func TestWriteDeclarativeMigrationsGuards(t *testing.T) {
 
 	// Stale state.
 	dir2 := filepath.Join(t.TempDir(), "m")
-	if _, _, err := WriteDeclarativeMigrations(dir2, base); err != nil {
+	if _, _, err := WriteDeclarativeMigrations(dir2, base, DeclarativeOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	extra := filepath.Join(dir2, "00009_x.sql")
 	if err := os.WriteFile(extra, []byte(MigrationHeader+"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := WriteDeclarativeMigrations(dir2, next)
+	_, _, err := WriteDeclarativeMigrations(dir2, next, DeclarativeOptions{})
 	if err == nil || !strings.Contains(err.Error(), "out of date") {
 		t.Errorf("expected out-of-date error, got %v", err)
 	}
@@ -227,7 +227,7 @@ func TestDeclarativeUnreadableOwnedFile(t *testing.T) {
 	}
 	base := declSchemas(t, fixtureSources(), true, false)
 	dir := filepath.Join(t.TempDir(), "migrations")
-	if _, _, err := WriteDeclarativeMigrations(dir, base); err != nil {
+	if _, _, err := WriteDeclarativeMigrations(dir, base, DeclarativeOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	p := filepath.Join(dir, RenderPerProtoMigrations(base)[0].Name)
@@ -236,7 +236,7 @@ func TestDeclarativeUnreadableOwnedFile(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(p, 0644) })
 
-	_, _, err := WriteDeclarativeMigrations(dir, base)
+	_, _, err := WriteDeclarativeMigrations(dir, base, DeclarativeOptions{})
 	if err == nil {
 		t.Fatal("expected error")
 	}

@@ -17,6 +17,13 @@ type DeclarativePlan struct {
 	State MigrationsState
 	// Warnings describe destructive changes, one per affected object.
 	Warnings []string
+	// HistoryDrops names the history tables this plan drops, one per entity
+	// that went from versioned to unversioned. It is the one destructive
+	// change the generator refuses by default: every other warning is about
+	// a column or a table the proto stopped describing, while this one throws
+	// away every version of an object that is still there. The caller decides
+	// — sdm generate --allow-drop-history is the yes.
+	HistoryDrops []string
 }
 
 // migStep is one reversible unit of a migration. Up runs the up statements in
@@ -37,6 +44,35 @@ type primaryChange struct {
 }
 
 func objKey(o SchemaObject) string { return string(o.Kind) + "\x00" + o.Name }
+
+// historyDrops names the history tables that exist in prev and not in current
+// — an entity that was versioned and is now (sdm.versioned) = false.
+//
+// It reads the recorded entities rather than looking for dropped tables whose
+// name ends in _history: the state says which table was an entity's history
+// table, so an ordinary table a proto happens to call that is not mistaken for
+// one.
+func historyDrops(prev, current []ProtoSchema) []string {
+	kept := map[string]string{}
+	for _, s := range current {
+		for _, e := range s.Entities {
+			kept[e.Message] = e.History
+		}
+	}
+	var out []string
+	for _, s := range prev {
+		for _, e := range s.Entities {
+			if e.History == "" {
+				continue
+			}
+			if now, ok := kept[e.Message]; ok && now == "" {
+				out = append(out, e.History)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 // PlanDeclarativeMigrations diffs the previous state against the current
 // schemas. It does no I/O and is deterministic.
@@ -101,8 +137,9 @@ func PlanDeclarativeMigrations(prev *MigrationsState, current []ProtoSchema) (De
 			Name:    MigrationFileName(n, p.slug(touched)),
 			Content: RenderGooseMigration(up, down, notes),
 		}},
-		State:    MigrationsState{Version: MigrationsStateVersion, LastNumber: n, Protos: current},
-		Warnings: p.warnings,
+		State:        MigrationsState{Version: MigrationsStateVersion, LastNumber: n, Protos: current},
+		Warnings:     p.warnings,
+		HistoryDrops: historyDrops(prev.Protos, current),
 	}, nil
 }
 

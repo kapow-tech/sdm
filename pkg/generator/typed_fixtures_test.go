@@ -5,8 +5,11 @@ package generator
 // both tiers, one with shared fields only, a local one, the annotations that
 // are new in this mode, and a foreign key from one file into another.
 
-// typedOrgProto is the referenced entity: shared fields only, so no private
-// tier, plus a type override and a CHECK.
+// typedOrgProto holds the referenced entity — shared fields only, so no
+// private tier, plus a type override and a CHECK — and the two unversioned
+// entities: one with a private tier, one local. Between them and the other two
+// files the fixtures cover all four combinations of
+// (sdm.local) x (sdm.versioned).
 const typedOrgProto = `syntax = "proto3";
 package org;
 
@@ -19,6 +22,33 @@ message Organisation {
   string name    = 2 [(sdm.unique) = true];
   string country = 3 [(sdm.sql_type) = "char(2)", (sdm.check) = "country = upper(country)"];
   bool   active  = 4;
+}
+
+// Ledger is unversioned with a private tier: two current tables, no history,
+// no triggers, and a foreign key from an unversioned entity into a versioned
+// one.
+message Ledger {
+  option (sdm.versioned) = false;
+
+  string ledger_id   = 1 [(sdm.primary_key) = true];
+  string account_ref = 2 [(sdm.pii) = true, (sdm.query_index) = true];
+  string org_id      = 3 [(sdm.references) = "Organisation.org_id", (sdm.query_index) = true];
+  string label       = 4 [(sdm.unique) = true];
+  string currency    = 5 [(sdm.sql_type) = "char(3)", (sdm.check) = "currency = upper(currency)"];
+  int64  balance     = 6 [(sdm.check) = "balance >= 0"];
+  optional string note = 7;
+}
+
+// Device is unversioned and local: one table, and (sdm.pii) has no tier to
+// hide from, so owner is an ordinary column on it.
+message Device {
+  option (sdm.local) = true;
+  option (sdm.versioned) = false;
+
+  string device_id    = 1 [(sdm.primary_key) = true];
+  string owner        = 2 [(sdm.pii) = true];
+  string label        = 3 [(sdm.unique) = true];
+  int64  last_seen_ms = 4 [(sdm.query_index) = true];
 }
 `
 
@@ -74,6 +104,15 @@ message Invoice {
   optional Money total = 15;
   repeated Money lines = 16;
   string metadata   = 17 [(sdm.json) = true];
+}
+
+// Mandate is versioned and points at an unversioned entity: the foreign key
+// the other way round from Ledger's.
+message Mandate {
+  string mandate_id  = 1 [(sdm.primary_key) = true];
+  string ledger_id   = 2 [(sdm.references) = "Ledger.ledger_id", (sdm.query_index) = true];
+  string status_note = 3;
+  optional string holder = 4 [(sdm.pii) = true];
 }
 `
 

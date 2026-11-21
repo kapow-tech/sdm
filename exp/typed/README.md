@@ -86,6 +86,14 @@ refusing to be shortened or reordered while accepting an append,
 `DiscardDraft` giving a version number back and refusing anything that is not
 a draft, and a rejection leaving nothing in effect while keeping its number.
 
+**`lifecycle_test.go`**'s `TestEffectiveRowCannotBeEdited` is the one to read
+for what the apply trigger guarantees: an `UPDATE` of a current row in place —
+either tier — is refused with `SD005` even though the version it names is
+unchanged, while re-applying the version in effect is accepted and changes
+nothing. `chain_test.go`'s `TestChainFullReplayTouchesNothing` is the same
+property from the applier's side: a whole chain replayed over existing history
+writes neither a version nor a row.
+
 **`effective_date_test.go`** — the date a version takes effect from, when the
 applier names it. One applied with `sdm.WithEffectiveDate` on a date that is in
 the future on any day the test runs: the period starts there, `AsOf` changes
@@ -97,6 +105,20 @@ give: two versions applied from chain events, each naming its date, are
 recorded; the Invoice is deleted outright — every row, both current tables and
 the history — and the same two events are replayed, which has to produce the
 same two periods. It cannot, if an apply writes the day it runs on.
+
+**`unversioned_test.go`** — the other half of the matrix. Ledger is
+`(sdm.versioned) = false` with a private tier, Device is unversioned and
+local, and Mandate is versioned and points at Ledger, so with Organisation,
+Invoice and Reminder the fixtures cover every combination of `(sdm.local)` and
+`(sdm.versioned)` and both foreign-key directions across the versioning
+boundary. It checks the shape in the catalogue — the history tables that do
+not exist, the `version` columns that are not there, the triggers that are not
+installed — then the four direct writes and what each one refuses: a second
+insert, an update or delete of a row that is not there
+(`sdm.ErrNoSuchObject`), a CHECK, a UNIQUE and a foreign key. The
+versioned-to-unversioned key is the interesting one: a Mandate naming a Ledger
+that does not exist is *proposable*, because the history table carries no
+foreign key, and the violation arrives when it is applied.
 
 **`read_test.go`** — the read surface and the constraints. The three entity
 kinds and what distinguishes them, a field-by-field round trip proving each

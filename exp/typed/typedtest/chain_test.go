@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/kapow-tech/sdm/exp/typed/registry"
 	"github.com/kapow-tech/sdm/pkg/sdm"
@@ -564,5 +566,76 @@ func TestChainStaleProposal(t *testing.T) {
 	if cur.Version != v1+1 || cur.Invoice.Amount != "777" {
 		t.Errorf("current = version %d amount %q, want version %d amount 777",
 			cur.Version, cur.Invoice.Amount, v1+1)
+	}
+}
+
+// TestChainFullReplayTouchesNothing is the rebuild case: an organisation that
+// kept its history table and replays the chain over it has to end up where it
+// started. Every RecordFromChain is a no-op on its transaction hash, and
+// applying a version that is already in effect is accepted and changes
+// nothing, so the second pass writes neither a version nor a row.
+func TestChainFullReplayTouchesNothing(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	id := uniqueID("inv")
+	m := sampleInvoice(id, newOrg(t))
+	on := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	submitted := []byte{0x51}
+	approved := []byte{0x52}
+
+	// The chain, as four steps: proposed, approved, and the apply the
+	// organisation does when it wants the version in effect.
+	replay := func() {
+		if err := repo.RecordFromChain(ctx, m, 1, 0, sdm.StatusInApproval, submitted,
+			sdm.Action{Decision: "SUBMITTED"}); err != nil {
+			t.Fatalf("record IN_APPROVAL: %v", err)
+		}
+		if err := repo.RecordFromChain(ctx, m, 1, 0, sdm.StatusApproved, approved,
+			sdm.Action{Decision: "APPROVED"}); err != nil {
+			t.Fatalf("record APPROVED: %v", err)
+		}
+		if err := repo.Apply(ctx, id, 1, sdm.WithEffectiveDate(on)); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+
+	replay()
+	before, err := repo.History(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curBefore, err := repo.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	replay()
+	after, err := repo.History(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curAfter, err := repo.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(after) != len(before) {
+		t.Fatalf("the replay wrote %d versions, want the %d that were there", len(after), len(before))
+	}
+	a, b := after[0], before[0]
+	if a.Status != b.Status {
+		t.Errorf("status %s, was %s", a.Status, b.Status)
+	}
+	if hexes(a.TxHashes) != hexes(b.TxHashes) {
+		t.Errorf("tx_hashes %s, were %s: a replayed step must not be appended", hexes(a.TxHashes), hexes(b.TxHashes))
+	}
+	if len(a.Actions) != len(b.Actions) {
+		t.Errorf("%d actions, were %d", len(a.Actions), len(b.Actions))
+	}
+	if !equalDatePtr(a.EffectiveFrom, b.EffectiveFrom) || !equalDatePtr(a.EffectiveTo, b.EffectiveTo) {
+		t.Errorf("period %v..%v, was %v..%v", a.EffectiveFrom, a.EffectiveTo, b.EffectiveFrom, b.EffectiveTo)
+	}
+	if curAfter.Version != curBefore.Version || !proto.Equal(curAfter.Invoice, curBefore.Invoice) {
+		t.Errorf("the current row changed: version %d, was %d", curAfter.Version, curBefore.Version)
 	}
 }

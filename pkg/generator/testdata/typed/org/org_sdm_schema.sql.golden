@@ -117,9 +117,20 @@ BEGIN
     END IF;
   END IF;
 
-  -- Already promoted: the other current table of this entity is being
-  -- written for the same version, in the same transaction.
+  -- Already promoted: either the other current table of this entity is
+  -- being written for the same version in the same transaction, or an
+  -- apply is being replayed. Allowed, but only with this version's own
+  -- values: a current row may never drift from the version it names, so
+  -- an in-place edit that keeps the version number is refused here.
   IF h.status = 'EFFECTIVE' THEN
+    IF TG_TABLE_NAME = 'organisations' THEN
+      IF (NEW.name, NEW.country, NEW.active)
+         IS DISTINCT FROM
+         (h.name, h.country, h.active) THEN
+        RAISE EXCEPTION 'sdm: organisations % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.org_id, NEW.version
+          USING ERRCODE = 'SD005';
+      END IF;
+    END IF;
     RETURN NEW;
   END IF;
 
@@ -164,4 +175,41 @@ DROP TRIGGER IF EXISTS organisations_apply_version_trigger ON organisations;
 CREATE TRIGGER organisations_apply_version_trigger
 BEFORE INSERT OR UPDATE ON organisations
 FOR EACH ROW EXECUTE FUNCTION organisations_apply_version();
+
+CREATE TABLE IF NOT EXISTS ledgers (
+  ledger_id TEXT NOT NULL,
+  org_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  currency char(3) NOT NULL CHECK (currency = upper(currency)),
+  balance BIGINT NOT NULL CHECK (balance >= 0),
+  note TEXT,
+  tx_hash BYTEA,
+  remark TEXT,
+  PRIMARY KEY (ledger_id),
+  FOREIGN KEY (org_id) REFERENCES organisations(org_id),
+  UNIQUE (label)
+);
+
+CREATE TABLE IF NOT EXISTS ledgers_private (
+  ledger_id TEXT NOT NULL,
+  account_ref TEXT NOT NULL,
+  PRIMARY KEY (ledger_id)
+);
+
+CREATE INDEX IF NOT EXISTS ledgers_private_account_ref_idx ON ledgers_private (account_ref);
+
+CREATE INDEX IF NOT EXISTS ledgers_org_id_idx ON ledgers (org_id);
+
+CREATE TABLE IF NOT EXISTS devices (
+  device_id TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  label TEXT NOT NULL,
+  last_seen_ms BIGINT NOT NULL,
+  tx_hash BYTEA,
+  remark TEXT,
+  PRIMARY KEY (device_id),
+  UNIQUE (label)
+);
+
+CREATE INDEX IF NOT EXISTS devices_last_seen_ms_idx ON devices (last_seen_ms);
 

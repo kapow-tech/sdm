@@ -28,7 +28,11 @@ var (
 	outputDir string
 	engine    string
 	storage   string
-	version   = "dev"
+	// allowDropHistory answers the one destructive change the generator
+	// refuses on its own: a (sdm.versioned) entity that stops being one, so
+	// its history table goes.
+	allowDropHistory bool
+	version          = "dev"
 )
 
 func main() {
@@ -72,6 +76,8 @@ func newRootCmd() *cobra.Command {
 	generateCmd.Flags().StringVar(&cfgFile, "cfg", "sdm.cfg.yaml", "Config file sdm.cfg.yaml")
 	generateCmd.Flags().StringVar(&engine, "engine", "", "Persistence engine to generate for: gorm (default) or sqlc")
 	generateCmd.Flags().StringVar(&storage, "storage", "", "Table layout for the sqlc engine: chain (default) or typed-versioned")
+	generateCmd.Flags().BoolVar(&allowDropHistory, "allow-drop-history", false,
+		"Allow a migration that drops an entity's history table, which switching it to (sdm.versioned) = false asks for. Every version of every object in it is lost and nothing recreates it")
 
 	rootCmd.AddCommand(configCmd)
 	rootCmd.AddCommand(setupCmd)
@@ -653,7 +659,8 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	}
 
 	if effEngine == config.EngineSqlc && migrationsMode == config.MigrationsModeDeclarative {
-		written, warnings, err := generator.WriteDeclarativeMigrations(migrationsDir, migrationSchemas)
+		written, warnings, err := generator.WriteDeclarativeMigrations(migrationsDir, migrationSchemas,
+			generator.DeclarativeOptions{AllowDropHistory: allowDropHistory})
 		if err != nil {
 			return fmt.Errorf("failed to write migrations: %w", err)
 		}

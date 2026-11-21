@@ -14,6 +14,10 @@ import (
 // write path is: a change is proposed, the application decides on it, and then
 // it is applied. Nothing writes a current row directly.
 //
+// An unversioned entity — (sdm.versioned) = false — has the read half of that
+// and four direct writes instead of the rest: Insert, Update, Upsert, Delete.
+// See typed_plain.go.
+//
 //	Get / GetWithOpen / List / Count    the version in effect
 //	Propose / SetStatus / DiscardDraft  this organisation's own draft
 //	RecordFromChain                     one step of the approval, as the chain
@@ -120,7 +124,13 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	if n.Kind.hasPrivate() {
 		g.P("//   ", n.Private, strings.Repeat(" ", max(1, 24-len(n.Private))), "its (sdm.pii) tier, written separately")
 	}
-	g.P("//   ", n.History, strings.Repeat(" ", max(1, 24-len(n.History))), "every version, as a full typed snapshot")
+	if n.Versioned {
+		g.P("//   ", n.History, strings.Repeat(" ", max(1, 24-len(n.History))), "every version, as a full typed snapshot")
+	} else {
+		g.P("//")
+		g.P("// (sdm.versioned) = false: no history table, no proposal lifecycle, no")
+		g.P("// triggers. The current table", plural(n.Kind.hasPrivate()), " above ", isAre(n.Kind.hasPrivate()), " written directly.")
+	}
 	g.P("// ", strings.Repeat("─", 70))
 	g.P()
 
@@ -150,9 +160,15 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P()
 
 	// ── Row types ───────────────────────────────────────────────────────────
-	g.P("// ", model, "Current is the version of ", article(model), " ", model, " that is in effect:")
-	g.P("// the typed values as ", article(model), " ", model, ", plus which version they are and")
-	g.P("// where they came from.")
+	if n.Versioned {
+		g.P("// ", model, "Current is the version of ", article(model), " ", model, " that is in effect:")
+		g.P("// the typed values as ", article(model), " ", model, ", plus which version they are and")
+		g.P("// where they came from.")
+	} else {
+		g.P("// ", model, "Current is one ", model, " as the current table", plural(n.Kind.hasPrivate()), " hold ", itThem(n.Kind.hasPrivate()), ":")
+		g.P("// the typed values as ", article(model), " ", model, ", plus where the row came from.")
+		g.P("// There is no version: ", model, " is (sdm.versioned) = false.")
+	}
 	g.P("type ", model, "Current struct {")
 	if n.Kind.hasPrivate() {
 		g.P("  // ", model, " is the object as the two current tables hold it. One read")
@@ -161,8 +177,10 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 		g.P("  // ", model, " is the object as ", n.Table, " holds it.")
 	}
 	g.P("  ", model, " *", model)
-	g.P("  // Version is the history version this row holds.")
-	g.P("  Version int32")
+	if n.Versioned {
+		g.P("  // Version is the history version this row holds.")
+		g.P("  Version int32")
+	}
 	if n.Kind == typedLocal {
 		g.P("  // TxHash is always nil for ", model, ": (sdm.local) means the object never")
 		g.P("  // goes on chain, so no transaction ever produced one of its versions. The")
@@ -177,46 +195,49 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("}")
 	g.P()
 
-	g.P("// ", model, "Version is one row of ", n.History, ": a full typed snapshot of")
-	g.P("// ", article(model), " ", model, " at one version, with the proposal's own bookkeeping.")
-	g.P("// Every version is kept, including the drafts that were abandoned and the")
-	g.P("// proposals that were rejected.")
-	g.P("type ", model, "Version struct {")
-	if n.Kind.hasPrivate() {
-		g.P("  // ", model, " is the snapshot: both tiers together, as proposed.")
-	} else {
-		g.P("  // ", model, " is the snapshot, as proposed.")
+	if n.Versioned {
+		g.P("// ", model, "Version is one row of ", n.History, ": a full typed snapshot of")
+		g.P("// ", article(model), " ", model, " at one version, with the proposal's own bookkeeping.")
+		g.P("// Every version is kept, including the drafts that were abandoned and the")
+		g.P("// proposals that were rejected.")
+		g.P("type ", model, "Version struct {")
+		if n.Kind.hasPrivate() {
+			g.P("  // ", model, " is the snapshot: both tiers together, as proposed.")
+		} else {
+			g.P("  // ", model, " is the snapshot, as proposed.")
+		}
+		g.P("  ", model, " *", model)
+		g.P("  // Version numbers a version within one object, from 1.")
+		g.P("  Version int32")
+		g.P("  // BaseVersion is the version this one was proposed against, nil for the")
+		g.P("  // first. Applying checks it against the version in effect, so a proposal")
+		g.P("  // cannot silently overwrite a change made while it was being decided on.")
+		g.P("  BaseVersion *int32")
+		g.P("  Status      sdm.ProposalStatus")
+		g.P("  // EffectiveFrom and EffectiveTo bound the period this version was in")
+		g.P("  // effect, as [from, to): EffectiveTo is nil while it still is. Both are nil")
+		g.P("  // until the version is applied.")
+		g.P("  EffectiveFrom *time.Time")
+		g.P("  EffectiveTo   *time.Time")
+		g.P("  // Source is USER for a proposal made here and CHAIN for a version this")
+		g.P("  // organisation first learned about from the chain.")
+		g.P("  Source *string")
+		g.P("  // TxHashes is every chain transaction recorded against this version, in")
+		g.P("  // the order they arrived: a version is proposed and then approved, each")
+		g.P("  // step in its own transaction. The current row carries the last of them.")
+		g.P("  // It is append-only — the database refuses a write that rewrites or drops")
+		g.P("  // an entry.")
+		g.P("  TxHashes [][]byte")
+		g.P("  ProposedBy    *string")
+		g.P("  ProposedByOrg *string")
+		g.P("  ProposedAt    *time.Time")
+		g.P("  // Actions is the decision trail: one entry per SetStatus call.")
+		g.P("  Actions []sdm.Action")
+		g.P("  Remark  *string")
+		g.P("}")
+		g.P()
+
 	}
-	g.P("  ", model, " *", model)
-	g.P("  // Version numbers a version within one object, from 1.")
-	g.P("  Version int32")
-	g.P("  // BaseVersion is the version this one was proposed against, nil for the")
-	g.P("  // first. Applying checks it against the version in effect, so a proposal")
-	g.P("  // cannot silently overwrite a change made while it was being decided on.")
-	g.P("  BaseVersion *int32")
-	g.P("  Status      sdm.ProposalStatus")
-	g.P("  // EffectiveFrom and EffectiveTo bound the period this version was in")
-	g.P("  // effect, as [from, to): EffectiveTo is nil while it still is. Both are nil")
-	g.P("  // until the version is applied.")
-	g.P("  EffectiveFrom *time.Time")
-	g.P("  EffectiveTo   *time.Time")
-	g.P("  // Source is USER for a proposal made here and CHAIN for a version this")
-	g.P("  // organisation first learned about from the chain.")
-	g.P("  Source *string")
-	g.P("  // TxHashes is every chain transaction recorded against this version, in")
-	g.P("  // the order they arrived: a version is proposed and then approved, each")
-	g.P("  // step in its own transaction. The current row carries the last of them.")
-	g.P("  // It is append-only — the database refuses a write that rewrites or drops")
-	g.P("  // an entry.")
-	g.P("  TxHashes [][]byte")
-	g.P("  ProposedBy    *string")
-	g.P("  ProposedByOrg *string")
-	g.P("  ProposedAt    *time.Time")
-	g.P("  // Actions is the decision trail: one entry per SetStatus call.")
-	g.P("  Actions []sdm.Action")
-	g.P("  Remark  *string")
-	g.P("}")
-	g.P()
 
 	// ── Scanners ────────────────────────────────────────────────────────────
 	generateTypedScanners(g, msg, n)
@@ -260,29 +281,32 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("}")
 	g.P()
 
-	// ── GetWithOpen ─────────────────────────────────────────────────────────
-	g.P("// GetWithOpen reads the version in effect and the open proposal together.")
-	g.P("// Either may be absent: ", article(model), " ", model, " whose first version is still being")
-	g.P("// decided on has a proposal and no current row, and one nobody is editing has")
-	g.P("// a current row and no proposal. Both nil means there is no such ", model, ".")
-	g.P("func (r *", model, "Repo) GetWithOpen(ctx context.Context, ", keyParam, " ", keyType, ") (*", model, "Current, *", model, "Version, error) {")
-	g.P("  var (")
-	g.P("    cur  ", lower, "CurrentRow")
-	g.P("    open ", lower, "VersionRow")
-	g.P("  )")
-	g.P("  dests := append(cur.dests(), open.dests()...)")
-	g.P("  if err := r.db.QueryRow(ctx, ", q.WithOpen.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ").Scan(dests...); err != nil {")
-	g.P("    return nil, nil, err")
-	g.P("  }")
-	g.P("  current, err := cur.current()")
-	g.P("  if err != nil && !errors.Is(err, pgx.ErrNoRows) { return nil, nil, err }")
-	g.P("  if errors.Is(err, pgx.ErrNoRows) { current = nil }")
-	g.P("  proposal, err := open.asVersion()")
-	g.P("  if err != nil && !errors.Is(err, pgx.ErrNoRows) { return nil, nil, err }")
-	g.P("  if errors.Is(err, pgx.ErrNoRows) { proposal = nil }")
-	g.P("  return current, proposal, nil")
-	g.P("}")
-	g.P()
+	if n.Versioned {
+		// ── GetWithOpen ─────────────────────────────────────────────────────────
+		g.P("// GetWithOpen reads the version in effect and the open proposal together.")
+		g.P("// Either may be absent: ", article(model), " ", model, " whose first version is still being")
+		g.P("// decided on has a proposal and no current row, and one nobody is editing has")
+		g.P("// a current row and no proposal. Both nil means there is no such ", model, ".")
+		g.P("func (r *", model, "Repo) GetWithOpen(ctx context.Context, ", keyParam, " ", keyType, ") (*", model, "Current, *", model, "Version, error) {")
+		g.P("  var (")
+		g.P("    cur  ", lower, "CurrentRow")
+		g.P("    open ", lower, "VersionRow")
+		g.P("  )")
+		g.P("  dests := append(cur.dests(), open.dests()...)")
+		g.P("  if err := r.db.QueryRow(ctx, ", q.WithOpen.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ").Scan(dests...); err != nil {")
+		g.P("    return nil, nil, err")
+		g.P("  }")
+		g.P("  current, err := cur.current()")
+		g.P("  if err != nil && !errors.Is(err, pgx.ErrNoRows) { return nil, nil, err }")
+		g.P("  if errors.Is(err, pgx.ErrNoRows) { current = nil }")
+		g.P("  proposal, err := open.asVersion()")
+		g.P("  if err != nil && !errors.Is(err, pgx.ErrNoRows) { return nil, nil, err }")
+		g.P("  if errors.Is(err, pgx.ErrNoRows) { proposal = nil }")
+		g.P("  return current, proposal, nil")
+		g.P("}")
+		g.P()
+
+	}
 
 	// ── List / Count ────────────────────────────────────────────────────────
 	g.P("// List reads one page of the ", model, " versions in effect, narrowed by filter")
@@ -331,6 +355,13 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("  return total, nil")
 	g.P("}")
 	g.P()
+
+	if !n.Versioned {
+		// No proposal, no approval, no apply: the four direct writes are the
+		// whole write surface of an unversioned entity.
+		generateTypedPlainWrites(g, msg, n, pk)
+		return
+	}
 
 	// ── Propose ─────────────────────────────────────────────────────────────
 	generateTypedPropose(g, msg, n, pk)
@@ -457,6 +488,22 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P()
 }
 
+// itThem agrees with plural, for a sentence about one table or two.
+func itThem(b bool) string {
+	if b {
+		return "them"
+	}
+	return "it"
+}
+
+// isAre agrees with plural: "is" for one table, "are" for two.
+func isAre(b bool) string {
+	if b {
+		return "are"
+	}
+	return "is"
+}
+
 func plural(b bool) string {
 	if b {
 		return "s"
@@ -475,16 +522,25 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	pk := typedPKField(msg)
 
 	// ── Current row ─────────────────────────────────────────────────────────
-	g.P("// ", lower, "CurrentRow is one current row as it is scanned. Every column is")
-	g.P("// nullable here, including the ones the schema declares NOT NULL: GetWithOpen")
-	g.P("// reads the current tables through an outer join, where an object that only")
-	g.P("// has an open proposal has no current row at all.")
+	if n.Versioned {
+		g.P("// ", lower, "CurrentRow is one current row as it is scanned. Every column is")
+		g.P("// nullable here, including the ones the schema declares NOT NULL: GetWithOpen")
+		g.P("// reads the current tables through an outer join, where an object that only")
+		g.P("// has an open proposal has no current row at all.")
+	} else {
+		g.P("// ", lower, "CurrentRow is one current row as it is scanned. Every column is")
+		g.P("// nullable here, including the ones the schema declares NOT NULL: the")
+		g.P("// private tier is read through an outer join, and a row missing there")
+		g.P("// scans as NULLs rather than as no row at all.")
+	}
 	g.P("type ", lower, "CurrentRow struct {")
 	g.P("  ", typedRawFieldName(pk), " ", typedRawGoType(pk))
 	for _, f := range typedSnapshotFields(msg) {
 		g.P("  ", typedRawFieldName(f), " ", typedRawGoType(f))
 	}
-	g.P("  version *int32")
+	if n.Versioned {
+		g.P("  version *int32")
+	}
 	g.P("  txHash  []byte")
 	g.P("  remark  *string")
 	g.P("}")
@@ -497,15 +553,28 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	for _, f := range typedSnapshotFields(msg) {
 		g.P("    &r.", typedRawFieldName(f), ",")
 	}
-	g.P("    &r.version, &r.txHash, &r.remark,")
+	if n.Versioned {
+		g.P("    &r.version, &r.txHash, &r.remark,")
+	} else {
+		g.P("    &r.txHash, &r.remark,")
+	}
 	g.P("  }")
 	g.P("}")
 	g.P()
 	g.P("// current rebuilds the ", model, " from the scanned columns. It reports")
-	g.P("// pgx.ErrNoRows when there was no current row to scan, which is how the outer")
-	g.P("// join in GetWithOpen says so.")
+	if n.Versioned {
+		g.P("// pgx.ErrNoRows when there was no current row to scan, which is how the outer")
+		g.P("// join in GetWithOpen says so.")
+	} else {
+		g.P("// pgx.ErrNoRows when there was no row to scan: the primary key is NOT NULL")
+		g.P("// in the table, so a NULL one came from an outer join that matched nothing.")
+	}
 	g.P("func (r *", lower, "CurrentRow) current() (*", model, "Current, error) {")
-	g.P("  if r.version == nil { return nil, pgx.ErrNoRows }")
+	if n.Versioned {
+		g.P("  if r.version == nil { return nil, pgx.ErrNoRows }")
+	} else {
+		g.P("  if r.", typedRawFieldName(pk), " == nil { return nil, pgx.ErrNoRows }")
+	}
 	g.P("  m := &", model, "{}")
 	typedAssign(g, pk, "r", "m")
 	for _, f := range typedSnapshotFields(msg) {
@@ -513,7 +582,9 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	}
 	g.P("  return &", model, "Current{")
 	g.P("    ", model, ": m,")
-	g.P("    Version: *r.version,")
+	if n.Versioned {
+		g.P("    Version: *r.version,")
+	}
 	g.P("    TxHash:  r.txHash,")
 	g.P("    Remark:  r.remark,")
 	g.P("  }, nil")
@@ -521,6 +592,9 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	g.P()
 
 	// ── History row ─────────────────────────────────────────────────────────
+	if !n.Versioned {
+		return
+	}
 	g.P("// ", lower, "VersionRow is one ", n.History, " row as it is scanned, with the")
 	g.P("// same nullable-everything rule: GetWithOpen reads it through an outer join")
 	g.P("// too, and an object nobody is editing has no open proposal.")

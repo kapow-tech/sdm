@@ -21,6 +21,15 @@ type Querier interface {
 	// Records one chain step on a version this organisation already holds: the
 	// status it has reached, the transaction appended to its trail and the
 	// decision appended to its actions. The snapshot is not touched — whoever
+	// proposed the version is who holds its values, and mandates_history_guard
+	// would refuse a change to them past DRAFT anyway.
+	//
+	// The WHERE narrows to the open statuses, so a step can never reopen a
+	// version that was rejected or one the database has already applied.
+	AdvanceMandateChainVersion(ctx context.Context, arg AdvanceMandateChainVersionParams) (int64, error)
+	// Records one chain step on a version this organisation already holds: the
+	// status it has reached, the transaction appended to its trail and the
+	// decision appended to its actions. The snapshot is not touched — whoever
 	// proposed the version is who holds its values, and organisations_history_guard
 	// would refuse a change to them past DRAFT anyway.
 	//
@@ -53,6 +62,23 @@ type Querier interface {
 	// normal case for a change another organisation proposed. The shared row is
 	// written either way, and that is what puts the version into effect.
 	ApplyInvoicePrivate(ctx context.Context, arg ApplyInvoicePrivateParams) (int64, error)
+	// Writes the shared tier of one approved version into mandates.
+	// The values are copied from the history row inside the database, so the
+	// current row holds exactly what was approved; mandates_apply_version then
+	// checks that the version may take effect and marks it EFFECTIVE, retiring
+	// the one it replaces. Affects no rows when that version does not exist.
+	ApplyMandate(ctx context.Context, arg ApplyMandateParams) (int64, error)
+	// Writes the private tier of one approved version into mandates_private.
+	// The values are copied from the history row inside the database, so the
+	// current row holds exactly what was approved; mandates_apply_version then
+	// checks that the version may take effect and marks it EFFECTIVE, retiring
+	// the one it replaces. Affects no rows when that version does not exist.
+	//
+	// It also affects no rows when the version's private columns are all NULL:
+	// this organisation does not hold the private data for it, which is the
+	// normal case for a change another organisation proposed. The shared row is
+	// written either way, and that is what puts the version into effect.
+	ApplyMandatePrivate(ctx context.Context, arg ApplyMandatePrivateParams) (int64, error)
 	// Writes the shared tier of one approved version into organisations.
 	// The values are copied from the history row inside the database, so the
 	// current row holds exactly what was approved; organisations_apply_version then
@@ -65,21 +91,49 @@ type Querier interface {
 	// checks that the version may take effect and marks it EFFECTIVE, retiring
 	// the one it replaces. Affects no rows when that version does not exist.
 	ApplyReminder(ctx context.Context, arg ApplyReminderParams) (int64, error)
+	// How many Device objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	CountDevices(ctx context.Context) (int64, error)
 	// How many Invoice objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountInvoices(ctx context.Context) (int64, error)
+	// How many Ledger objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	CountLedgers(ctx context.Context) (int64, error)
+	// How many Mandate objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	CountMandates(ctx context.Context) (int64, error)
 	// How many Organisation objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountOrganisations(ctx context.Context) (int64, error)
 	// How many Reminder objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountReminders(ctx context.Context) (int64, error)
+	// Deletes one Device. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	DeleteDevice(ctx context.Context, deviceID string) (int64, error)
+	// Deletes the shared tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	DeleteLedger(ctx context.Context, ledgerID string) (int64, error)
+	// Deletes the (sdm.pii) tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	//
+	// The repo deletes this tier first and does not mind finding no row: the
+	// object's existence is the shared row, and this one may already have been
+	// dropped on its own.
+	DeleteLedgerPrivate(ctx context.Context, ledgerID string) (int64, error)
 	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
 	// should not hold the version number it was given — the next proposal takes
 	// it instead, so the numbers this organisation allocates stay the ones the
 	// chain will carry. Every other version is kept: a proposal that was
 	// submitted, even one that was rejected, is part of the record.
 	DiscardInvoiceDraft(ctx context.Context, arg DiscardInvoiceDraftParams) (int64, error)
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every other version is kept: a proposal that was
+	// submitted, even one that was rejected, is part of the record.
+	DiscardMandateDraft(ctx context.Context, arg DiscardMandateDraftParams) (int64, error)
 	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
 	// should not hold the version number it was given — the next proposal takes
 	// it instead, so the numbers this organisation allocates stay the ones the
@@ -92,6 +146,10 @@ type Querier interface {
 	// chain will carry. Every other version is kept: a proposal that was
 	// submitted, even one that was rejected, is part of the record.
 	DiscardReminderDraft(ctx context.Context, arg DiscardReminderDraftParams) (int64, error)
+	// Reads the version of one Device that is in effect: its typed values,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	GetDevice(ctx context.Context, deviceID string) (Device, error)
 	// Reads the version of one Invoice that is in effect: the typed snapshot of both tiers,
 	// the version number it holds, and the transaction and remark that
 	// produced it.
@@ -113,6 +171,31 @@ type Querier interface {
 	// current row and no proposal. At most one proposal can be open, which is
 	// what invoices_history_one_open enforces.
 	GetInvoiceWithOpen(ctx context.Context, dollar_1 string) (GetInvoiceWithOpenRow, error)
+	// Reads the version of one Ledger that is in effect: the typed snapshot of both tiers,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	GetLedger(ctx context.Context, ledgerID string) (GetLedgerRow, error)
+	// Reads the version of one Mandate that is in effect: the typed snapshot of both tiers,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	GetMandate(ctx context.Context, mandateID string) (GetMandateRow, error)
+	// The version of one Mandate that was in effect on a given date.
+	// Only applied versions have a period, so drafts and rejected proposals are
+	// not candidates. The periods abut and do not overlap, so a date before the
+	// first version returns nothing and any later date returns exactly one row.
+	GetMandateAsOf(ctx context.Context, arg GetMandateAsOfParams) (MandatesHistory, error)
+	// Which version of one Mandate is in effect, and nothing else. The
+	// chain path asks this to check an event's base_version against the version
+	// it would replace. No row means the object has no version in effect yet.
+	GetMandateCurrentVersion(ctx context.Context, mandateID string) (int32, error)
+	// One named version of one Mandate, whatever its status.
+	GetMandateVersion(ctx context.Context, arg GetMandateVersionParams) (MandatesHistory, error)
+	// The version in effect together with the open proposal, if there is one.
+	// Both sides are optional: an object whose first version is still a draft
+	// has a proposal and no current row, and an object nobody is editing has a
+	// current row and no proposal. At most one proposal can be open, which is
+	// what mandates_history_one_open enforces.
+	GetMandateWithOpen(ctx context.Context, dollar_1 string) (GetMandateWithOpenRow, error)
 	// Reads the version of one Organisation that is in effect: its typed values,
 	// the version number it holds, and the transaction and remark that
 	// produced it.
@@ -155,6 +238,10 @@ type Querier interface {
 	// current row and no proposal. At most one proposal can be open, which is
 	// what reminders_history_one_open enforces.
 	GetReminderWithOpen(ctx context.Context, dollar_1 string) (GetReminderWithOpenRow, error)
+	// Writes one Device. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	InsertDevice(ctx context.Context, arg InsertDeviceParams) error
 	// Writes a proposal of this organisation's own into the history table: the
 	// full typed snapshot of both tiers, plus who proposed it and what it
 	// was based on. The status arrives as a parameter, and invoices_history_guard
@@ -162,6 +249,21 @@ type Querier interface {
 	// and SetStatus appends to it; tx_hashes starts empty and the chain path
 	// appends to it.
 	InsertInvoiceVersion(ctx context.Context, arg InsertInvoiceVersionParams) (int32, error)
+	// Writes the shared tier of one Ledger. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	InsertLedger(ctx context.Context, arg InsertLedgerParams) error
+	// Writes the (sdm.pii) tier of one Ledger. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	InsertLedgerPrivate(ctx context.Context, arg InsertLedgerPrivateParams) error
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot of both tiers, plus who proposed it and what it
+	// was based on. The status arrives as a parameter, and mandates_history_guard
+	// rejects the two values only the database may assign. actions starts empty
+	// and SetStatus appends to it; tx_hashes starts empty and the chain path
+	// appends to it.
+	InsertMandateVersion(ctx context.Context, arg InsertMandateVersionParams) (int32, error)
 	// Writes a proposal of this organisation's own into the history table: the
 	// full typed snapshot, plus who proposed it and what it
 	// was based on. The status arrives as a parameter, and organisations_history_guard
@@ -176,6 +278,11 @@ type Querier interface {
 	// and SetStatus appends to it; tx_hashes starts empty and the chain path
 	// appends to it.
 	InsertReminderVersion(ctx context.Context, arg InsertReminderVersionParams) (int32, error)
+	// One page of the Device rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	ListDevices(ctx context.Context, arg ListDevicesParams) ([]Device, error)
 	// Every version of one Invoice, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
 	// took effect. Nothing is ever deleted from this table.
@@ -185,6 +292,20 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list and the join are
 	// the same, so what a page returns does not depend on how it was narrowed.
 	ListInvoices(ctx context.Context, arg ListInvoicesParams) ([]ListInvoicesRow, error)
+	// One page of the Ledger rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	ListLedgers(ctx context.Context, arg ListLedgersParams) ([]ListLedgersRow, error)
+	// Every version of one Mandate, oldest first: the proposals that
+	// were rejected and the drafts that were abandoned as well as the ones that
+	// took effect. Nothing is ever deleted from this table.
+	ListMandateHistory(ctx context.Context, mandateID string) ([]MandatesHistory, error)
+	// One page of the Mandate rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	ListMandates(ctx context.Context, arg ListMandatesParams) ([]ListMandatesRow, error)
 	// Every version of one Organisation, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
 	// took effect. Nothing is ever deleted from this table.
@@ -210,6 +331,13 @@ type Querier interface {
 	// to lock — and there invoices_history_one_open is what serialises the writers:
 	// the one that loses sees an open proposal.
 	LockInvoiceVersions(ctx context.Context, invoiceID string) (int32, error)
+	// Takes a row lock on the newest version of one Mandate and returns
+	// its number. Propose runs this before it allocates the next version, so
+	// two proposals cannot read the same highest version and compute the same
+	// successor. An object with no history yet locks nothing — there is no row
+	// to lock — and there mandates_history_one_open is what serialises the writers:
+	// the one that loses sees an open proposal.
+	LockMandateVersions(ctx context.Context, mandateID string) (int32, error)
 	// Takes a row lock on the newest version of one Organisation and returns
 	// its number. Propose runs this before it allocates the next version, so
 	// two proposals cannot read the same highest version and compute the same
@@ -235,6 +363,17 @@ type Querier interface {
 	// propose a version holds none of its private values and comparing those
 	// would call every change it receives different.
 	MatchInvoiceCurrent(ctx context.Context, arg MatchInvoiceCurrentParams) (MatchInvoiceCurrentRow, error)
+	// The version of one Mandate in effect, and whether its shared values
+	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
+	// chain change from a real one: equal values mean there is nothing to
+	// record, and different ones mean the version in effect is what the new one
+	// is based on. No row means the object has no version in effect yet.
+	//
+	// Only the shared columns are compared. They are the whole of what travels
+	// on chain; the private tier never does, so an organisation that did not
+	// propose a version holds none of its private values and comparing those
+	// would call every change it receives different.
+	MatchMandateCurrent(ctx context.Context, arg MatchMandateCurrentParams) (MatchMandateCurrentRow, error)
 	// The version of one Organisation in effect, and whether its shared values
 	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 	// chain change from a real one: equal values mean there is nothing to
@@ -265,6 +404,14 @@ type Querier interface {
 	// there is nothing to do; and values that differ mean the two organisations
 	// are not looking at the same proposal.
 	ProbeInvoiceChainVersion(ctx context.Context, arg ProbeInvoiceChainVersionParams) (ProbeInvoiceChainVersionRow, error)
+	// What this organisation already holds for one version of a
+	// Mandate, taking a row lock on it: the status it is in, whether the
+	// transaction being recorded is already in its trail, and whether its shared
+	// values are the ones the event carries. RecordFromChain asks this first —
+	// no row means the version is new here and has to be written; a replay means
+	// there is nothing to do; and values that differ mean the two organisations
+	// are not looking at the same proposal.
+	ProbeMandateChainVersion(ctx context.Context, arg ProbeMandateChainVersionParams) (ProbeMandateChainVersionRow, error)
 	// What this organisation already holds for one version of an
 	// Organisation, taking a row lock on it: the status it is in, whether the
 	// transaction being recorded is already in its trail, and whether its shared
@@ -292,6 +439,14 @@ type Querier interface {
 	// Writes a version that arrived from the chain: the shared values from the
 	// event, source CHAIN, the status the chain says it is in, and the one
 	// transaction that carried it as the start of its trail.
+	// The private tier is not on the event and never is: it is carried forward
+	// from this organisation's own mandates_private row, so an organisation
+	// that holds the private data keeps holding it across a change made
+	// elsewhere, and one that does not records NULL rather than a blank.
+	RecordMandateChainVersion(ctx context.Context, arg RecordMandateChainVersionParams) (int32, error)
+	// Writes a version that arrived from the chain: the shared values from the
+	// event, source CHAIN, the status the chain says it is in, and the one
+	// transaction that carried it as the start of its trail.
 	RecordOrganisationChainVersion(ctx context.Context, arg RecordOrganisationChainVersionParams) (int32, error)
 	// Writes a version that arrived from the chain: the shared values from the
 	// event, source CHAIN, the status the chain says it is in, and the one
@@ -308,6 +463,12 @@ type Querier interface {
 	// and how many approvals a change needs are the application's to decide;
 	// the database only keeps the set of values closed and refuses to touch a
 	// version it has already applied.
+	SetMandateStatus(ctx context.Context, arg SetMandateStatusParams) (int64, error)
+	// Moves one version between the statuses the application owns and appends
+	// the decision to actions. Which transitions are legal, who may make them
+	// and how many approvals a change needs are the application's to decide;
+	// the database only keeps the set of values closed and refuses to touch a
+	// version it has already applied.
 	SetOrganisationStatus(ctx context.Context, arg SetOrganisationStatusParams) (int64, error)
 	// Moves one version between the statuses the application owns and appends
 	// the decision to actions. Which transitions are legal, who may make them
@@ -315,6 +476,33 @@ type Querier interface {
 	// the database only keeps the set of values closed and refuses to touch a
 	// version it has already applied.
 	SetReminderStatus(ctx context.Context, arg SetReminderStatusParams) (int64, error)
+	// Replaces the values of one Device, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	UpdateDevice(ctx context.Context, arg UpdateDeviceParams) (int64, error)
+	// Replaces the values of the shared tier of one Ledger, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	UpdateLedger(ctx context.Context, arg UpdateLedgerParams) (int64, error)
+	// Replaces the values of the (sdm.pii) tier of one Ledger, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	UpdateLedgerPrivate(ctx context.Context, arg UpdateLedgerPrivateParams) (int64, error)
+	// Writes one Device whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	UpsertDevice(ctx context.Context, arg UpsertDeviceParams) error
+	// Writes the shared tier of one Ledger whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	UpsertLedger(ctx context.Context, arg UpsertLedgerParams) error
+	// Writes the (sdm.pii) tier of one Ledger whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	UpsertLedgerPrivate(ctx context.Context, arg UpsertLedgerPrivateParams) error
 }
 
 var _ Querier = (*Queries)(nil)

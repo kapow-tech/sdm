@@ -125,6 +125,13 @@ type ProposeOptions struct {
 	// ignores it: the date a proposer asks for is EffectiveFrom, and this is
 	// the date the version is actually given when it goes into effect.
 	EffectiveDate *time.Time
+	// TxHash is the chain transaction a row came from, for the direct writes
+	// of an unversioned entity — (sdm.versioned) = false — which have no
+	// version to hang a transaction trail on and store it on the row itself.
+	// Set it with WithTxHash. The versioned path ignores it: there, a
+	// transaction is recorded against a version by RecordFromChain and the
+	// current row's tx_hash is copied from it by Apply.
+	TxHash []byte
 }
 
 // ProposeOption configures one proposal.
@@ -162,9 +169,18 @@ func WithEffectiveDate(d time.Time) ProposeOption {
 	}
 }
 
-// WithRemark sets the remark stored with the proposed version.
+// WithRemark sets the remark stored with the proposed version, or, for an
+// unversioned entity, on the row itself.
 func WithRemark(s string) ProposeOption {
 	return func(o *ProposeOptions) { o.Remark = &s }
+}
+
+// WithTxHash sets the chain transaction an unversioned entity's row came from.
+// It applies to Insert, Update and Upsert — the writes of an entity declared
+// (sdm.versioned) = false — and is ignored everywhere else, because a
+// versioned row's tx_hash is copied from the version it holds.
+func WithTxHash(h []byte) ProposeOption {
+	return func(o *ProposeOptions) { o.TxHash = h }
 }
 
 // ApplyProposeOptions folds a list of options into a ProposeOptions. Called by
@@ -242,6 +258,12 @@ var (
 
 	// ErrNoSuchVersion means the named version of the object does not exist.
 	ErrNoSuchVersion = errors.New("sdm: no such version")
+
+	// ErrNoSuchObject means a direct write of an unversioned entity found
+	// nothing to write to: Update or Delete named a row that is not there.
+	// Insert reports a unique violation instead, because the row being there
+	// already is the opposite problem.
+	ErrNoSuchObject = errors.New("sdm: no such object")
 
 	// ErrNotOpen means SetStatus found nothing to change: either the version
 	// does not exist, or it has already been applied and its status is the

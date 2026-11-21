@@ -3924,3 +3924,2123 @@ func (r *ReminderRepo) AsOf(ctx context.Context, reminderId string, on time.Time
 	}
 	return raw.asVersion()
 }
+
+// ──────────────────────────────────────────────────────────────────────
+// Ledger — storage typed-versioned, shared+private entity
+//
+//   ledgers                 the version in effect, one row per object
+//   ledgers_private         its (sdm.pii) tier, written separately
+//
+// (sdm.versioned) = false: no history table, no proposal lifecycle, no
+// triggers. The current tables above are written directly.
+// ──────────────────────────────────────────────────────────────────────
+
+// The statements this repo runs. They are the same text as the matching
+// `-- name:` blocks in the generated query file, which is what sqlc reads, so
+// a statement that does not type-check against the schema fails generation.
+const (
+	// ledgerCurrentSelectSQL is the SELECT and FROM of a current-row read.
+	// List and Count append their own conditions to it.
+	ledgerCurrentSelectSQL = `SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id`
+
+	ledgerCountSelectSQL = `SELECT COUNT(*)
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id`
+
+	// Reads the version of one Ledger that is in effect: the typed snapshot of both tiers,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	getLedgerSQL = `SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+ WHERE s.ledger_id = $1;`
+
+	// One page of the Ledger rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	listLedgersSQL = `SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+ ORDER BY s.ledger_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Ledger objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	countLedgersSQL = `SELECT COUNT(*)
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id;`
+
+	// Writes the shared tier of one Ledger. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	insertLedgerSQL = `INSERT INTO ledgers (
+  ledger_id, org_id, label, currency, balance, note, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4::text::char(3), $5, $6, $7, $8
+);`
+
+	// Writes the (sdm.pii) tier of one Ledger. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	insertLedgerPrivateSQL = `INSERT INTO ledgers_private (
+  ledger_id, account_ref
+) VALUES (
+  $1, $2
+);`
+
+	// Replaces the values of the shared tier of one Ledger, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	updateLedgerSQL = `UPDATE ledgers SET
+       org_id = $2,
+       label = $3,
+       currency = $4::text::char(3),
+       balance = $5,
+       note = $6,
+       tx_hash = $7,
+       remark = $8
+ WHERE ledger_id = $1;`
+
+	// Replaces the values of the (sdm.pii) tier of one Ledger, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	updateLedgerPrivateSQL = `UPDATE ledgers_private SET
+       account_ref = $2
+ WHERE ledger_id = $1;`
+
+	// Writes the shared tier of one Ledger whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	upsertLedgerSQL = `INSERT INTO ledgers (
+  ledger_id, org_id, label, currency, balance, note, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4::text::char(3), $5, $6, $7, $8
+)
+    ON CONFLICT (ledger_id) DO UPDATE SET
+       org_id = EXCLUDED.org_id,
+       label = EXCLUDED.label,
+       currency = EXCLUDED.currency,
+       balance = EXCLUDED.balance,
+       note = EXCLUDED.note,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark;`
+
+	// Writes the (sdm.pii) tier of one Ledger whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	upsertLedgerPrivateSQL = `INSERT INTO ledgers_private (
+  ledger_id, account_ref
+) VALUES (
+  $1, $2
+)
+    ON CONFLICT (ledger_id) DO UPDATE SET
+       account_ref = EXCLUDED.account_ref;`
+
+	// Deletes the shared tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	deleteLedgerSQL = `DELETE FROM ledgers
+ WHERE ledger_id = $1;`
+
+	// Deletes the (sdm.pii) tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	//
+	// The repo deletes this tier first and does not mind finding no row: the
+	// object's existence is the shared row, and this one may already have been
+	// dropped on its own.
+	deleteLedgerPrivateSQL = `DELETE FROM ledgers_private
+ WHERE ledger_id = $1;`
+)
+
+// LedgerCurrent is one Ledger as the current tables hold them:
+// the typed values as a Ledger, plus where the row came from.
+// There is no version: Ledger is (sdm.versioned) = false.
+type LedgerCurrent struct {
+	// Ledger is the object as the two current tables hold it. One read
+	// answers the whole object: the values of both tiers come back together.
+	Ledger *Ledger
+	// TxHash is the transaction that produced this version, or nil for a
+	// change that was not made on chain.
+	TxHash []byte
+	// Remark is the remark of the version in effect.
+	Remark *string
+}
+
+// ledgerCurrentRow is one current row as it is scanned. Every column is
+// nullable here, including the ones the schema declares NOT NULL: the
+// private tier is read through an outer join, and a row missing there
+// scans as NULLs rather than as no row at all.
+type ledgerCurrentRow struct {
+	ledgerID   *string
+	accountRef *string
+	orgID      *string
+	label      *string
+	currency   *string
+	balance    *int64
+	note       *string
+	txHash     []byte
+	remark     *string
+}
+
+// dests returns the scan destinations of ledgerCurrentSelectSQL's columns,
+// in order.
+func (r *ledgerCurrentRow) dests() []any {
+	return []any{
+		&r.ledgerID,
+		&r.accountRef,
+		&r.orgID,
+		&r.label,
+		&r.currency,
+		&r.balance,
+		&r.note,
+		&r.txHash, &r.remark,
+	}
+}
+
+// current rebuilds the Ledger from the scanned columns. It reports
+// pgx.ErrNoRows when there was no row to scan: the primary key is NOT NULL
+// in the table, so a NULL one came from an outer join that matched nothing.
+func (r *ledgerCurrentRow) current() (*LedgerCurrent, error) {
+	if r.ledgerID == nil {
+		return nil, pgx.ErrNoRows
+	}
+	m := &Ledger{}
+	if r.ledgerID != nil {
+		m.LedgerId = *r.ledgerID
+	}
+	if r.accountRef != nil {
+		m.AccountRef = *r.accountRef
+	}
+	if r.orgID != nil {
+		m.OrgId = *r.orgID
+	}
+	if r.label != nil {
+		m.Label = *r.label
+	}
+	if r.currency != nil {
+		m.Currency = *r.currency
+	}
+	if r.balance != nil {
+		m.Balance = *r.balance
+	}
+	m.Note = r.note
+	return &LedgerCurrent{
+		Ledger: m,
+		TxHash: r.txHash,
+		Remark: r.remark,
+	}, nil
+}
+
+// LedgerFilter narrows a List or a Count. A field left nil places no
+// condition on its column; several fields are combined with AND. Only the
+// indexed columns are offered — the primary key and anything carrying
+// (sdm.unique), (sdm.query_index) or (sdm.references) — so that narrowing a
+// page is an index lookup and not a scan.
+type LedgerFilter struct {
+	// LedgerId matches ledger_id exactly.
+	LedgerId *string
+	// AccountRef matches account_ref exactly.
+	AccountRef *string
+	// OrgId matches org_id exactly.
+	OrgId *string
+	// Label matches label exactly.
+	Label *string
+}
+
+// conditions appends this filter's WHERE clause to b and returns the values to
+// bind, in the order their placeholders were written. The column names come
+// from the generated set above, never from a caller, so the statement it
+// builds is as fixed as a written-out one.
+func (f LedgerFilter) conditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, "%s = $%d", col, len(args))
+	}
+	if f.LedgerId != nil {
+		add("s.ledger_id", *f.LedgerId)
+	}
+	if f.AccountRef != nil {
+		add("p.account_ref", *f.AccountRef)
+	}
+	if f.OrgId != nil {
+		add("s.org_id", *f.OrgId)
+	}
+	if f.Label != nil {
+		add("s.label", *f.Label)
+	}
+	return args
+}
+
+// LedgerOrderBy names a column List may sort by.
+type LedgerOrderBy string
+
+// The columns List may sort by. The zero value sorts by primary key.
+const (
+	LedgerOrderByLedgerId   LedgerOrderBy = "ledger_id"
+	LedgerOrderByAccountRef LedgerOrderBy = "account_ref"
+	LedgerOrderByOrgId      LedgerOrderBy = "org_id"
+	LedgerOrderByLabel      LedgerOrderBy = "label"
+)
+
+// column is the qualified column this order sorts by. An unknown value — and
+// the zero value — sorts by primary key, so a page always has a total order
+// and its SQL can never name a column that is not in this list.
+func (o LedgerOrderBy) column() string {
+	switch o {
+	case LedgerOrderByAccountRef:
+		return "p.account_ref"
+	case LedgerOrderByOrgId:
+		return "s.org_id"
+	case LedgerOrderByLabel:
+		return "s.label"
+	}
+	return "s.ledger_id"
+}
+
+// LedgerOrder is how a List is sorted.
+type LedgerOrder struct {
+	By   LedgerOrderBy
+	Desc bool
+}
+
+// LedgerRepo is the data-access handle for Ledger. It holds no mutable
+// state and is safe for concurrent use; who is acting travels on the ctx (see
+// sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
+type LedgerRepo struct {
+	db SdmDB
+	q  *sdmdb.Queries
+}
+
+// NewLedgerRepo returns a repo bound to db. A *pgxpool.Pool satisfies SdmDB,
+// and so does a pgx.Tx — passing a transaction runs every method inside it,
+// with the repo's own transactions nesting as savepoints.
+func NewLedgerRepo(db SdmDB) *LedgerRepo {
+	return &LedgerRepo{db: db, q: sdmdb.New(db)}
+}
+
+// Queries exposes the sqlc bindings generated from the query file. The repo
+// does not use them — it runs the statements above itself, so that a filtered,
+// sorted page is one indexed query — but they are the same statements, and a
+// caller who wants the typed methods rather than these ones can have them.
+func (r *LedgerRepo) Queries() *sdmdb.Queries { return r.q }
+
+// Get reads the version of one Ledger that is in effect. One that has
+// never had a version applied — whose first proposal is still open — is not
+// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+func (r *LedgerRepo) Get(ctx context.Context, ledgerId string) (*LedgerCurrent, error) {
+	var raw ledgerCurrentRow
+	if err := r.db.QueryRow(ctx, getLedgerSQL, ledgerId).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.current()
+}
+
+// List reads one page of the Ledger versions in effect, narrowed by filter
+// and sorted by order. Both are closed sets of indexed columns, so a page is
+// an index scan rather than a sort over the table; the zero LedgerFilter
+// narrows nothing and the zero LedgerOrder sorts by primary key.
+//
+// A zero page.Limit returns every matching row.
+func (r *LedgerRepo) List(ctx context.Context, filter LedgerFilter, order LedgerOrder, page sdm.Page) ([]LedgerCurrent, error) {
+	var b strings.Builder
+	b.WriteString(ledgerCurrentSelectSQL)
+	args := filter.conditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []LedgerCurrent{}
+	for rows.Next() {
+		var raw ledgerCurrentRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		cur, err := raw.current()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *cur)
+	}
+	return out, rows.Err()
+}
+
+// Count is how many Ledger objects a List with the same filter would
+// return, ignoring the page.
+func (r *LedgerRepo) Count(ctx context.Context, filter LedgerFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(ledgerCountSelectSQL)
+	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// ledgerWriteArgs binds one current row of ledgers: the
+// primary key, this tier's values, then the transaction and remark the
+// caller gave with sdm.WithTxHash and sdm.WithRemark.
+func ledgerWriteArgs(m *Ledger, o sdm.ProposeOptions) ([]any, error) {
+	return []any{
+		m.LedgerId,
+		m.OrgId,
+		m.Label,
+		m.Currency,
+		m.Balance,
+		m.Note,
+		o.TxHash, o.Remark,
+	}, nil
+}
+
+// ledgerPrivateWriteArgs binds one row of ledgers_private.
+func ledgerPrivateWriteArgs(m *Ledger) ([]any, error) {
+	return []any{
+		m.LedgerId,
+		m.AccountRef,
+	}, nil
+}
+
+// Insert writes a new Ledger. Both current tables are written in one transaction.
+//
+// It fails if the object is already there, or if any of its columns refuse
+// the value: the CHECKs, NOT NULLs, UNIQUEs and foreign keys of the current
+// tables are the whole of what guards a Ledger — there is no
+// proposal for anyone to reject first, because Ledger is
+// (sdm.versioned) = false.
+//
+// sdm.WithTxHash(h) and sdm.WithRemark(s) record where the row came from.
+// Nothing else in sdm.ProposeOptions applies here: the others describe a
+// version, and this entity has none.
+func (r *LedgerRepo) Insert(ctx context.Context, m *Ledger, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := ledgerWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	privArgs, err := ledgerPrivateWriteArgs(m)
+	if err != nil {
+		return err
+	}
+	if err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, insertLedgerSQL, args...); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, insertLedgerPrivateSQL, privArgs...)
+		return err
+	}); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Update replaces the values of one Ledger that exists, reporting
+// sdm.ErrNoSuchObject when it does not.
+//
+// The shared row is what says the object exists, so that is the row count
+// it reports on; the private row is written with it and a missing one is
+// not an error here. Insert and Upsert write both, so the pair only comes
+// apart if something dropped one tier on its own.
+func (r *LedgerRepo) Update(ctx context.Context, m *Ledger, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := ledgerWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	privArgs, err := ledgerPrivateWriteArgs(m)
+	if err != nil {
+		return err
+	}
+	var affected int64
+	if err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, updateLedgerSQL, args...)
+		if err != nil {
+			return err
+		}
+		affected = tag.RowsAffected()
+		_, err = tx.Exec(ctx, updateLedgerPrivateSQL, privArgs...)
+		return err
+	}); err != nil {
+		return sdmTypedErr(err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: ledgers %v", sdm.ErrNoSuchObject, m.LedgerId)
+	}
+	return nil
+}
+
+// Upsert writes one Ledger whether or not it is there already. The
+// conflict is taken on the primary key alone: a row that collides on another
+// UNIQUE column is a different object holding that value, and that is still
+// an error.
+func (r *LedgerRepo) Upsert(ctx context.Context, m *Ledger, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := ledgerWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	privArgs, err := ledgerPrivateWriteArgs(m)
+	if err != nil {
+		return err
+	}
+	if err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, upsertLedgerSQL, args...); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, upsertLedgerPrivateSQL, privArgs...)
+		return err
+	}); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Delete removes one Ledger, reporting sdm.ErrNoSuchObject when there was
+// nothing to remove. Ledger keeps no history, so the row is gone: that is
+// what (sdm.versioned) = false buys and costs.
+func (r *LedgerRepo) Delete(ctx context.Context, ledgerId string) error {
+	var affected int64
+	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, deleteLedgerPrivateSQL, ledgerId); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, deleteLedgerSQL, ledgerId)
+		if err != nil {
+			return err
+		}
+		affected = tag.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: ledgers %v", sdm.ErrNoSuchObject, ledgerId)
+	}
+	return nil
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Device — storage typed-versioned, local entity
+//
+//   devices                 the version in effect, one row per object
+//
+// (sdm.versioned) = false: no history table, no proposal lifecycle, no
+// triggers. The current table above is written directly.
+// ──────────────────────────────────────────────────────────────────────
+
+// The statements this repo runs. They are the same text as the matching
+// `-- name:` blocks in the generated query file, which is what sqlc reads, so
+// a statement that does not type-check against the schema fails generation.
+const (
+	// deviceCurrentSelectSQL is the SELECT and FROM of a current-row read.
+	// List and Count append their own conditions to it.
+	deviceCurrentSelectSQL = `SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.seen_at,
+       s.tx_hash,
+       s.remark
+  FROM devices s`
+
+	deviceCountSelectSQL = `SELECT COUNT(*)
+  FROM devices s`
+
+	// Reads the version of one Device that is in effect: its typed values,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	getDeviceSQL = `SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.seen_at,
+       s.tx_hash,
+       s.remark
+  FROM devices s
+ WHERE s.device_id = $1;`
+
+	// One page of the Device rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	listDevicesSQL = `SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.seen_at,
+       s.tx_hash,
+       s.remark
+  FROM devices s
+ ORDER BY s.device_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Device objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	countDevicesSQL = `SELECT COUNT(*)
+  FROM devices s;`
+
+	// Writes one Device. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	insertDeviceSQL = `INSERT INTO devices (
+  device_id, owner, label, seen_at, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4, $5, $6
+);`
+
+	// Replaces the values of one Device, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	updateDeviceSQL = `UPDATE devices SET
+       owner = $2,
+       label = $3,
+       seen_at = $4,
+       tx_hash = $5,
+       remark = $6
+ WHERE device_id = $1;`
+
+	// Writes one Device whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	upsertDeviceSQL = `INSERT INTO devices (
+  device_id, owner, label, seen_at, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4, $5, $6
+)
+    ON CONFLICT (device_id) DO UPDATE SET
+       owner = EXCLUDED.owner,
+       label = EXCLUDED.label,
+       seen_at = EXCLUDED.seen_at,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark;`
+
+	// Deletes one Device. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	deleteDeviceSQL = `DELETE FROM devices
+ WHERE device_id = $1;`
+)
+
+// DeviceCurrent is one Device as the current table hold it:
+// the typed values as a Device, plus where the row came from.
+// There is no version: Device is (sdm.versioned) = false.
+type DeviceCurrent struct {
+	// Device is the object as devices holds it.
+	Device *Device
+	// TxHash is always nil for Device: (sdm.local) means the object never
+	// goes on chain, so no transaction ever produced one of its versions. The
+	// column is there because every entity kind has the same shape.
+	TxHash []byte
+	// Remark is the remark of the version in effect.
+	Remark *string
+}
+
+// deviceCurrentRow is one current row as it is scanned. Every column is
+// nullable here, including the ones the schema declares NOT NULL: the
+// private tier is read through an outer join, and a row missing there
+// scans as NULLs rather than as no row at all.
+type deviceCurrentRow struct {
+	deviceID *string
+	owner    *string
+	label    *string
+	seenAt   *time.Time
+	txHash   []byte
+	remark   *string
+}
+
+// dests returns the scan destinations of deviceCurrentSelectSQL's columns,
+// in order.
+func (r *deviceCurrentRow) dests() []any {
+	return []any{
+		&r.deviceID,
+		&r.owner,
+		&r.label,
+		&r.seenAt,
+		&r.txHash, &r.remark,
+	}
+}
+
+// current rebuilds the Device from the scanned columns. It reports
+// pgx.ErrNoRows when there was no row to scan: the primary key is NOT NULL
+// in the table, so a NULL one came from an outer join that matched nothing.
+func (r *deviceCurrentRow) current() (*DeviceCurrent, error) {
+	if r.deviceID == nil {
+		return nil, pgx.ErrNoRows
+	}
+	m := &Device{}
+	if r.deviceID != nil {
+		m.DeviceId = *r.deviceID
+	}
+	if r.owner != nil {
+		m.Owner = *r.owner
+	}
+	if r.label != nil {
+		m.Label = *r.label
+	}
+	if r.seenAt != nil {
+		m.SeenAt = timestamppb.New(*r.seenAt)
+	}
+	return &DeviceCurrent{
+		Device: m,
+		TxHash: r.txHash,
+		Remark: r.remark,
+	}, nil
+}
+
+// DeviceFilter narrows a List or a Count. A field left nil places no
+// condition on its column; several fields are combined with AND. Only the
+// indexed columns are offered — the primary key and anything carrying
+// (sdm.unique), (sdm.query_index) or (sdm.references) — so that narrowing a
+// page is an index lookup and not a scan.
+type DeviceFilter struct {
+	// DeviceId matches device_id exactly.
+	DeviceId *string
+	// Label matches label exactly.
+	Label *string
+	// SeenAt matches seen_at exactly.
+	SeenAt *time.Time
+}
+
+// conditions appends this filter's WHERE clause to b and returns the values to
+// bind, in the order their placeholders were written. The column names come
+// from the generated set above, never from a caller, so the statement it
+// builds is as fixed as a written-out one.
+func (f DeviceFilter) conditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, "%s = $%d", col, len(args))
+	}
+	if f.DeviceId != nil {
+		add("s.device_id", *f.DeviceId)
+	}
+	if f.Label != nil {
+		add("s.label", *f.Label)
+	}
+	if f.SeenAt != nil {
+		add("s.seen_at", *f.SeenAt)
+	}
+	return args
+}
+
+// DeviceOrderBy names a column List may sort by.
+type DeviceOrderBy string
+
+// The columns List may sort by. The zero value sorts by primary key.
+const (
+	DeviceOrderByDeviceId DeviceOrderBy = "device_id"
+	DeviceOrderByLabel    DeviceOrderBy = "label"
+	DeviceOrderBySeenAt   DeviceOrderBy = "seen_at"
+)
+
+// column is the qualified column this order sorts by. An unknown value — and
+// the zero value — sorts by primary key, so a page always has a total order
+// and its SQL can never name a column that is not in this list.
+func (o DeviceOrderBy) column() string {
+	switch o {
+	case DeviceOrderByLabel:
+		return "s.label"
+	case DeviceOrderBySeenAt:
+		return "s.seen_at"
+	}
+	return "s.device_id"
+}
+
+// DeviceOrder is how a List is sorted.
+type DeviceOrder struct {
+	By   DeviceOrderBy
+	Desc bool
+}
+
+// DeviceRepo is the data-access handle for Device. It holds no mutable
+// state and is safe for concurrent use; who is acting travels on the ctx (see
+// sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
+type DeviceRepo struct {
+	db SdmDB
+	q  *sdmdb.Queries
+}
+
+// NewDeviceRepo returns a repo bound to db. A *pgxpool.Pool satisfies SdmDB,
+// and so does a pgx.Tx — passing a transaction runs every method inside it,
+// with the repo's own transactions nesting as savepoints.
+func NewDeviceRepo(db SdmDB) *DeviceRepo {
+	return &DeviceRepo{db: db, q: sdmdb.New(db)}
+}
+
+// Queries exposes the sqlc bindings generated from the query file. The repo
+// does not use them — it runs the statements above itself, so that a filtered,
+// sorted page is one indexed query — but they are the same statements, and a
+// caller who wants the typed methods rather than these ones can have them.
+func (r *DeviceRepo) Queries() *sdmdb.Queries { return r.q }
+
+// Get reads the version of one Device that is in effect. One that has
+// never had a version applied — whose first proposal is still open — is not
+// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+func (r *DeviceRepo) Get(ctx context.Context, deviceId string) (*DeviceCurrent, error) {
+	var raw deviceCurrentRow
+	if err := r.db.QueryRow(ctx, getDeviceSQL, deviceId).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.current()
+}
+
+// List reads one page of the Device versions in effect, narrowed by filter
+// and sorted by order. Both are closed sets of indexed columns, so a page is
+// an index scan rather than a sort over the table; the zero DeviceFilter
+// narrows nothing and the zero DeviceOrder sorts by primary key.
+//
+// A zero page.Limit returns every matching row.
+func (r *DeviceRepo) List(ctx context.Context, filter DeviceFilter, order DeviceOrder, page sdm.Page) ([]DeviceCurrent, error) {
+	var b strings.Builder
+	b.WriteString(deviceCurrentSelectSQL)
+	args := filter.conditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DeviceCurrent{}
+	for rows.Next() {
+		var raw deviceCurrentRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		cur, err := raw.current()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *cur)
+	}
+	return out, rows.Err()
+}
+
+// Count is how many Device objects a List with the same filter would
+// return, ignoring the page.
+func (r *DeviceRepo) Count(ctx context.Context, filter DeviceFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(deviceCountSelectSQL)
+	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// deviceWriteArgs binds one current row of devices: the
+// primary key, this tier's values, then the transaction and remark the
+// caller gave with sdm.WithTxHash and sdm.WithRemark.
+func deviceWriteArgs(m *Device, o sdm.ProposeOptions) ([]any, error) {
+	return []any{
+		m.DeviceId,
+		m.Owner,
+		m.Label,
+		sdmTypedTime(m.SeenAt),
+		o.TxHash, o.Remark,
+	}, nil
+}
+
+// Insert writes a new Device. One statement, one table.
+//
+// It fails if the object is already there, or if any of its columns refuse
+// the value: the CHECKs, NOT NULLs, UNIQUEs and foreign keys of the current
+// table are the whole of what guards a Device — there is no
+// proposal for anyone to reject first, because Device is
+// (sdm.versioned) = false.
+//
+// sdm.WithTxHash(h) and sdm.WithRemark(s) record where the row came from.
+// Nothing else in sdm.ProposeOptions applies here: the others describe a
+// version, and this entity has none.
+func (r *DeviceRepo) Insert(ctx context.Context, m *Device, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := deviceWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, insertDeviceSQL, args...); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Update replaces the values of one Device that exists, reporting
+// sdm.ErrNoSuchObject when it does not.
+func (r *DeviceRepo) Update(ctx context.Context, m *Device, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := deviceWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	var affected int64
+	tag, err := r.db.Exec(ctx, updateDeviceSQL, args...)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	affected = tag.RowsAffected()
+	if affected == 0 {
+		return fmt.Errorf("%w: devices %v", sdm.ErrNoSuchObject, m.DeviceId)
+	}
+	return nil
+}
+
+// Upsert writes one Device whether or not it is there already. The
+// conflict is taken on the primary key alone: a row that collides on another
+// UNIQUE column is a different object holding that value, and that is still
+// an error.
+func (r *DeviceRepo) Upsert(ctx context.Context, m *Device, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := deviceWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, upsertDeviceSQL, args...); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Delete removes one Device, reporting sdm.ErrNoSuchObject when there was
+// nothing to remove. Device keeps no history, so the row is gone: that is
+// what (sdm.versioned) = false buys and costs.
+func (r *DeviceRepo) Delete(ctx context.Context, deviceId string) error {
+	tag, err := r.db.Exec(ctx, deleteDeviceSQL, deviceId)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	affected := tag.RowsAffected()
+	if affected == 0 {
+		return fmt.Errorf("%w: devices %v", sdm.ErrNoSuchObject, deviceId)
+	}
+	return nil
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Mandate — storage typed-versioned, shared+private entity
+//
+//   mandates                the version in effect, one row per object
+//   mandates_private        its (sdm.pii) tier, written separately
+//   mandates_history        every version, as a full typed snapshot
+// ──────────────────────────────────────────────────────────────────────
+
+// The statements this repo runs. They are the same text as the matching
+// `-- name:` blocks in the generated query file, which is what sqlc reads, so
+// a statement that does not type-check against the schema fails generation.
+const (
+	// mandateCurrentSelectSQL is the SELECT and FROM of a current-row read.
+	// List and Count append their own conditions to it.
+	mandateCurrentSelectSQL = `SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id`
+
+	mandateCountSelectSQL = `SELECT COUNT(*)
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id`
+
+	// Reads the version of one Mandate that is in effect: the typed snapshot of both tiers,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	getMandateSQL = `SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+ WHERE s.mandate_id = $1;`
+
+	// One page of the Mandate rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	listMandatesSQL = `SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+ ORDER BY s.mandate_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Mandate objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	countMandatesSQL = `SELECT COUNT(*)
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id;`
+
+	// The version in effect together with the open proposal, if there is one.
+	// Both sides are optional: an object whose first version is still a draft
+	// has a proposal and no current row, and an object nobody is editing has a
+	// current row and no proposal. At most one proposal can be open, which is
+	// what mandates_history_one_open enforces.
+	getMandateWithOpenSQL = `SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark,
+       h.mandate_id AS open_mandate_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.ledger_id AS open_ledger_id,
+       h.status_note AS open_status_note,
+       h.holder AS open_holder,
+       h.status AS open_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN mandates s ON s.mandate_id = k.id
+  LEFT JOIN mandates_private p ON p.mandate_id = k.id
+  LEFT JOIN mandates_history h ON h.mandate_id = k.id
+       AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');`
+
+	// One named version of one Mandate, whatever its status.
+	getMandateVersionSQL = `SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2;`
+
+	// Which version of one Mandate is in effect, and nothing else. The
+	// chain path asks this to check an event's base_version against the version
+	// it would replace. No row means the object has no version in effect yet.
+	getMandateCurrentVersionSQL = `SELECT version FROM mandates
+ WHERE mandate_id = $1;`
+
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot of both tiers, plus who proposed it and what it
+	// was based on. The status arrives as a parameter, and mandates_history_guard
+	// rejects the two values only the database may assign. actions starts empty
+	// and SetStatus appends to it; tx_hashes starts empty and the chain path
+	// appends to it.
+	insertMandateVersionSQL = `INSERT INTO mandates_history (
+  mandate_id, version, base_version, ledger_id, status_note, holder, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'USER', '{}', NOW()
+)
+RETURNING version;`
+
+	// Takes a row lock on the newest version of one Mandate and returns
+	// its number. Propose runs this before it allocates the next version, so
+	// two proposals cannot read the same highest version and compute the same
+	// successor. An object with no history yet locks nothing — there is no row
+	// to lock — and there mandates_history_one_open is what serialises the writers:
+	// the one that loses sees an open proposal.
+	lockMandateVersionsSQL = `SELECT version FROM mandates_history
+ WHERE mandate_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE;`
+
+	// The version of one Mandate in effect, and whether its shared values
+	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
+	// chain change from a real one: equal values mean there is nothing to
+	// record, and different ones mean the version in effect is what the new one
+	// is based on. No row means the object has no version in effect yet.
+	//
+	// Only the shared columns are compared. They are the whole of what travels
+	// on chain; the private tier never does, so an organisation that did not
+	// propose a version holds none of its private values and comparing those
+	// would call every change it receives different.
+	matchMandateCurrentSQL = `SELECT s.version,
+       (s.ledger_id IS NOT DISTINCT FROM $2
+        AND s.status_note IS NOT DISTINCT FROM $3) AS matches
+  FROM mandates s
+ WHERE s.mandate_id = $1;`
+
+	// What this organisation already holds for one version of a
+	// Mandate, taking a row lock on it: the status it is in, whether the
+	// transaction being recorded is already in its trail, and whether its shared
+	// values are the ones the event carries. RecordFromChain asks this first —
+	// no row means the version is new here and has to be written; a replay means
+	// there is nothing to do; and values that differ mean the two organisations
+	// are not looking at the same proposal.
+	probeMandateChainVersionSQL = `SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.ledger_id IS NOT DISTINCT FROM $4
+        AND h.status_note IS NOT DISTINCT FROM $5) AS matches
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   FOR UPDATE;`
+
+	// Writes a version that arrived from the chain: the shared values from the
+	// event, source CHAIN, the status the chain says it is in, and the one
+	// transaction that carried it as the start of its trail.
+	// The private tier is not on the event and never is: it is carried forward
+	// from this organisation's own mandates_private row, so an organisation
+	// that holds the private data keeps holding it across a change made
+	// elsewhere, and one that does not records NULL rather than a blank.
+	recordMandateChainVersionSQL = `INSERT INTO mandates_history (
+  mandate_id, version, base_version, holder, ledger_id, status_note, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, p.holder, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$11::bytea] END, $12::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN mandates_private p ON p.mandate_id = k.id
+RETURNING version;`
+
+	// Records one chain step on a version this organisation already holds: the
+	// status it has reached, the transaction appended to its trail and the
+	// decision appended to its actions. The snapshot is not touched — whoever
+	// proposed the version is who holds its values, and mandates_history_guard
+	// would refuse a change to them past DRAFT anyway.
+	//
+	// The WHERE narrows to the open statuses, so a step can never reopen a
+	// version that was rejected or one the database has already applied.
+	advanceMandateChainVersionSQL = `UPDATE mandates_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');`
+
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every other version is kept: a proposal that was
+	// submitted, even one that was rejected, is part of the record.
+	discardMandateDraftSQL = `DELETE FROM mandates_history
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status = 'DRAFT';`
+
+	// Moves one version between the statuses the application owns and appends
+	// the decision to actions. Which transitions are legal, who may make them
+	// and how many approvals a change needs are the application's to decide;
+	// the database only keeps the set of values closed and refuses to touch a
+	// version it has already applied.
+	setMandateStatusSQL = `UPDATE mandates_history
+   SET status = $3,
+       actions = actions || $4::jsonb
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');`
+
+	// Writes the shared tier of one approved version into mandates.
+	// The values are copied from the history row inside the database, so the
+	// current row holds exactly what was approved; mandates_apply_version then
+	// checks that the version may take effect and marks it EFFECTIVE, retiring
+	// the one it replaces. Affects no rows when that version does not exist.
+	applyMandateSQL = `INSERT INTO mandates (
+  mandate_id, ledger_id, status_note, version, tx_hash, remark
+)
+SELECT h.mandate_id, h.ledger_id, h.status_note, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+    ON CONFLICT (mandate_id) DO UPDATE SET
+       ledger_id = EXCLUDED.ledger_id,
+       status_note = EXCLUDED.status_note,
+       version = EXCLUDED.version,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark;`
+
+	// Writes the private tier of one approved version into mandates_private.
+	// The values are copied from the history row inside the database, so the
+	// current row holds exactly what was approved; mandates_apply_version then
+	// checks that the version may take effect and marks it EFFECTIVE, retiring
+	// the one it replaces. Affects no rows when that version does not exist.
+	//
+	// It also affects no rows when the version's private columns are all NULL:
+	// this organisation does not hold the private data for it, which is the
+	// normal case for a change another organisation proposed. The shared row is
+	// written either way, and that is what puts the version into effect.
+	applyMandatePrivateSQL = `INSERT INTO mandates_private (
+  mandate_id, holder, version
+)
+SELECT h.mandate_id, h.holder, h.version
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   AND (h.holder IS NOT NULL)
+    ON CONFLICT (mandate_id) DO UPDATE SET
+       holder = EXCLUDED.holder,
+       version = EXCLUDED.version;`
+
+	// Every version of one Mandate, oldest first: the proposals that
+	// were rejected and the drafts that were abandoned as well as the ones that
+	// took effect. Nothing is ever deleted from this table.
+	listMandateHistorySQL = `SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1
+ ORDER BY h.version;`
+
+	// The version of one Mandate that was in effect on a given date.
+	// Only applied versions have a period, so drafts and rejected proposals are
+	// not candidates. The periods abut and do not overlap, so a date before the
+	// first version returns nothing and any later date returns exactly one row.
+	getMandateAsOfSQL = `SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1
+   AND h.status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1;`
+)
+
+// MandateCurrent is the version of a Mandate that is in effect:
+// the typed values as a Mandate, plus which version they are and
+// where they came from.
+type MandateCurrent struct {
+	// Mandate is the object as the two current tables hold it. One read
+	// answers the whole object: the values of both tiers come back together.
+	Mandate *Mandate
+	// Version is the history version this row holds.
+	Version int32
+	// TxHash is the transaction that produced this version, or nil for a
+	// change that was not made on chain.
+	TxHash []byte
+	// Remark is the remark of the version in effect.
+	Remark *string
+}
+
+// MandateVersion is one row of mandates_history: a full typed snapshot of
+// a Mandate at one version, with the proposal's own bookkeeping.
+// Every version is kept, including the drafts that were abandoned and the
+// proposals that were rejected.
+type MandateVersion struct {
+	// Mandate is the snapshot: both tiers together, as proposed.
+	Mandate *Mandate
+	// Version numbers a version within one object, from 1.
+	Version int32
+	// BaseVersion is the version this one was proposed against, nil for the
+	// first. Applying checks it against the version in effect, so a proposal
+	// cannot silently overwrite a change made while it was being decided on.
+	BaseVersion *int32
+	Status      sdm.ProposalStatus
+	// EffectiveFrom and EffectiveTo bound the period this version was in
+	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// until the version is applied.
+	EffectiveFrom *time.Time
+	EffectiveTo   *time.Time
+	// Source is USER for a proposal made here and CHAIN for a version this
+	// organisation first learned about from the chain.
+	Source *string
+	// TxHashes is every chain transaction recorded against this version, in
+	// the order they arrived: a version is proposed and then approved, each
+	// step in its own transaction. The current row carries the last of them.
+	// It is append-only — the database refuses a write that rewrites or drops
+	// an entry.
+	TxHashes      [][]byte
+	ProposedBy    *string
+	ProposedByOrg *string
+	ProposedAt    *time.Time
+	// Actions is the decision trail: one entry per SetStatus call.
+	Actions []sdm.Action
+	Remark  *string
+}
+
+// mandateCurrentRow is one current row as it is scanned. Every column is
+// nullable here, including the ones the schema declares NOT NULL: GetWithOpen
+// reads the current tables through an outer join, where an object that only
+// has an open proposal has no current row at all.
+type mandateCurrentRow struct {
+	mandateID  *string
+	ledgerID   *string
+	statusNote *string
+	holder     *string
+	version    *int32
+	txHash     []byte
+	remark     *string
+}
+
+// dests returns the scan destinations of mandateCurrentSelectSQL's columns,
+// in order.
+func (r *mandateCurrentRow) dests() []any {
+	return []any{
+		&r.mandateID,
+		&r.ledgerID,
+		&r.statusNote,
+		&r.holder,
+		&r.version, &r.txHash, &r.remark,
+	}
+}
+
+// current rebuilds the Mandate from the scanned columns. It reports
+// pgx.ErrNoRows when there was no current row to scan, which is how the outer
+// join in GetWithOpen says so.
+func (r *mandateCurrentRow) current() (*MandateCurrent, error) {
+	if r.version == nil {
+		return nil, pgx.ErrNoRows
+	}
+	m := &Mandate{}
+	if r.mandateID != nil {
+		m.MandateId = *r.mandateID
+	}
+	if r.ledgerID != nil {
+		m.LedgerId = *r.ledgerID
+	}
+	if r.statusNote != nil {
+		m.StatusNote = *r.statusNote
+	}
+	m.Holder = r.holder
+	return &MandateCurrent{
+		Mandate: m,
+		Version: *r.version,
+		TxHash:  r.txHash,
+		Remark:  r.remark,
+	}, nil
+}
+
+// mandateVersionRow is one mandates_history row as it is scanned, with the
+// same nullable-everything rule: GetWithOpen reads it through an outer join
+// too, and an object nobody is editing has no open proposal.
+type mandateVersionRow struct {
+	mandateID     *string
+	version       *int32
+	baseVersion   *int32
+	ledgerID      *string
+	statusNote    *string
+	holder        *string
+	status        *string
+	effectiveFrom *time.Time
+	effectiveTo   *time.Time
+	source        *string
+	txHashes      [][]byte
+	proposedBy    *string
+	proposedByOrg *string
+	proposedAt    *time.Time
+	actions       []byte
+	remark        *string
+}
+
+// dests returns the scan destinations of a history row's columns, in the
+// order every statement that selects one writes them.
+func (r *mandateVersionRow) dests() []any {
+	return []any{
+		&r.mandateID, &r.version, &r.baseVersion,
+		&r.ledgerID,
+		&r.statusNote,
+		&r.holder,
+		&r.status, &r.effectiveFrom, &r.effectiveTo, &r.source,
+		&r.txHashes, &r.proposedBy, &r.proposedByOrg, &r.proposedAt,
+		&r.actions, &r.remark,
+	}
+}
+
+// asVersion rebuilds the snapshot and its bookkeeping. It reports
+// pgx.ErrNoRows when there was no history row to scan.
+func (r *mandateVersionRow) asVersion() (*MandateVersion, error) {
+	if r.version == nil {
+		return nil, pgx.ErrNoRows
+	}
+	m := &Mandate{}
+	if r.mandateID != nil {
+		m.MandateId = *r.mandateID
+	}
+	if r.ledgerID != nil {
+		m.LedgerId = *r.ledgerID
+	}
+	if r.statusNote != nil {
+		m.StatusNote = *r.statusNote
+	}
+	m.Holder = r.holder
+	actions, err := sdmTypedActions(r.actions)
+	if err != nil {
+		return nil, err
+	}
+	status := sdm.ProposalStatus("")
+	if r.status != nil {
+		status = sdm.ProposalStatus(*r.status)
+	}
+	return &MandateVersion{
+		Mandate:       m,
+		Version:       *r.version,
+		BaseVersion:   r.baseVersion,
+		Status:        status,
+		EffectiveFrom: r.effectiveFrom,
+		EffectiveTo:   r.effectiveTo,
+		Source:        r.source,
+		TxHashes:      r.txHashes,
+		ProposedBy:    r.proposedBy,
+		ProposedByOrg: r.proposedByOrg,
+		ProposedAt:    r.proposedAt,
+		Actions:       actions,
+		Remark:        r.remark,
+	}, nil
+}
+
+// MandateFilter narrows a List or a Count. A field left nil places no
+// condition on its column; several fields are combined with AND. Only the
+// indexed columns are offered — the primary key and anything carrying
+// (sdm.unique), (sdm.query_index) or (sdm.references) — so that narrowing a
+// page is an index lookup and not a scan.
+type MandateFilter struct {
+	// MandateId matches mandate_id exactly.
+	MandateId *string
+	// LedgerId matches ledger_id exactly.
+	LedgerId *string
+}
+
+// conditions appends this filter's WHERE clause to b and returns the values to
+// bind, in the order their placeholders were written. The column names come
+// from the generated set above, never from a caller, so the statement it
+// builds is as fixed as a written-out one.
+func (f MandateFilter) conditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, "%s = $%d", col, len(args))
+	}
+	if f.MandateId != nil {
+		add("s.mandate_id", *f.MandateId)
+	}
+	if f.LedgerId != nil {
+		add("s.ledger_id", *f.LedgerId)
+	}
+	return args
+}
+
+// MandateOrderBy names a column List may sort by.
+type MandateOrderBy string
+
+// The columns List may sort by. The zero value sorts by primary key.
+const (
+	MandateOrderByMandateId MandateOrderBy = "mandate_id"
+	MandateOrderByLedgerId  MandateOrderBy = "ledger_id"
+)
+
+// column is the qualified column this order sorts by. An unknown value — and
+// the zero value — sorts by primary key, so a page always has a total order
+// and its SQL can never name a column that is not in this list.
+func (o MandateOrderBy) column() string {
+	switch o {
+	case MandateOrderByLedgerId:
+		return "s.ledger_id"
+	}
+	return "s.mandate_id"
+}
+
+// MandateOrder is how a List is sorted.
+type MandateOrder struct {
+	By   MandateOrderBy
+	Desc bool
+}
+
+// MandateRepo is the data-access handle for Mandate. It holds no mutable
+// state and is safe for concurrent use; who is acting travels on the ctx (see
+// sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
+type MandateRepo struct {
+	db SdmDB
+	q  *sdmdb.Queries
+}
+
+// NewMandateRepo returns a repo bound to db. A *pgxpool.Pool satisfies SdmDB,
+// and so does a pgx.Tx — passing a transaction runs every method inside it,
+// with the repo's own transactions nesting as savepoints.
+func NewMandateRepo(db SdmDB) *MandateRepo {
+	return &MandateRepo{db: db, q: sdmdb.New(db)}
+}
+
+// Queries exposes the sqlc bindings generated from the query file. The repo
+// does not use them — it runs the statements above itself, so that a filtered,
+// sorted page is one indexed query — but they are the same statements, and a
+// caller who wants the typed methods rather than these ones can have them.
+func (r *MandateRepo) Queries() *sdmdb.Queries { return r.q }
+
+// Get reads the version of one Mandate that is in effect. One that has
+// never had a version applied — whose first proposal is still open — is not
+// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+func (r *MandateRepo) Get(ctx context.Context, mandateId string) (*MandateCurrent, error) {
+	var raw mandateCurrentRow
+	if err := r.db.QueryRow(ctx, getMandateSQL, mandateId).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.current()
+}
+
+// GetWithOpen reads the version in effect and the open proposal together.
+// Either may be absent: a Mandate whose first version is still being
+// decided on has a proposal and no current row, and one nobody is editing has
+// a current row and no proposal. Both nil means there is no such Mandate.
+func (r *MandateRepo) GetWithOpen(ctx context.Context, mandateId string) (*MandateCurrent, *MandateVersion, error) {
+	var (
+		cur  mandateCurrentRow
+		open mandateVersionRow
+	)
+	dests := append(cur.dests(), open.dests()...)
+	if err := r.db.QueryRow(ctx, getMandateWithOpenSQL, mandateId).Scan(dests...); err != nil {
+		return nil, nil, err
+	}
+	current, err := cur.current()
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		current = nil
+	}
+	proposal, err := open.asVersion()
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		proposal = nil
+	}
+	return current, proposal, nil
+}
+
+// List reads one page of the Mandate versions in effect, narrowed by filter
+// and sorted by order. Both are closed sets of indexed columns, so a page is
+// an index scan rather than a sort over the table; the zero MandateFilter
+// narrows nothing and the zero MandateOrder sorts by primary key.
+//
+// A zero page.Limit returns every matching row.
+func (r *MandateRepo) List(ctx context.Context, filter MandateFilter, order MandateOrder, page sdm.Page) ([]MandateCurrent, error) {
+	var b strings.Builder
+	b.WriteString(mandateCurrentSelectSQL)
+	args := filter.conditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MandateCurrent{}
+	for rows.Next() {
+		var raw mandateCurrentRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		cur, err := raw.current()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *cur)
+	}
+	return out, rows.Err()
+}
+
+// Count is how many Mandate objects a List with the same filter would
+// return, ignoring the page.
+func (r *MandateRepo) Count(ctx context.Context, filter MandateFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(mandateCountSelectSQL)
+	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// Propose writes a new version of a Mandate into the history table,
+// as a DRAFT or straight into IN_APPROVAL. Nothing about the object in effect
+// changes: a proposal is a proposal until SetStatus approves it and Apply puts
+// it into effect.
+//
+// baseVersion is the version the proposal was written against — the one the
+// proposer read — or 0 for the first version of a new object. Apply checks it
+// against the version in effect at that moment, so a proposal cannot silently
+// overwrite a change made while it was being decided on.
+//
+// It reports sdm.ErrOpenProposal when the object already has a proposal that
+// is open, and returns the version number it allocated.
+func (r *MandateRepo) Propose(ctx context.Context, m *Mandate, baseVersion int32, status sdm.ProposalStatus, opts ...sdm.ProposeOption) (int32, error) {
+	if status != sdm.StatusDraft && status != sdm.StatusInApproval {
+		return 0, fmt.Errorf("%w: Propose takes %s or %s, got %q", sdm.ErrBadStatus, sdm.StatusDraft, sdm.StatusInApproval, status)
+	}
+	o := sdm.ApplyProposeOptions(opts)
+	var allocated int32
+	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		v, err := r.proposeTx(ctx, tx, m, baseVersion, status, o)
+		allocated = v
+		return err
+	})
+	if err != nil {
+		return 0, sdmTypedErr(err)
+	}
+	return allocated, nil
+}
+
+// proposeTx allocates the next version number and writes the history row of
+// a proposal made here: source USER, an empty transaction trail and an empty
+// decision trail. A version arriving from the chain takes the other path,
+// recordFromChainTx, which carries the private tier forward instead of
+// writing it.
+//
+// The version number is allocated under a row lock on the newest version
+// rather than from an unguarded MAX: two proposals written at the same moment
+// would otherwise read the same highest version and compute the same
+// successor. For the first version of an object there is no row to lock, and
+// there mandates_history_one_open is what serialises them — the writer that
+// loses sees sdm.ErrOpenProposal.
+func (r *MandateRepo) proposeTx(ctx context.Context, tx pgx.Tx, m *Mandate, baseVersion int32, status sdm.ProposalStatus, o sdm.ProposeOptions) (int32, error) {
+	var newest int32
+	switch err := tx.QueryRow(ctx, lockMandateVersionsSQL, m.MandateId).Scan(&newest); {
+	case errors.Is(err, pgx.ErrNoRows):
+		newest = 0
+	case err != nil:
+		return 0, err
+	}
+	next := newest + 1
+	var base *int32
+	if baseVersion > 0 {
+		base = &baseVersion
+	}
+	var allocated int32
+	args := []any{
+		m.MandateId, next, base,
+		m.LedgerId,
+		m.StatusNote,
+		m.Holder,
+		string(status), o.EffectiveFrom,
+		sdmTypedText(sdm.ActorFromContext(ctx)), sdmTypedText(sdm.ActorOrgFromContext(ctx)), o.Remark,
+	}
+	if err := tx.QueryRow(ctx, insertMandateVersionSQL, args...).Scan(&allocated); err != nil {
+		return 0, err
+	}
+	return allocated, nil
+}
+
+// SetStatus moves one version between the statuses the application owns —
+// DRAFT, IN_APPROVAL, APPROVED and REJECTED — and appends the decision to the
+// version's actions. Which transitions are legal, who may make them and how
+// many approvals a change needs are the application's to decide; this only
+// records what it decided. Fields left empty on action are filled in from the
+// ctx actor and organisation, the status, and the current time.
+//
+// It reports sdm.ErrNotOpen when there is nothing to change: no such version,
+// or one the database has already applied and now owns the status of.
+func (r *MandateRepo) SetStatus(ctx context.Context, mandateId string, version int32, status sdm.ProposalStatus, action sdm.Action) error {
+	if !status.IsApplicationOwned() {
+		return fmt.Errorf("%w: SetStatus takes one of DRAFT, IN_APPROVAL, APPROVED or REJECTED, got %q", sdm.ErrBadStatus, status)
+	}
+	if action.Actor == "" {
+		action.Actor = sdm.ActorFromContext(ctx)
+	}
+	if action.ActorOrg == "" {
+		action.ActorOrg = sdm.ActorOrgFromContext(ctx)
+	}
+	if action.Decision == "" {
+		action.Decision = string(status)
+	}
+	if action.At.IsZero() {
+		action.At = time.Now().UTC()
+	}
+	entry, err := sdmTypedAction(action)
+	if err != nil {
+		return err
+	}
+	tag, err := r.db.Exec(ctx, setMandateStatusSQL, mandateId, version, string(status), entry)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: mandates_history %v version %d", sdm.ErrNotOpen, mandateId, version)
+	}
+	return nil
+}
+
+// Apply puts an APPROVED version into effect: the snapshot is copied from the
+// history row into the current tables inside the database, and
+// mandates_apply_version marks the version EFFECTIVE and retires the one it
+// replaces. tx_hash and remark come from the history row, so the current row
+// cannot disagree with the version it holds.
+//
+// It reports sdm.ErrNotApproved when the version is not APPROVED, and
+// sdm.ErrStale when the Mandate has moved on since the version was proposed
+// — reread it and propose again from where it now is.
+//
+// sdm.WithEffectiveDate(d) puts the version into effect from d rather than
+// from the date the proposal asked for or the date this runs on, and closes
+// the version it replaces there.
+func (r *MandateRepo) Apply(ctx context.Context, mandateId string, version int32, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		return r.applyTx(ctx, tx, mandateId, version, o)
+	})
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// applyTx is the body of Apply, so a caller driving its own transaction —
+// ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
+// Two statements for this entity, whatever the version number is,
+// plus two where an effective date is given: the setting the apply trigger
+// reads it from, and the one that clears it again so the rest of a
+// transaction the caller is driving does not inherit it.
+func (r *MandateRepo) applyTx(ctx context.Context, tx pgx.Tx, mandateId string, version int32, o sdm.ProposeOptions) error {
+	if o.EffectiveDate != nil {
+		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
+			return err
+		}
+		defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()
+	}
+	tag, err := tx.Exec(ctx, applyMandateSQL, mandateId, version)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: mandates_history %v version %d", sdm.ErrNoSuchVersion, mandateId, version)
+	}
+	if _, err := tx.Exec(ctx, applyMandatePrivateSQL, mandateId, version); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ApplyTx is Apply inside a transaction the caller is driving, for an applier
+// that records a chain step and puts the version into effect as one unit of
+// work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
+// is for a caller that wants to decide after recording, or to apply a version
+// it recorded earlier. It takes the same options as Apply, so a replay can
+// name the date the version takes effect from with sdm.WithEffectiveDate.
+func (r *MandateRepo) ApplyTx(ctx context.Context, tx pgx.Tx, mandateId string, version int32, opts ...sdm.ProposeOption) error {
+	if err := r.applyTx(ctx, tx, mandateId, version, sdm.ApplyProposeOptions(opts)); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// applyIfApproved is the sdm.ApplyIfApproved() option: a version recorded as
+// APPROVED goes into effect in the transaction that recorded it. Any other
+// status is recorded and left alone.
+func (r *MandateRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, mandateId string, version int32, status sdm.ProposalStatus, o sdm.ProposeOptions) error {
+	if !o.ApplyIfApproved || status != sdm.StatusApproved {
+		return nil
+	}
+	return r.applyTx(ctx, tx, mandateId, version, o)
+}
+
+// DiscardDraft deletes an abandoned draft, and only a draft: it reports
+// sdm.ErrNotDraft for a version in any other status, including one that was
+// rejected. A draft thrown away should not keep the version number it was
+// given — the next proposal takes it instead, so the numbers allocated here
+// stay the ones the chain will carry, and RecordFromChain does not see a gap.
+//
+// It is the one way a row leaves the history table. Everything that was ever
+// submitted is kept.
+func (r *MandateRepo) DiscardDraft(ctx context.Context, mandateId string, version int32) error {
+	tag, err := r.db.Exec(ctx, discardMandateDraftSQL, mandateId, version)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: mandates_history %v version %d", sdm.ErrNotDraft, mandateId, version)
+	}
+	return nil
+}
+
+// RecordFromChain records one step of a version's approval, as the chain
+// reports it. Every organisation's applier calls it for every event, so the
+// history tables of all of them agree about what version a change is and how
+// it was approved.
+//
+// m carries the shared fields. Its private fields are ignored: the private
+// tier never goes on chain, so there is nothing on the event to take them
+// from. A version this organisation does not have yet takes its private
+// columns from its own mandates_private row — so the organisation that
+// holds the private data keeps holding it across a change made elsewhere —
+// and records NULL when it holds none.
+//
+// version and baseVersion come from the event, not from here. A version this
+// organisation does not have yet has to be the next one it would allocate
+// (sdm.ErrVersionDrift otherwise) and has to be based on the version in effect
+// (sdm.ErrStale otherwise). One it already has — its own draft, or an earlier
+// step on someone else's proposal — has to carry the same shared values
+// (sdm.ErrChainMismatch otherwise); the step is then recorded on it.
+//
+// status is IN_APPROVAL, APPROVED or REJECTED. DRAFT is never recorded from the
+// chain — a draft is the one state that stays inside the organisation that
+// wrote it — and EFFECTIVE and SUPERSEDED stay the database's.
+//
+// It does not apply. Recording that a version is APPROVED and putting it into
+// effect are separate decisions; pass sdm.ApplyIfApproved() to make them one,
+// or call ApplyTx in the same transaction through RecordFromChainTx.
+//
+// Replaying an event is a no-op: a txHash already in the version's trail
+// returns nil without recording it twice.
+func (r *MandateRepo) RecordFromChain(ctx context.Context, m *Mandate, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	return sdmTypedErr(sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		return r.recordFromChainTx(ctx, tx, m, version, baseVersion, status, txHash, action, o)
+	}))
+}
+
+// RecordFromChainTx is RecordFromChain inside a transaction the caller is
+// driving, so an applier can record a step, read the result and apply the
+// version as one unit of work.
+func (r *MandateRepo) RecordFromChainTx(ctx context.Context, tx pgx.Tx, m *Mandate, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error {
+	return sdmTypedErr(r.recordFromChainTx(ctx, tx, m, version, baseVersion, status, txHash, action, sdm.ApplyProposeOptions(opts)))
+}
+
+// recordFromChainTx is the body both exported forms share. It returns the
+// database's error unchanged; the callers translate it.
+func (r *MandateRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *Mandate, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, o sdm.ProposeOptions) error {
+	if !status.IsChainRecordable() {
+		return fmt.Errorf("%w: RecordFromChain takes %s, %s or %s, got %q", sdm.ErrBadStatus, sdm.StatusInApproval, sdm.StatusApproved, sdm.StatusRejected, status)
+	}
+	if version < 1 {
+		return fmt.Errorf("%w: a version is numbered from 1, got %d", sdm.ErrVersionDrift, version)
+	}
+	if action.Actor == "" {
+		action.Actor = sdm.ActorFromContext(ctx)
+	}
+	if action.ActorOrg == "" {
+		action.ActorOrg = sdm.ActorOrgFromContext(ctx)
+	}
+	if action.Decision == "" {
+		action.Decision = string(status)
+	}
+	if action.TxHash == nil {
+		action.TxHash = txHash
+	}
+	if action.At.IsZero() {
+		action.At = time.Now().UTC()
+	}
+	entry, err := sdmTypedAction(action)
+	if err != nil {
+		return err
+	}
+
+	// What this organisation already holds for the version, under a row lock.
+	probe := []any{m.MandateId, version, txHash,
+		m.LedgerId,
+		m.StatusNote,
+	}
+	var (
+		recorded string
+		replay   bool
+		matches  bool
+	)
+	switch err := tx.QueryRow(ctx, probeMandateChainVersionSQL, probe...).Scan(&recorded, &replay, &matches); {
+	case errors.Is(err, pgx.ErrNoRows):
+		// Not here yet: written below, after the version number is checked.
+	case err != nil:
+		return err
+	case !matches:
+		return fmt.Errorf("%w: mandates_history %v version %d", sdm.ErrChainMismatch, m.MandateId, version)
+	case replay:
+		// This transaction is already in the version's trail.
+		return nil
+	default:
+		if !sdm.ProposalStatus(recorded).IsOpen() {
+			return fmt.Errorf("%w: mandates_history %v version %d is %s", sdm.ErrNotOpen, m.MandateId, version, recorded)
+		}
+		tag, err := tx.Exec(ctx, advanceMandateChainVersionSQL, m.MandateId, version, string(status), txHash, entry)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: mandates_history %v version %d", sdm.ErrNotOpen, m.MandateId, version)
+		}
+		return r.applyIfApproved(ctx, tx, m.MandateId, version, status, o)
+	}
+
+	// A version this organisation does not have. It has to be the one it would
+	// allocate next: a number it has already used, or one beyond the next,
+	// means its history and the chain's have diverged.
+	var newest int32
+	switch err := tx.QueryRow(ctx, lockMandateVersionsSQL, m.MandateId).Scan(&newest); {
+	case errors.Is(err, pgx.ErrNoRows):
+		newest = 0
+	case err != nil:
+		return err
+	}
+	if version != newest+1 {
+		return fmt.Errorf("%w: mandates_history %v: the chain says version %d, the next one here is %d", sdm.ErrVersionDrift, m.MandateId, version, newest+1)
+	}
+
+	// And it has to be based on the version in effect, or applying it would
+	// discard whatever happened in between.
+	var current int32
+	switch err := tx.QueryRow(ctx, getMandateCurrentVersionSQL, m.MandateId).Scan(&current); {
+	case errors.Is(err, pgx.ErrNoRows):
+		current = 0
+	case err != nil:
+		return err
+	}
+	if baseVersion != current {
+		return fmt.Errorf("%w: mandates_history %v version %d is based on %d, the version in effect is %d", sdm.ErrStale, m.MandateId, version, baseVersion, current)
+	}
+	var base *int32
+	if baseVersion > 0 {
+		base = &baseVersion
+	}
+
+	args := []any{
+		m.MandateId, version, base,
+		m.LedgerId,
+		m.StatusNote,
+		string(status), o.EffectiveFrom,
+		sdmTypedText(action.Actor), sdmTypedText(action.ActorOrg), o.Remark,
+		txHash, entry,
+	}
+	var written int32
+	if err := tx.QueryRow(ctx, recordMandateChainVersionSQL, args...).Scan(&written); err != nil {
+		return err
+	}
+	return r.applyIfApproved(ctx, tx, m.MandateId, version, status, o)
+}
+
+// ApplyFromChain records a change another organisation made and puts it into
+// effect in one transaction, allocating the version number itself: the whole
+// of RecordFromChain and Apply for a caller that has the new values and the
+// transaction that carried them but not a version number to go with them.
+// Where the chain reports version numbers, RecordFromChain is the one to use —
+// it records each step and checks the numbers against the chain's.
+//
+// It is a no-op, reporting the version already in effect, when the shared
+// values equal what the current row holds: replaying the chain must not add a
+// version per replay. Only the shared values are compared — they are the whole
+// of what travels on chain — and the comparison happens in the database,
+// column by column, so a value Postgres stores in its own form (a JSONB
+// document reparsed, a numeric without its leading zeros, a padded char(n))
+// still counts as equal to the value that produced it.
+//
+// The private tier is carried forward from this organisation's own
+// mandates_private row and is never written from m, so a change made
+// elsewhere cannot blank the private values of the organisation that holds
+// them — and an organisation that holds none keeps none.
+//
+// sdm.WithEffectiveDate(d) is the one option that changes what it does: the
+// version takes effect from d rather than from the day the applier caught up,
+// so an organisation replaying the chain lands on the dates the events carry.
+func (r *MandateRepo) ApplyFromChain(ctx context.Context, m *Mandate, actor, actorOrg string, txHash []byte, remark string, opts ...sdm.ProposeOption) (int32, error) {
+	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
+	o := sdm.ApplyProposeOptions(opts)
+	o.ApplyIfApproved = true
+	if remark != "" {
+		o.Remark = &remark
+	}
+	action := sdm.Action{
+		Actor:    actor,
+		ActorOrg: actorOrg,
+		Decision: string(sdm.StatusApproved),
+		Remark:   remark,
+		TxHash:   txHash,
+		At:       time.Now().UTC(),
+	}
+	var effective int32
+	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		matchArgs := []any{
+			m.MandateId,
+			m.LedgerId,
+			m.StatusNote,
+		}
+		var (
+			current int32
+			matches bool
+		)
+		err := tx.QueryRow(ctx, matchMandateCurrentSQL, matchArgs...).Scan(&current, &matches)
+		var base int32
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			// No version in effect yet: this is the object's first.
+		case err != nil:
+			return err
+		case matches:
+			// Nothing changed, so there is nothing to record.
+			effective = current
+			return nil
+		default:
+			base = current
+		}
+		var newest int32
+		switch err := tx.QueryRow(ctx, lockMandateVersionsSQL, m.MandateId).Scan(&newest); {
+		case errors.Is(err, pgx.ErrNoRows):
+			newest = 0
+		case err != nil:
+			return err
+		}
+		version := newest + 1
+		if err := r.recordFromChainTx(ctx, tx, m, version, base, sdm.StatusApproved, txHash, action, o); err != nil {
+			return err
+		}
+		effective = version
+		return nil
+	})
+	if err != nil {
+		return 0, sdmTypedErr(err)
+	}
+	return effective, nil
+}
+
+// History returns every version of one Mandate, oldest first — the drafts
+// that were abandoned and the proposals that were rejected as well as the ones
+// that took effect. An empty slice means there is no such Mandate.
+func (r *MandateRepo) History(ctx context.Context, mandateId string) ([]MandateVersion, error) {
+	rows, err := r.db.Query(ctx, listMandateHistorySQL, mandateId)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MandateVersion{}
+	for rows.Next() {
+		var raw mandateVersionRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		v, err := raw.asVersion()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+// GetVersion reads one named version of a Mandate, whatever its status.
+// A missing version reports pgx.ErrNoRows.
+func (r *MandateRepo) GetVersion(ctx context.Context, mandateId string, version int32) (*MandateVersion, error) {
+	var raw mandateVersionRow
+	if err := r.db.QueryRow(ctx, getMandateVersionSQL, mandateId, version).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.asVersion()
+}
+
+// AsOf reads the version of a Mandate that was in effect on a date.
+// Only applied versions have a period, so a draft or a rejected proposal is
+// never the answer. The periods abut and do not overlap, so a date before the
+// first version took effect reports pgx.ErrNoRows and any later one returns
+// exactly one version.
+func (r *MandateRepo) AsOf(ctx context.Context, mandateId string, on time.Time) (*MandateVersion, error) {
+	var raw mandateVersionRow
+	if err := r.db.QueryRow(ctx, getMandateAsOfSQL, mandateId, on).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.asVersion()
+}

@@ -85,10 +85,14 @@ type EntityState struct {
 	// Kind is "shared", "shared+private" or "local".
 	Kind string `json:"kind"`
 	// Table, Private and History are the entity's tables. Private is empty
-	// for an entity without a private tier.
+	// for an entity without a private tier, History for an unversioned
+	// entity, which has none.
 	Table   string `json:"table"`
 	Private string `json:"private,omitempty"`
-	History string `json:"history"`
+	History string `json:"history,omitempty"`
+	// Unversioned records (sdm.versioned) = false. Written this way round so
+	// that a state file from before the option existed stays byte-identical.
+	Unversioned bool `json:"unversioned,omitempty"`
 	// Fields are in proto declaration order.
 	Fields []FieldState `json:"fields"`
 }

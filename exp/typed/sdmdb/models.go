@@ -8,6 +8,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type Device struct {
+	DeviceID string             `json:"device_id"`
+	Owner    string             `json:"owner"`
+	Label    string             `json:"label"`
+	SeenAt   pgtype.Timestamptz `json:"seen_at"`
+	TxHash   []byte             `json:"tx_hash"`
+	Remark   pgtype.Text        `json:"remark"`
+}
+
 type Invoice struct {
 	InvoiceID string             `json:"invoice_id"`
 	OrgID     string             `json:"org_id"`
@@ -66,6 +75,56 @@ type InvoicesPrivate struct {
 	SellerGst string `json:"seller_gst"`
 	BuyerName string `json:"buyer_name"`
 	Version   int32  `json:"version"`
+}
+
+type Ledger struct {
+	LedgerID string      `json:"ledger_id"`
+	OrgID    string      `json:"org_id"`
+	Label    string      `json:"label"`
+	Currency string      `json:"currency"`
+	Balance  int64       `json:"balance"`
+	Note     pgtype.Text `json:"note"`
+	TxHash   []byte      `json:"tx_hash"`
+	Remark   pgtype.Text `json:"remark"`
+}
+
+type LedgersPrivate struct {
+	LedgerID   string `json:"ledger_id"`
+	AccountRef string `json:"account_ref"`
+}
+
+type Mandate struct {
+	MandateID  string      `json:"mandate_id"`
+	LedgerID   string      `json:"ledger_id"`
+	StatusNote string      `json:"status_note"`
+	Version    int32       `json:"version"`
+	TxHash     []byte      `json:"tx_hash"`
+	Remark     pgtype.Text `json:"remark"`
+}
+
+type MandatesHistory struct {
+	MandateID     string             `json:"mandate_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	LedgerID      string             `json:"ledger_id"`
+	StatusNote    string             `json:"status_note"`
+	Holder        pgtype.Text        `json:"holder"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
+type MandatesPrivate struct {
+	MandateID string      `json:"mandate_id"`
+	Holder    pgtype.Text `json:"holder"`
+	Version   int32       `json:"version"`
 }
 
 type Organisation struct {

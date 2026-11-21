@@ -20,6 +20,13 @@ import (
 //	<name>s_private  the (sdm.pii) tier of that same row, written separately
 //	<name>s_history  every proposal and every version, as a full typed snapshot
 //
+// Two message options cut across that, independently of each other.
+// (sdm.local) = true drops the shared/private split: a local entity's rows
+// never leave the organisation, so every field lands on the one current table
+// and tx_hash stays NULL. (sdm.versioned) = false drops the lifecycle: no
+// <name>s_history, no version column, no triggers, and the current table(s)
+// are written directly. All four combinations exist.
+//
 // Contrast with the chain storage mode in sql.go, where a shared field is a
 // row of (key, field_name, field_value TEXT, version) and the object is
 // reassembled by a view with one DISTINCT ON subquery per field.
@@ -32,14 +39,18 @@ const (
 	typedShared typedEntityKind = iota
 	// typedSharedPrivate has both tiers: <name>s, <name>s_private, <name>s_history.
 	typedSharedPrivate
-	// typedLocal is (sdm.local) = true: <name>s plus <name>s_history, and
-	// tx_hash is never written because nothing goes on chain.
+	// typedLocal is (sdm.local) = true: one current table holding every
+	// field, and tx_hash is never written because nothing goes on chain.
 	typedLocal
 )
 
-// typedKindOf classifies msg. (sdm.local) wins over everything: a local entity
-// has no shared tier, so there is nothing for the private tier to be separate
-// from and every field lands on the one current table.
+// typedKindOf classifies msg by its tiers only. Versioning is the other,
+// independent dimension — typedNames.Versioned — so a kind says which current
+// tables an entity has and nothing about whether it has a history table.
+//
+// (sdm.local) wins over (sdm.pii): a local entity has no shared tier, so there
+// is nothing for the private tier to be separate from and every field lands on
+// the one current table.
 func typedKindOf(msg *protogen.Message) typedEntityKind {
 	if isLocalEntity(msg) {
 		return typedLocal
@@ -75,6 +86,11 @@ type typedNames struct {
 	Private string // invoices_private
 	History string // invoices_history
 	Kind    typedEntityKind
+	// Versioned is (sdm.versioned), true unless the entity turned it off. A
+	// versioned entity has History, the two triggers and a version column on
+	// every current table; an unversioned one has none of them and is written
+	// directly.
+	Versioned bool
 	// PKCol is the (sdm.primary_key) column: the object identity, and the
 	// "id" the history table is keyed by.
 	PKCol string
@@ -88,13 +104,14 @@ func newTypedNames(msg *protogen.Message) typedNames {
 		pk = string(f.Desc.Name())
 	}
 	return typedNames{
-		Model:   model,
-		Lower:   lower,
-		Table:   lower + "s",
-		Private: lower + "s_private",
-		History: lower + "s_history",
-		Kind:    typedKindOf(msg),
-		PKCol:   pk,
+		Model:     model,
+		Lower:     lower,
+		Table:     lower + "s",
+		Private:   lower + "s_private",
+		History:   lower + "s_history",
+		Kind:      typedKindOf(msg),
+		Versioned: isVersionedEntity(msg),
+		PKCol:     pk,
 	}
 }
 
@@ -481,7 +498,13 @@ func buildFileEntities(file *protogen.File, opts Options) []EntityState {
 			Message: string(msg.Desc.Name()),
 			Kind:    n.Kind.String(),
 			Table:   n.Table,
-			History: n.History,
+		}
+		if n.Versioned {
+			e.History = n.History
+		} else {
+			// Recorded the way the option reads, so a state file written
+			// before (sdm.versioned) existed stays byte-identical.
+			e.Unversioned = true
 		}
 		if n.Kind.hasPrivate() {
 			e.Private = n.Private

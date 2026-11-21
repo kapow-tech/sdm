@@ -235,14 +235,27 @@ func isPiiColumn(opts SdmOptions) bool {
 
 // isLocalEntity reports whether a message carries (sdm.local) = true: an entity
 // whose rows never leave this organisation. The typed-versioned storage mode
-// gives it a single current table and leaves tx_hash NULL; the chain storage
-// mode ignores the option.
+// gives it a single current table — there is no private tier to separate from
+// a shared one — and leaves tx_hash NULL; the chain storage mode ignores the
+// option. It is still versioned unless (sdm.versioned) says otherwise.
 func isLocalEntity(msg *protogen.Message) bool {
 	opts := msg.Desc.Options()
 	if proto.HasExtension(opts, sdm.E_Local) {
 		return proto.GetExtension(opts, sdm.E_Local).(bool)
 	}
 	return false
+}
+
+// isVersionedEntity reports whether a message has the proposal lifecycle:
+// (sdm.versioned), which defaults to true when it is not set. It is
+// independent of isLocalEntity — local says nothing about versioning — and is
+// read only by the typed-versioned storage mode.
+func isVersionedEntity(msg *protogen.Message) bool {
+	opts := msg.Desc.Options()
+	if proto.HasExtension(opts, sdm.E_Versioned) {
+		return proto.GetExtension(opts, sdm.E_Versioned).(bool)
+	}
+	return true
 }
 
 // isOptionalField reports whether a field was declared with the proto3

@@ -125,9 +125,20 @@ BEGIN
     END IF;
   END IF;
 
-  -- Already promoted: the other current table of this entity is being
-  -- written for the same version, in the same transaction.
+  -- Already promoted: either the other current table of this entity is
+  -- being written for the same version in the same transaction, or an
+  -- apply is being replayed. Allowed, but only with this version's own
+  -- values: a current row may never drift from the version it names, so
+  -- an in-place edit that keeps the version number is refused here.
   IF h.status = 'EFFECTIVE' THEN
+    IF TG_TABLE_NAME = 'reminders' THEN
+      IF (NEW.invoice_id, NEW.body, NEW.priority, NEW.due_at, NEW.payload)
+         IS DISTINCT FROM
+         (h.invoice_id, h.body, h.priority, h.due_at, h.payload) THEN
+        RAISE EXCEPTION 'sdm: reminders % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.reminder_id, NEW.version
+          USING ERRCODE = 'SD005';
+      END IF;
+    END IF;
     RETURN NEW;
   END IF;
 

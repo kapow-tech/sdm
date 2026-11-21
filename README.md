@@ -361,19 +361,38 @@ There is a `--storage` flag on `sdm generate` with the same precedence as
 
 ### Proto → schema
 
-Each message is an entity. Which tables it gets depends only on its fields:
+Each message is an entity. Which tables it gets is decided by its fields and
+by two message options that are independent of each other.
 
-| Entity kind | Tables |
-|---|---|
-| has `(sdm.pii)` fields | `<name>s` (the shared tier), `<name>s_private` (the pii tier), `<name>s_history` |
-| shared fields only | `<name>s`, `<name>s_history` |
-| local — `option (sdm.local) = true` | `<name>s`, `<name>s_history` |
+**`option (sdm.local) = true`** says the object never leaves this
+organisation. There is no shared tier for the pii tier to be separate from, so
+every field lands on the one current table and `tx_hash` is never written.
 
-Every kind gets a history table and the same two triggers, so a migration has
-the same shape whichever kind it is for. `(sdm.local)` says the object never
-leaves this organisation: there is no shared tier for the pii tier to be
-separate from, so every field lands on the one current table and `tx_hash` is
-never written.
+**`option (sdm.versioned) = false`** says the entity has no proposal
+lifecycle: no `<name>s_history`, no `version` column, no triggers, and writes
+that go straight into the current table(s). It defaults to true, so an entity
+that says nothing is versioned.
+
+All four combinations exist:
+
+| | versioned (default) | `(sdm.versioned) = false` |
+|---|---|---|
+| has `(sdm.pii)` fields | `<name>s`, `<name>s_private`, `<name>s_history` | `<name>s`, `<name>s_private` |
+| shared fields only | `<name>s`, `<name>s_history` | `<name>s` |
+| `(sdm.local) = true` | `<name>s`, `<name>s_history` | `<name>s` |
+
+Every versioned entity gets a history table and the same two triggers, so a
+migration has the same shape whichever kind it is for. An unversioned entity's
+current tables are the versioned ones minus the `version` column, with every
+column annotation — the types, the `CHECK`s, the `NOT NULL`s, the `UNIQUE`s,
+the foreign keys and the indexes — exactly as a versioned entity's current
+table carries them. `tx_hash` and `remark` stay: a plain table may still be
+written from a chain transaction, and the note that came with it belongs next
+to the row.
+
+`(sdm.references)` crosses the boundary in both directions. The foreign key is
+always on the current table, pointing at the referenced entity's current
+table, and neither side cares whether the other is versioned.
 
 An entity needs **exactly one** `(sdm.primary_key)` field, which is the object's
 identity and the column the history table is keyed by together with the version.
@@ -413,15 +432,26 @@ stages belong, since what they mean is the application's business.
 | `(sdm.sql_type) = "numeric(78,0)"` | Overrides the derived column type, verbatim. The value is still written and read as the proto type, cast through it, so a `string` field stored as `numeric(78,0)` or `char(3)` stays a `string` in Go. |
 | `(sdm.check) = "amount >= 0"` | A `CHECK` constraint on the column, emitted verbatim after its definition, so it may name only this column. |
 | `(sdm.field_group) = "money"` | Recorded in `sdm.migrations.state.json` and otherwise unused today. It exists so that moving from one open proposal per object to one per field group is a plain migration rather than a re-derivation. |
-| `option (sdm.local) = true` | A message option, not a field one: the entity is local (see above). |
+| `option (sdm.local) = true` | A message option, not a field one: the entity is local (see above). It says nothing about versioning. |
+| `option (sdm.versioned) = false` | A message option: the entity has no history table and no lifecycle (see above). Defaults to true. |
 
 `(sdm.primary_key)`, `(sdm.unique)`, `(sdm.query_index)`, `(sdm.references)`
 and `(sdm.json)` all apply, to real columns. `(sdm.unique)` is a `UNIQUE`
 constraint, `(sdm.query_index)` an index, and `(sdm.references)` a foreign key
 to the referenced entity's primary key — all on the current table the column is
-on. The history table carries none of them: it holds many versions of one
-object, and a proposal naming something that does not exist has to be storable
-so that it can be rejected.
+on. The history table carries **none** of the three: it holds many versions of
+one object, so a `UNIQUE` on it would refuse the second version that keeps a
+value, and a proposal naming something that does not exist has to be storable
+so that it can be rejected. Only `NOT NULL`, the column types and the
+`(sdm.check)` expressions are on both.
+
+That has a consequence worth planning for: a clash on a `UNIQUE` column or a
+foreign key is not detected when a version is proposed, or at any point during
+its approval, but when it is **applied** — after the whole chain has agreed to
+it. Two organisations can each have an open proposal taking the same unique
+value, and the second apply is the one that fails. sdm does not pre-check it;
+see the limitations at the end for why an advisory check cannot be made
+authoritative.
 
 ### Table shapes
 
@@ -535,7 +565,17 @@ current table(s) then:
 
 Steps 2 to 4 happen exactly once per version even for an entity with two
 current tables: whichever is written first does the promotion, and the second
-finds it done.
+takes a shortcut past them.
+
+That shortcut is not a way past the checks. A write naming a version that is
+already `EFFECTIVE` has to carry that version's values — the columns of the
+table being written, compared against the history snapshot — or it raises
+`SD005`. So the second table of an apply passes, and re-applying a version
+already in effect passes and changes nothing, while an `UPDATE` that edits a
+current row in place is refused: the row and the version it names would stop
+agreeing, and the whole point of the layout is that they never do. There is no
+statement, by any route, that leaves a current row holding something other
+than the version it says it holds.
 
 The application cannot set the two statuses the database owns by any route. A
 trigger on the history table rejects them on insert, and on update unless the
@@ -615,6 +655,44 @@ Without it nothing changes — the version's own `effective_from`, else today.
 `RecordFromChain` never writes the effective dates at all; recording a step is
 not putting it into effect.
 
+#### An unversioned entity's repo
+
+`option (sdm.versioned) = false` replaces the whole write half with four
+verbs, and keeps the read half as it is:
+
+```go
+Get(ctx, id <pk>) (*XCurrent, error)
+List(ctx, filter XFilter, order XOrder, page sdm.Page) ([]XCurrent, error)
+Count(ctx, filter XFilter) (int64, error)
+
+Insert(ctx, m *X, opts ...sdm.ProposeOption) error
+Update(ctx, m *X, opts ...sdm.ProposeOption) error
+Upsert(ctx, m *X, opts ...sdm.ProposeOption) error
+Delete(ctx, id <pk>) error
+
+Queries() *sdmdb.Queries
+```
+
+There is no `Propose`, `SetStatus`, `Apply`, `RecordFromChain`, `DiscardDraft`,
+`History`, `GetVersion`, `AsOf` or `GetWithOpen`, and `XVersion` does not
+exist: there are no versions to have them for. `XCurrent` loses its `Version`
+field and keeps `TxHash` and `Remark`.
+
+`Insert` fails if the object is there, `Update` reports
+`sdm.ErrNoSuchObject` if it is not, `Upsert` does not mind either way — the
+conflict is taken on the primary key alone, so a row colliding on another
+`UNIQUE` column is still an error — and `Delete` reports
+`sdm.ErrNoSuchObject` for a row that was not there. An entity with a private
+tier writes both tables in one transaction. The two options that apply are
+`sdm.WithTxHash(h)` and `sdm.WithRemark(s)`, which fill in the two columns the
+proto does not describe.
+
+Switching an entity between versioned and unversioned is a declarative
+migration like any other: the history table, the triggers and the `version`
+column are created or dropped together. Dropping them loses every version of
+every object that is still there, and nothing recreates it, so that direction
+is **refused** unless `sdm generate --allow-drop-history` says it is meant.
+
 The errors are sentinels in `pkg/sdm`, matched with `errors.Is` and wrapped
 around what the database said:
 
@@ -630,6 +708,7 @@ around what the database said:
 | `sdm.ErrVersionDrift` | the event's version number is not the one this organisation would allocate next |
 | `sdm.ErrNotDraft` | `DiscardDraft` was given a version that is not a `DRAFT` |
 | `sdm.ErrTxHashesAppendOnly` | something tried to rewrite or shorten a version's `tx_hashes` |
+| `sdm.ErrNoSuchObject` | `Update` or `Delete` on an unversioned entity found no such row |
 | `sdm.ErrNoSuchVersion`, `sdm.ErrNotOpen`, `sdm.ErrBadStatus` | the named version does not exist; there is no open version to change; a status was passed where it is not allowed |
 
 A missing object reports `pgx.ErrNoRows`, as in the chain layout.
@@ -1368,6 +1447,7 @@ for _, r := range audit {
 | `--out` | (config) | Override the output directory for Go files. |
 | `--engine` | (config, then `gorm`) | Generate for `gorm` or `sqlc`. Overrides the `engine` config key, so a proto set can be generated both ways without editing config. |
 | `--storage` | (config, then `chain`) | Table layout for the sqlc engine: `chain` or `typed-versioned`. Overrides the `storage` config key, with the same precedence as `--engine`. |
+| `--allow-drop-history` | off | Allow a declarative migration that drops an entity's history table, which switching it to `(sdm.versioned) = false` asks for. Every version of every object in it is lost and nothing recreates it, so without this the run is refused and nothing is written. |
 
 `create-audit-tables` and `chain-drafts` are read from `sdm.cfg.yaml` only —
 there is no per-invocation flag for them on the `sdm generate` side, but
@@ -1921,6 +2001,22 @@ is no chain table, no view and no `audit_pii_*` — and these take its place:
   read by `AsOf`, but the version becomes `EFFECTIVE` when `Apply` runs, not
   when the date arrives. Nothing in sdm wakes up, and until then `Get` reports
   a version `AsOf` says is not in effect yet.
+- **`UNIQUE` and foreign keys are checked at `Apply`, not at `Propose`**. They
+  live on the current tables only — the history table holds many versions of
+  one object, so it cannot carry them — which means a clash surfaces after the
+  whole approval chain has agreed to the version. An advisory check in
+  `Propose` or `RecordFromChain` (query the current table, report a typed
+  error) would catch the common case, and it cannot be made authoritative: the
+  value can be taken between the check and the apply, by another object's
+  proposal that is approved first or by a plain write, so the check would be a
+  hint and the apply would still be the decision. Not built; the trade-off is
+  a friendlier error most of the time against a guarantee that reads like one
+  and is not.
+- **An unversioned entity has no history at all**. `(sdm.versioned) = false`
+  means `Delete` is a delete and `Update` overwrites: there is nothing to read
+  back and no trail of who changed what. It is for the tables where that is
+  the point — a cache, a device registry, a lookup list — and switching back
+  does not recover what was overwritten while it was off.
 - **The approval flow is the application's**. sdm keeps the status set closed,
   freezes a snapshot that has left `DRAFT`, keeps `tx_hashes` append-only,
   allows one open proposal per object, and owns `EFFECTIVE` and `SUPERSEDED`.

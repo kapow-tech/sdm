@@ -524,3 +524,77 @@ func applyNew(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *
 	}
 	return v
 }
+
+// TestEffectiveRowCannotBeEdited closes the one way a current row could have
+// drifted from the version it names. Writing a row whose version is already
+// EFFECTIVE is allowed — the second current table of an apply does it, and so
+// does a replayed apply — but only with that version's own values.
+func TestEffectiveRowCannotBeEdited(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	id := uniqueID("inv")
+	m := sampleInvoice(id, newOrg(t))
+	v1 := applyNew(t, ctx, repo, m)
+
+	// An in-place edit of the shared tier, keeping the version number.
+	_, err := pool.Exec(ctx, `UPDATE invoices SET line_count = line_count + 1 WHERE invoice_id = $1`, id)
+	if !containsCode(err, "SD005") {
+		t.Errorf("editing a shared value in place: err = %v, want SD005", err)
+	}
+	// And of the private tier.
+	_, err = pool.Exec(ctx, `UPDATE invoices_private SET seller_gst = 'XX' WHERE invoice_id = $1`, id)
+	if !containsCode(err, "SD005") {
+		t.Errorf("editing a private value in place: err = %v, want SD005", err)
+	}
+	// The row still holds what was approved.
+	cur, err := repo.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Invoice.LineCount != m.LineCount || cur.Invoice.SellerGst != m.SellerGst {
+		t.Errorf("after the refused edits: line_count %d, seller_gst %q", cur.Invoice.LineCount, cur.Invoice.SellerGst)
+	}
+
+	// Applying the same version again writes the same values, so it is
+	// accepted and changes nothing: that is what makes a replay over existing
+	// history a no-op rather than an error to special-case.
+	hist, err := repo.History(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Apply(ctx, id, v1); err != nil {
+		t.Errorf("re-applying the version in effect: %v", err)
+	}
+	again, err := repo.History(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != len(hist) {
+		t.Errorf("re-applying added versions: %d, want %d", len(again), len(hist))
+	}
+	if again[0].Status != hist[0].Status ||
+		!equalDatePtr(again[0].EffectiveFrom, hist[0].EffectiveFrom) ||
+		!equalDatePtr(again[0].EffectiveTo, hist[0].EffectiveTo) {
+		t.Errorf("re-applying changed the version: %v/%v..%v, was %v/%v..%v",
+			again[0].Status, again[0].EffectiveFrom, again[0].EffectiveTo,
+			hist[0].Status, hist[0].EffectiveFrom, hist[0].EffectiveTo)
+	}
+
+	// Nor can a current row be given a version that does not exist, or one
+	// whose snapshot it does not carry.
+	_, err = pool.Exec(ctx, `UPDATE invoices SET version = version + 99 WHERE invoice_id = $1`, id)
+	if !containsCode(err, "SD001") {
+		t.Errorf("pointing a current row at a version that does not exist: err = %v, want SD001", err)
+	}
+}
+
+// equalDatePtr compares two optional dates, nil included.
+func equalDatePtr(a, b *time.Time) bool {
+	switch {
+	case a == nil && b == nil:
+		return true
+	case a == nil || b == nil:
+		return false
+	}
+	return a.Equal(*b)
+}

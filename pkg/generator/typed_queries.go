@@ -39,6 +39,10 @@ func (q typedQuery) GoConst() string { return lowerFirst(q.Name) + "SQL" }
 // typedQueries is one entity's statement set, in a fixed order so the query
 // file and the repo agree.
 type typedQueries struct {
+	// Versioned mirrors typedNames.Versioned: it says which half of this
+	// struct is populated, because an unversioned entity has no lifecycle
+	// statements and a versioned one is never written directly.
+	Versioned      bool
 	Get            typedQuery
 	List           typedQuery
 	Count          typedQuery
@@ -59,10 +63,39 @@ type typedQueries struct {
 	ApplyPriv    *typedQuery // nil unless the entity has a private tier
 	History      typedQuery
 	AsOf         typedQuery
+	// The direct write path of an unversioned entity. One statement per
+	// current table per verb: the private ones are nil unless the entity has
+	// a private tier.
+	InsertRow  typedQuery
+	UpdateRow  typedQuery
+	UpsertRow  typedQuery
+	DeleteRow  typedQuery
+	InsertPriv *typedQuery
+	UpdatePriv *typedQuery
+	UpsertPriv *typedQuery
+	DeletePriv *typedQuery
 }
 
 // All returns the statements in emission order.
 func (q typedQueries) All() []typedQuery {
+	if !q.Versioned {
+		out := []typedQuery{q.Get, q.List, q.Count}
+		for _, pair := range []struct {
+			shared typedQuery
+			priv   *typedQuery
+		}{
+			{q.InsertRow, q.InsertPriv},
+			{q.UpdateRow, q.UpdatePriv},
+			{q.UpsertRow, q.UpsertPriv},
+			{q.DeleteRow, q.DeletePriv},
+		} {
+			out = append(out, pair.shared)
+			if pair.priv != nil {
+				out = append(out, *pair.priv)
+			}
+		}
+		return out
+	}
 	out := []typedQuery{q.Get, q.List, q.Count, q.WithOpen, q.GetVersion,
 		q.CurrentVersion, q.Insert, q.Lock, q.Match,
 		q.Probe, q.RecordChain, q.AdvanceChain, q.DiscardDraft,
@@ -78,9 +111,10 @@ func (q typedQueries) All() []typedQuery {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // typedCurrentColumns lists the select expressions of a current row, in proto
-// declaration order, followed by the version bookkeeping. Every builder and
-// the repo's scanner read this one function, so a column's position is the
-// same everywhere.
+// declaration order, followed by the bookkeeping: version — on a versioned
+// entity, which is the only kind that has the column — then tx_hash and
+// remark. Every builder and the repo's scanner read this one function, so a
+// column's position is the same everywhere.
 //
 // sharedAlias and privateAlias qualify the two current tables. Pass an empty
 // privateAlias for an entity that has no private tier.
@@ -100,7 +134,10 @@ func typedCurrentColumns(msg *protogen.Message, n typedNames, sharedAlias, priva
 		}
 		return sharedAlias + "." + c
 	}
-	return append(out, q("version"), q("tx_hash"), q("remark"))
+	if n.Versioned {
+		out = append(out, q("version"))
+	}
+	return append(out, q("tx_hash"), q("remark"))
 }
 
 // typedHistoryColumns lists the select expressions of a history row: the
@@ -260,7 +297,7 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 	shared := typedSharedSnapshotFields(msg)
 	pii := typedPiiSnapshotFields(msg)
 
-	var q typedQueries
+	q := typedQueries{Versioned: n.Versioned}
 
 	// ── Get ───────────────────────────────────────────────────────────────
 	{
@@ -311,6 +348,13 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			},
 			SQL: w.String(),
 		}
+	}
+
+	if !n.Versioned {
+		// No lifecycle: the rest of the versioned set has nothing to read or
+		// write, and the direct writes take its place.
+		buildTypedPlainWrites(msg, n, pk, &q)
+		return q
 	}
 
 	// ── GetWithOpen ───────────────────────────────────────────────────────

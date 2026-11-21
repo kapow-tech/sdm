@@ -500,6 +500,234 @@ func (x *Reminder) GetPayload() string {
 	return ""
 }
 
+type Ledger struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LedgerId      string                 `protobuf:"bytes,1,opt,name=ledger_id,json=ledgerId,proto3" json:"ledger_id,omitempty"`
+	AccountRef    string                 `protobuf:"bytes,2,opt,name=account_ref,json=accountRef,proto3" json:"account_ref,omitempty"`
+	OrgId         string                 `protobuf:"bytes,3,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	Label         string                 `protobuf:"bytes,4,opt,name=label,proto3" json:"label,omitempty"`
+	Currency      string                 `protobuf:"bytes,5,opt,name=currency,proto3" json:"currency,omitempty"`
+	Balance       int64                  `protobuf:"varint,6,opt,name=balance,proto3" json:"balance,omitempty"`
+	Note          *string                `protobuf:"bytes,7,opt,name=note,proto3,oneof" json:"note,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Ledger) Reset() {
+	*x = Ledger{}
+	mi := &file_registry_registry_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Ledger) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Ledger) ProtoMessage() {}
+
+func (x *Ledger) ProtoReflect() protoreflect.Message {
+	mi := &file_registry_registry_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Ledger.ProtoReflect.Descriptor instead.
+func (*Ledger) Descriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *Ledger) GetLedgerId() string {
+	if x != nil {
+		return x.LedgerId
+	}
+	return ""
+}
+
+func (x *Ledger) GetAccountRef() string {
+	if x != nil {
+		return x.AccountRef
+	}
+	return ""
+}
+
+func (x *Ledger) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
+}
+
+func (x *Ledger) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *Ledger) GetCurrency() string {
+	if x != nil {
+		return x.Currency
+	}
+	return ""
+}
+
+func (x *Ledger) GetBalance() int64 {
+	if x != nil {
+		return x.Balance
+	}
+	return 0
+}
+
+func (x *Ledger) GetNote() string {
+	if x != nil && x.Note != nil {
+		return *x.Note
+	}
+	return ""
+}
+
+type Device struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DeviceId      string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	Owner         string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	Label         string                 `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	SeenAt        *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=seen_at,json=seenAt,proto3" json:"seen_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Device) Reset() {
+	*x = Device{}
+	mi := &file_registry_registry_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Device) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Device) ProtoMessage() {}
+
+func (x *Device) ProtoReflect() protoreflect.Message {
+	mi := &file_registry_registry_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Device.ProtoReflect.Descriptor instead.
+func (*Device) Descriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *Device) GetDeviceId() string {
+	if x != nil {
+		return x.DeviceId
+	}
+	return ""
+}
+
+func (x *Device) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *Device) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *Device) GetSeenAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SeenAt
+	}
+	return nil
+}
+
+type Mandate struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MandateId     string                 `protobuf:"bytes,1,opt,name=mandate_id,json=mandateId,proto3" json:"mandate_id,omitempty"`
+	LedgerId      string                 `protobuf:"bytes,2,opt,name=ledger_id,json=ledgerId,proto3" json:"ledger_id,omitempty"`
+	StatusNote    string                 `protobuf:"bytes,3,opt,name=status_note,json=statusNote,proto3" json:"status_note,omitempty"`
+	Holder        *string                `protobuf:"bytes,4,opt,name=holder,proto3,oneof" json:"holder,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Mandate) Reset() {
+	*x = Mandate{}
+	mi := &file_registry_registry_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Mandate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Mandate) ProtoMessage() {}
+
+func (x *Mandate) ProtoReflect() protoreflect.Message {
+	mi := &file_registry_registry_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Mandate.ProtoReflect.Descriptor instead.
+func (*Mandate) Descriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *Mandate) GetMandateId() string {
+	if x != nil {
+		return x.MandateId
+	}
+	return ""
+}
+
+func (x *Mandate) GetLedgerId() string {
+	if x != nil {
+		return x.LedgerId
+	}
+	return ""
+}
+
+func (x *Mandate) GetStatusNote() string {
+	if x != nil {
+		return x.StatusNote
+	}
+	return ""
+}
+
+func (x *Mandate) GetHolder() string {
+	if x != nil && x.Holder != nil {
+		return *x.Holder
+	}
+	return ""
+}
+
 var File_registry_registry_proto protoreflect.FileDescriptor
 
 const file_registry_registry_proto_rawDesc = "" +
@@ -560,7 +788,30 @@ const file_registry_registry_proto_rawDesc = "" +
 	"\apayload\x18\x06 \x01(\tB\x04\xc0\xb5\x18\x01H\x01R\apayload\x88\x01\x01:\x04\xa0\xbb\x18\x01B\v\n" +
 	"\t_priorityB\n" +
 	"\n" +
-	"\b_payloadB.Z,github.com/kapow-tech/sdm/exp/typed/registryb\x06proto3"
+	"\b_payload\"\xc1\x02\n" +
+	"\x06Ledger\x12!\n" +
+	"\tledger_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\bledgerId\x12)\n" +
+	"\vaccount_ref\x18\x02 \x01(\tB\b\x90\xb5\x18\x01\x98\xb5\x18\x01R\n" +
+	"accountRef\x122\n" +
+	"\x06org_id\x18\x03 \x01(\tB\x1b\x98\xb5\x18\x01\xb2\xb5\x18\x13Organisation.org_idR\x05orgId\x12\x1a\n" +
+	"\x05label\x18\x04 \x01(\tB\x04\xa8\xb5\x18\x01R\x05label\x12E\n" +
+	"\bcurrency\x18\x05 \x01(\tB)ʵ\x18\achar(3)ҵ\x18\x1acurrency = upper(currency)R\bcurrency\x12*\n" +
+	"\abalance\x18\x06 \x01(\x03B\x10ҵ\x18\fbalance >= 0R\abalance\x12\x17\n" +
+	"\x04note\x18\a \x01(\tH\x00R\x04note\x88\x01\x01:\x04\xa8\xbb\x18\x00B\a\n" +
+	"\x05_note\"\xa8\x01\n" +
+	"\x06Device\x12!\n" +
+	"\tdevice_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\bdeviceId\x12\x1a\n" +
+	"\x05owner\x18\x02 \x01(\tB\x04\x90\xb5\x18\x01R\x05owner\x12\x1a\n" +
+	"\x05label\x18\x03 \x01(\tB\x04\xa8\xb5\x18\x01R\x05label\x129\n" +
+	"\aseen_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\x04\x98\xb5\x18\x01R\x06seenAt:\b\xa0\xbb\x18\x01\xa8\xbb\x18\x00\"\xb4\x01\n" +
+	"\aMandate\x12#\n" +
+	"\n" +
+	"mandate_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\tmandateId\x125\n" +
+	"\tledger_id\x18\x02 \x01(\tB\x18\x98\xb5\x18\x01\xb2\xb5\x18\x10Ledger.ledger_idR\bledgerId\x12\x1f\n" +
+	"\vstatus_note\x18\x03 \x01(\tR\n" +
+	"statusNote\x12!\n" +
+	"\x06holder\x18\x04 \x01(\tB\x04\x90\xb5\x18\x01H\x00R\x06holder\x88\x01\x01B\t\n" +
+	"\a_holderB.Z,github.com/kapow-tech/sdm/exp/typed/registryb\x06proto3"
 
 var (
 	file_registry_registry_proto_rawDescOnce sync.Once
@@ -575,7 +826,7 @@ func file_registry_registry_proto_rawDescGZIP() []byte {
 }
 
 var file_registry_registry_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_registry_registry_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_registry_registry_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_registry_registry_proto_goTypes = []any{
 	(Invoice_ApprovalStage)(0),    // 0: registry.Invoice.ApprovalStage
 	(Invoice_Kind)(0),             // 1: registry.Invoice.Kind
@@ -583,20 +834,24 @@ var file_registry_registry_proto_goTypes = []any{
 	(*Organisation)(nil),          // 3: registry.Organisation
 	(*Invoice)(nil),               // 4: registry.Invoice
 	(*Reminder)(nil),              // 5: registry.Reminder
-	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
+	(*Ledger)(nil),                // 6: registry.Ledger
+	(*Device)(nil),                // 7: registry.Device
+	(*Mandate)(nil),               // 8: registry.Mandate
+	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
 }
 var file_registry_registry_proto_depIdxs = []int32{
-	6, // 0: registry.Invoice.issued_at:type_name -> google.protobuf.Timestamp
-	6, // 1: registry.Invoice.settled_at:type_name -> google.protobuf.Timestamp
+	9, // 0: registry.Invoice.issued_at:type_name -> google.protobuf.Timestamp
+	9, // 1: registry.Invoice.settled_at:type_name -> google.protobuf.Timestamp
 	1, // 2: registry.Invoice.kind:type_name -> registry.Invoice.Kind
 	2, // 3: registry.Invoice.total:type_name -> registry.Money
 	2, // 4: registry.Invoice.lines:type_name -> registry.Money
-	6, // 5: registry.Reminder.due_at:type_name -> google.protobuf.Timestamp
-	6, // [6:6] is the sub-list for method output_type
-	6, // [6:6] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	9, // 5: registry.Reminder.due_at:type_name -> google.protobuf.Timestamp
+	9, // 6: registry.Device.seen_at:type_name -> google.protobuf.Timestamp
+	7, // [7:7] is the sub-list for method output_type
+	7, // [7:7] is the sub-list for method input_type
+	7, // [7:7] is the sub-list for extension type_name
+	7, // [7:7] is the sub-list for extension extendee
+	0, // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_registry_registry_proto_init() }
@@ -606,13 +861,15 @@ func file_registry_registry_proto_init() {
 	}
 	file_registry_registry_proto_msgTypes[2].OneofWrappers = []any{}
 	file_registry_registry_proto_msgTypes[3].OneofWrappers = []any{}
+	file_registry_registry_proto_msgTypes[4].OneofWrappers = []any{}
+	file_registry_registry_proto_msgTypes[6].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_registry_registry_proto_rawDesc), len(file_registry_registry_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   4,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

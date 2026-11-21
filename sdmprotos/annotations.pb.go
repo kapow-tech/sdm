@@ -126,6 +126,14 @@ var file_sdmprotos_annotations_proto_extTypes = []protoimpl.ExtensionInfo{
 		Tag:           "varint,50100,opt,name=local",
 		Filename:      "sdmprotos/annotations.proto",
 	},
+	{
+		ExtendedType:  (*descriptorpb.MessageOptions)(nil),
+		ExtensionType: (*bool)(nil),
+		Field:         50101,
+		Name:          "sdm.versioned",
+		Tag:           "varint,50101,opt,name=versioned",
+		Filename:      "sdmprotos/annotations.proto",
+	},
 }
 
 // Extension fields to descriptorpb.FieldOptions.
@@ -177,8 +185,24 @@ var (
 	// no shared tier and no chain, so the typed-versioned storage mode emits a
 	// single current table plus the history table, and tx_hash stays NULL.
 	//
+	// It says nothing about versioning: a local entity is versioned like any
+	// other unless (sdm.versioned) turns that off.
+	//
 	// optional bool local = 50100;
 	E_Local = &file_sdmprotos_annotations_proto_extTypes[12]
+	// versioned selects whether the entity has the proposal lifecycle, and
+	// defaults to true when it is not set. Read only by the typed-versioned
+	// storage mode.
+	//
+	// False means the entity is a plain table: the current table(s) without a
+	// version column, no <name>s_history, no apply or guard trigger, and a repo
+	// of Get / List / Count / Insert / Update / Upsert / Delete. Every column
+	// annotation still applies — the types, CHECKs, NOT NULLs, UNIQUEs, foreign
+	// keys and indexes are the same ones a versioned entity's current table
+	// gets. It is independent of (sdm.local): the four combinations all exist.
+	//
+	// optional bool versioned = 50101;
+	E_Versioned = &file_sdmprotos_annotations_proto_extTypes[13]
 )
 
 var File_sdmprotos_annotations_proto protoreflect.FileDescriptor
@@ -203,7 +227,8 @@ const file_sdmprotos_annotations_proto_rawDesc = "" +
 	"\x05check\x12\x1d.google.protobuf.FieldOptions\x18چ\x03 \x01(\tR\x05check:@\n" +
 	"\vfield_group\x12\x1d.google.protobuf.FieldOptions\x18ۆ\x03 \x01(\tR\n" +
 	"fieldGroup:7\n" +
-	"\x05local\x12\x1f.google.protobuf.MessageOptions\x18\xb4\x87\x03 \x01(\bR\x05localB%Z#github.com/kapow-tech/sdm/sdmprotosb\x06proto3"
+	"\x05local\x12\x1f.google.protobuf.MessageOptions\x18\xb4\x87\x03 \x01(\bR\x05local:?\n" +
+	"\tversioned\x12\x1f.google.protobuf.MessageOptions\x18\xb5\x87\x03 \x01(\bR\tversionedB%Z#github.com/kapow-tech/sdm/sdmprotosb\x06proto3"
 
 var file_sdmprotos_annotations_proto_goTypes = []any{
 	(*descriptorpb.FieldOptions)(nil),   // 0: google.protobuf.FieldOptions
@@ -223,10 +248,11 @@ var file_sdmprotos_annotations_proto_depIdxs = []int32{
 	0,  // 10: sdm.check:extendee -> google.protobuf.FieldOptions
 	0,  // 11: sdm.field_group:extendee -> google.protobuf.FieldOptions
 	1,  // 12: sdm.local:extendee -> google.protobuf.MessageOptions
-	13, // [13:13] is the sub-list for method output_type
-	13, // [13:13] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	0,  // [0:13] is the sub-list for extension extendee
+	1,  // 13: sdm.versioned:extendee -> google.protobuf.MessageOptions
+	14, // [14:14] is the sub-list for method output_type
+	14, // [14:14] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	0,  // [0:14] is the sub-list for extension extendee
 	0,  // [0:0] is the sub-list for field type_name
 }
 
@@ -242,7 +268,7 @@ func file_sdmprotos_annotations_proto_init() {
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sdmprotos_annotations_proto_rawDesc), len(file_sdmprotos_annotations_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   0,
-			NumExtensions: 13,
+			NumExtensions: 14,
 			NumServices:   0,
 		},
 		GoTypes:           file_sdmprotos_annotations_proto_goTypes,

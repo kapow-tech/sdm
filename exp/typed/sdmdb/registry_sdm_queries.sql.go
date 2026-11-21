@@ -51,6 +51,46 @@ func (q *Queries) AdvanceInvoiceChainVersion(ctx context.Context, arg AdvanceInv
 	return result.RowsAffected(), nil
 }
 
+const advanceMandateChainVersion = `-- name: AdvanceMandateChainVersion :execrows
+UPDATE mandates_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+`
+
+type AdvanceMandateChainVersionParams struct {
+	MandateID string `json:"mandate_id"`
+	Version   int32  `json:"version"`
+	Status    string `json:"status"`
+	Column4   []byte `json:"column_4"`
+	Column5   []byte `json:"column_5"`
+}
+
+// Records one chain step on a version this organisation already holds: the
+// status it has reached, the transaction appended to its trail and the
+// decision appended to its actions. The snapshot is not touched — whoever
+// proposed the version is who holds its values, and mandates_history_guard
+// would refuse a change to them past DRAFT anyway.
+//
+// The WHERE narrows to the open statuses, so a step can never reopen a
+// version that was rejected or one the database has already applied.
+func (q *Queries) AdvanceMandateChainVersion(ctx context.Context, arg AdvanceMandateChainVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, advanceMandateChainVersion,
+		arg.MandateID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const advanceOrganisationChainVersion = `-- name: AdvanceOrganisationChainVersion :execrows
 UPDATE organisations_history
    SET status = $3,
@@ -213,6 +253,75 @@ func (q *Queries) ApplyInvoicePrivate(ctx context.Context, arg ApplyInvoicePriva
 	return result.RowsAffected(), nil
 }
 
+const applyMandate = `-- name: ApplyMandate :execrows
+INSERT INTO mandates (
+  mandate_id, ledger_id, status_note, version, tx_hash, remark
+)
+SELECT h.mandate_id, h.ledger_id, h.status_note, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+    ON CONFLICT (mandate_id) DO UPDATE SET
+       ledger_id = EXCLUDED.ledger_id,
+       status_note = EXCLUDED.status_note,
+       version = EXCLUDED.version,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark
+`
+
+type ApplyMandateParams struct {
+	MandateID string `json:"mandate_id"`
+	Version   int32  `json:"version"`
+}
+
+// Writes the shared tier of one approved version into mandates.
+// The values are copied from the history row inside the database, so the
+// current row holds exactly what was approved; mandates_apply_version then
+// checks that the version may take effect and marks it EFFECTIVE, retiring
+// the one it replaces. Affects no rows when that version does not exist.
+func (q *Queries) ApplyMandate(ctx context.Context, arg ApplyMandateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, applyMandate, arg.MandateID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const applyMandatePrivate = `-- name: ApplyMandatePrivate :execrows
+INSERT INTO mandates_private (
+  mandate_id, holder, version
+)
+SELECT h.mandate_id, h.holder, h.version
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   AND (h.holder IS NOT NULL)
+    ON CONFLICT (mandate_id) DO UPDATE SET
+       holder = EXCLUDED.holder,
+       version = EXCLUDED.version
+`
+
+type ApplyMandatePrivateParams struct {
+	MandateID string `json:"mandate_id"`
+	Version   int32  `json:"version"`
+}
+
+// Writes the private tier of one approved version into mandates_private.
+// The values are copied from the history row inside the database, so the
+// current row holds exactly what was approved; mandates_apply_version then
+// checks that the version may take effect and marks it EFFECTIVE, retiring
+// the one it replaces. Affects no rows when that version does not exist.
+//
+// It also affects no rows when the version's private columns are all NULL:
+// this organisation does not hold the private data for it, which is the
+// normal case for a change another organisation proposed. The shared row is
+// written either way, and that is what puts the version into effect.
+func (q *Queries) ApplyMandatePrivate(ctx context.Context, arg ApplyMandatePrivateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, applyMandatePrivate, arg.MandateID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const applyOrganisation = `-- name: ApplyOrganisation :execrows
 INSERT INTO organisations (
   org_id, name, country, active, version, tx_hash, remark
@@ -283,6 +392,20 @@ func (q *Queries) ApplyReminder(ctx context.Context, arg ApplyReminderParams) (i
 	return result.RowsAffected(), nil
 }
 
+const countDevices = `-- name: CountDevices :one
+SELECT COUNT(*)
+  FROM devices s
+`
+
+// How many Device objects exist. Repo.Count narrows it with the
+// same conditions List would apply, so a page and its total agree.
+func (q *Queries) CountDevices(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countDevices)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countInvoices = `-- name: CountInvoices :one
 SELECT COUNT(*)
   FROM invoices s
@@ -293,6 +416,36 @@ SELECT COUNT(*)
 // same conditions List would apply, so a page and its total agree.
 func (q *Queries) CountInvoices(ctx context.Context) (int64, error) {
 	row := q.db.QueryRow(ctx, countInvoices)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countLedgers = `-- name: CountLedgers :one
+SELECT COUNT(*)
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+`
+
+// How many Ledger objects exist. Repo.Count narrows it with the
+// same conditions List would apply, so a page and its total agree.
+func (q *Queries) CountLedgers(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countLedgers)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countMandates = `-- name: CountMandates :one
+SELECT COUNT(*)
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+`
+
+// How many Mandate objects exist. Repo.Count narrows it with the
+// same conditions List would apply, so a page and its total agree.
+func (q *Queries) CountMandates(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countMandates)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -326,6 +479,55 @@ func (q *Queries) CountReminders(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const deleteDevice = `-- name: DeleteDevice :execrows
+DELETE FROM devices
+ WHERE device_id = $1
+`
+
+// Deletes one Device. Gone is gone: an unversioned entity keeps no history,
+// so nothing here can be read back afterwards.
+func (q *Queries) DeleteDevice(ctx context.Context, deviceID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteDevice, deviceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteLedger = `-- name: DeleteLedger :execrows
+DELETE FROM ledgers
+ WHERE ledger_id = $1
+`
+
+// Deletes the shared tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+// so nothing here can be read back afterwards.
+func (q *Queries) DeleteLedger(ctx context.Context, ledgerID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteLedger, ledgerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteLedgerPrivate = `-- name: DeleteLedgerPrivate :execrows
+DELETE FROM ledgers_private
+ WHERE ledger_id = $1
+`
+
+// Deletes the (sdm.pii) tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+// so nothing here can be read back afterwards.
+//
+// The repo deletes this tier first and does not mind finding no row: the
+// object's existence is the shared row, and this one may already have been
+// dropped on its own.
+func (q *Queries) DeleteLedgerPrivate(ctx context.Context, ledgerID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteLedgerPrivate, ledgerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const discardInvoiceDraft = `-- name: DiscardInvoiceDraft :execrows
 DELETE FROM invoices_history
  WHERE invoice_id = $1
@@ -345,6 +547,31 @@ type DiscardInvoiceDraftParams struct {
 // submitted, even one that was rejected, is part of the record.
 func (q *Queries) DiscardInvoiceDraft(ctx context.Context, arg DiscardInvoiceDraftParams) (int64, error) {
 	result, err := q.db.Exec(ctx, discardInvoiceDraft, arg.InvoiceID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const discardMandateDraft = `-- name: DiscardMandateDraft :execrows
+DELETE FROM mandates_history
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status = 'DRAFT'
+`
+
+type DiscardMandateDraftParams struct {
+	MandateID string `json:"mandate_id"`
+	Version   int32  `json:"version"`
+}
+
+// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+// should not hold the version number it was given — the next proposal takes
+// it instead, so the numbers this organisation allocates stay the ones the
+// chain will carry. Every other version is kept: a proposal that was
+// submitted, even one that was rejected, is part of the record.
+func (q *Queries) DiscardMandateDraft(ctx context.Context, arg DiscardMandateDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, discardMandateDraft, arg.MandateID, arg.Version)
 	if err != nil {
 		return 0, err
 	}
@@ -399,6 +626,38 @@ func (q *Queries) DiscardReminderDraft(ctx context.Context, arg DiscardReminderD
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getDevice = `-- name: GetDevice :one
+/*
+   ─────────────────────────────── Device (local) ───────────────────────────────
+*/
+
+SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.seen_at,
+       s.tx_hash,
+       s.remark
+  FROM devices s
+ WHERE s.device_id = $1
+`
+
+// Reads the version of one Device that is in effect: its typed values,
+// the version number it holds, and the transaction and remark that
+// produced it.
+func (q *Queries) GetDevice(ctx context.Context, deviceID string) (Device, error) {
+	row := q.db.QueryRow(ctx, getDevice, deviceID)
+	var i Device
+	err := row.Scan(
+		&i.DeviceID,
+		&i.Owner,
+		&i.Label,
+		&i.SeenAt,
+		&i.TxHash,
+		&i.Remark,
+	)
+	return i, err
 }
 
 const getInvoice = `-- name: GetInvoice :one
@@ -883,6 +1142,320 @@ func (q *Queries) GetInvoiceWithOpen(ctx context.Context, dollar_1 string) (GetI
 		&i.OpenTotal,
 		&i.OpenLines,
 		&i.OpenMetadata,
+		&i.OpenStatus,
+		&i.OpenEffectiveFrom,
+		&i.OpenEffectiveTo,
+		&i.OpenSource,
+		&i.OpenTxHashes,
+		&i.OpenProposedBy,
+		&i.OpenProposedByOrg,
+		&i.OpenProposedAt,
+		&i.OpenActions,
+		&i.OpenRemark,
+	)
+	return i, err
+}
+
+const getLedger = `-- name: GetLedger :one
+/*
+   ─────────────────────────────── Ledger (shared+private) ───────────────────────────────
+*/
+
+SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+ WHERE s.ledger_id = $1
+`
+
+type GetLedgerRow struct {
+	LedgerID   string      `json:"ledger_id"`
+	AccountRef pgtype.Text `json:"account_ref"`
+	OrgID      string      `json:"org_id"`
+	Label      string      `json:"label"`
+	Currency   string      `json:"currency"`
+	Balance    int64       `json:"balance"`
+	Note       pgtype.Text `json:"note"`
+	TxHash     []byte      `json:"tx_hash"`
+	Remark     pgtype.Text `json:"remark"`
+}
+
+// Reads the version of one Ledger that is in effect: the typed snapshot of both tiers,
+// the version number it holds, and the transaction and remark that
+// produced it.
+func (q *Queries) GetLedger(ctx context.Context, ledgerID string) (GetLedgerRow, error) {
+	row := q.db.QueryRow(ctx, getLedger, ledgerID)
+	var i GetLedgerRow
+	err := row.Scan(
+		&i.LedgerID,
+		&i.AccountRef,
+		&i.OrgID,
+		&i.Label,
+		&i.Currency,
+		&i.Balance,
+		&i.Note,
+		&i.TxHash,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getMandate = `-- name: GetMandate :one
+/*
+   ─────────────────────────────── Mandate (shared+private) ───────────────────────────────
+*/
+
+SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+ WHERE s.mandate_id = $1
+`
+
+type GetMandateRow struct {
+	MandateID  string      `json:"mandate_id"`
+	LedgerID   string      `json:"ledger_id"`
+	StatusNote string      `json:"status_note"`
+	Holder     pgtype.Text `json:"holder"`
+	Version    int32       `json:"version"`
+	TxHash     []byte      `json:"tx_hash"`
+	Remark     pgtype.Text `json:"remark"`
+}
+
+// Reads the version of one Mandate that is in effect: the typed snapshot of both tiers,
+// the version number it holds, and the transaction and remark that
+// produced it.
+func (q *Queries) GetMandate(ctx context.Context, mandateID string) (GetMandateRow, error) {
+	row := q.db.QueryRow(ctx, getMandate, mandateID)
+	var i GetMandateRow
+	err := row.Scan(
+		&i.MandateID,
+		&i.LedgerID,
+		&i.StatusNote,
+		&i.Holder,
+		&i.Version,
+		&i.TxHash,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getMandateAsOf = `-- name: GetMandateAsOf :one
+SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1
+   AND h.status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1
+`
+
+type GetMandateAsOfParams struct {
+	MandateID     string      `json:"mandate_id"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+}
+
+// The version of one Mandate that was in effect on a given date.
+// Only applied versions have a period, so drafts and rejected proposals are
+// not candidates. The periods abut and do not overlap, so a date before the
+// first version returns nothing and any later date returns exactly one row.
+func (q *Queries) GetMandateAsOf(ctx context.Context, arg GetMandateAsOfParams) (MandatesHistory, error) {
+	row := q.db.QueryRow(ctx, getMandateAsOf, arg.MandateID, arg.EffectiveFrom)
+	var i MandatesHistory
+	err := row.Scan(
+		&i.MandateID,
+		&i.Version,
+		&i.BaseVersion,
+		&i.LedgerID,
+		&i.StatusNote,
+		&i.Holder,
+		&i.Status,
+		&i.EffectiveFrom,
+		&i.EffectiveTo,
+		&i.Source,
+		&i.TxHashes,
+		&i.ProposedBy,
+		&i.ProposedByOrg,
+		&i.ProposedAt,
+		&i.Actions,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getMandateCurrentVersion = `-- name: GetMandateCurrentVersion :one
+SELECT version FROM mandates
+ WHERE mandate_id = $1
+`
+
+// Which version of one Mandate is in effect, and nothing else. The
+// chain path asks this to check an event's base_version against the version
+// it would replace. No row means the object has no version in effect yet.
+func (q *Queries) GetMandateCurrentVersion(ctx context.Context, mandateID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getMandateCurrentVersion, mandateID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const getMandateVersion = `-- name: GetMandateVersion :one
+SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+`
+
+type GetMandateVersionParams struct {
+	MandateID string `json:"mandate_id"`
+	Version   int32  `json:"version"`
+}
+
+// One named version of one Mandate, whatever its status.
+func (q *Queries) GetMandateVersion(ctx context.Context, arg GetMandateVersionParams) (MandatesHistory, error) {
+	row := q.db.QueryRow(ctx, getMandateVersion, arg.MandateID, arg.Version)
+	var i MandatesHistory
+	err := row.Scan(
+		&i.MandateID,
+		&i.Version,
+		&i.BaseVersion,
+		&i.LedgerID,
+		&i.StatusNote,
+		&i.Holder,
+		&i.Status,
+		&i.EffectiveFrom,
+		&i.EffectiveTo,
+		&i.Source,
+		&i.TxHashes,
+		&i.ProposedBy,
+		&i.ProposedByOrg,
+		&i.ProposedAt,
+		&i.Actions,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getMandateWithOpen = `-- name: GetMandateWithOpen :one
+SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark,
+       h.mandate_id AS open_mandate_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.ledger_id AS open_ledger_id,
+       h.status_note AS open_status_note,
+       h.holder AS open_holder,
+       h.status AS open_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN mandates s ON s.mandate_id = k.id
+  LEFT JOIN mandates_private p ON p.mandate_id = k.id
+  LEFT JOIN mandates_history h ON h.mandate_id = k.id
+       AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+`
+
+type GetMandateWithOpenRow struct {
+	MandateID         pgtype.Text        `json:"mandate_id"`
+	LedgerID          pgtype.Text        `json:"ledger_id"`
+	StatusNote        pgtype.Text        `json:"status_note"`
+	Holder            pgtype.Text        `json:"holder"`
+	Version           pgtype.Int4        `json:"version"`
+	TxHash            []byte             `json:"tx_hash"`
+	Remark            pgtype.Text        `json:"remark"`
+	OpenMandateID     pgtype.Text        `json:"open_mandate_id"`
+	OpenVersion       pgtype.Int4        `json:"open_version"`
+	OpenBaseVersion   pgtype.Int4        `json:"open_base_version"`
+	OpenLedgerID      pgtype.Text        `json:"open_ledger_id"`
+	OpenStatusNote    pgtype.Text        `json:"open_status_note"`
+	OpenHolder        pgtype.Text        `json:"open_holder"`
+	OpenStatus        pgtype.Text        `json:"open_status"`
+	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenSource        pgtype.Text        `json:"open_source"`
+	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
+	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
+	OpenProposedByOrg pgtype.Text        `json:"open_proposed_by_org"`
+	OpenProposedAt    pgtype.Timestamptz `json:"open_proposed_at"`
+	OpenActions       []byte             `json:"open_actions"`
+	OpenRemark        pgtype.Text        `json:"open_remark"`
+}
+
+// The version in effect together with the open proposal, if there is one.
+// Both sides are optional: an object whose first version is still a draft
+// has a proposal and no current row, and an object nobody is editing has a
+// current row and no proposal. At most one proposal can be open, which is
+// what mandates_history_one_open enforces.
+func (q *Queries) GetMandateWithOpen(ctx context.Context, dollar_1 string) (GetMandateWithOpenRow, error) {
+	row := q.db.QueryRow(ctx, getMandateWithOpen, dollar_1)
+	var i GetMandateWithOpenRow
+	err := row.Scan(
+		&i.MandateID,
+		&i.LedgerID,
+		&i.StatusNote,
+		&i.Holder,
+		&i.Version,
+		&i.TxHash,
+		&i.Remark,
+		&i.OpenMandateID,
+		&i.OpenVersion,
+		&i.OpenBaseVersion,
+		&i.OpenLedgerID,
+		&i.OpenStatusNote,
+		&i.OpenHolder,
 		&i.OpenStatus,
 		&i.OpenEffectiveFrom,
 		&i.OpenEffectiveTo,
@@ -1526,6 +2099,38 @@ func (q *Queries) GetReminderWithOpen(ctx context.Context, dollar_1 string) (Get
 	return i, err
 }
 
+const insertDevice = `-- name: InsertDevice :exec
+INSERT INTO devices (
+  device_id, owner, label, seen_at, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4, $5, $6
+)
+`
+
+type InsertDeviceParams struct {
+	DeviceID string             `json:"device_id"`
+	Owner    string             `json:"owner"`
+	Label    string             `json:"label"`
+	SeenAt   pgtype.Timestamptz `json:"seen_at"`
+	TxHash   []byte             `json:"tx_hash"`
+	Remark   pgtype.Text        `json:"remark"`
+}
+
+// Writes one Device. The object must not exist: a second insert of the
+// same primary key is a unique violation, which is what tells a caller
+// that it does — Upsert is the one that does not mind.
+func (q *Queries) InsertDevice(ctx context.Context, arg InsertDeviceParams) error {
+	_, err := q.db.Exec(ctx, insertDevice,
+		arg.DeviceID,
+		arg.Owner,
+		arg.Label,
+		arg.SeenAt,
+		arg.TxHash,
+		arg.Remark,
+	)
+	return err
+}
+
 const insertInvoiceVersion = `-- name: InsertInvoiceVersion :one
 INSERT INTO invoices_history (
   invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
@@ -1589,6 +2194,111 @@ func (q *Queries) InsertInvoiceVersion(ctx context.Context, arg InsertInvoiceVer
 		arg.Total,
 		arg.Lines,
 		arg.Metadata,
+		arg.Status,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const insertLedger = `-- name: InsertLedger :exec
+INSERT INTO ledgers (
+  ledger_id, org_id, label, currency, balance, note, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4::text::char(3), $5, $6, $7, $8
+)
+`
+
+type InsertLedgerParams struct {
+	LedgerID string      `json:"ledger_id"`
+	OrgID    string      `json:"org_id"`
+	Label    string      `json:"label"`
+	Column4  string      `json:"column_4"`
+	Balance  int64       `json:"balance"`
+	Note     pgtype.Text `json:"note"`
+	TxHash   []byte      `json:"tx_hash"`
+	Remark   pgtype.Text `json:"remark"`
+}
+
+// Writes the shared tier of one Ledger. The object must not exist: a second insert of the
+// same primary key is a unique violation, which is what tells a caller
+// that it does — Upsert is the one that does not mind.
+func (q *Queries) InsertLedger(ctx context.Context, arg InsertLedgerParams) error {
+	_, err := q.db.Exec(ctx, insertLedger,
+		arg.LedgerID,
+		arg.OrgID,
+		arg.Label,
+		arg.Column4,
+		arg.Balance,
+		arg.Note,
+		arg.TxHash,
+		arg.Remark,
+	)
+	return err
+}
+
+const insertLedgerPrivate = `-- name: InsertLedgerPrivate :exec
+INSERT INTO ledgers_private (
+  ledger_id, account_ref
+) VALUES (
+  $1, $2
+)
+`
+
+type InsertLedgerPrivateParams struct {
+	LedgerID   string `json:"ledger_id"`
+	AccountRef string `json:"account_ref"`
+}
+
+// Writes the (sdm.pii) tier of one Ledger. The object must not exist: a second insert of the
+// same primary key is a unique violation, which is what tells a caller
+// that it does — Upsert is the one that does not mind.
+func (q *Queries) InsertLedgerPrivate(ctx context.Context, arg InsertLedgerPrivateParams) error {
+	_, err := q.db.Exec(ctx, insertLedgerPrivate, arg.LedgerID, arg.AccountRef)
+	return err
+}
+
+const insertMandateVersion = `-- name: InsertMandateVersion :one
+INSERT INTO mandates_history (
+  mandate_id, version, base_version, ledger_id, status_note, holder, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'USER', '{}', NOW()
+)
+RETURNING version
+`
+
+type InsertMandateVersionParams struct {
+	MandateID     string      `json:"mandate_id"`
+	Version       int32       `json:"version"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	LedgerID      string      `json:"ledger_id"`
+	StatusNote    string      `json:"status_note"`
+	Holder        pgtype.Text `json:"holder"`
+	Status        string      `json:"status"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	ProposedBy    pgtype.Text `json:"proposed_by"`
+	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
+	Remark        pgtype.Text `json:"remark"`
+}
+
+// Writes a proposal of this organisation's own into the history table: the
+// full typed snapshot of both tiers, plus who proposed it and what it
+// was based on. The status arrives as a parameter, and mandates_history_guard
+// rejects the two values only the database may assign. actions starts empty
+// and SetStatus appends to it; tx_hashes starts empty and the chain path
+// appends to it.
+func (q *Queries) InsertMandateVersion(ctx context.Context, arg InsertMandateVersionParams) (int32, error) {
+	row := q.db.QueryRow(ctx, insertMandateVersion,
+		arg.MandateID,
+		arg.Version,
+		arg.BaseVersion,
+		arg.LedgerID,
+		arg.StatusNote,
+		arg.Holder,
 		arg.Status,
 		arg.EffectiveFrom,
 		arg.ProposedBy,
@@ -1698,6 +2408,54 @@ func (q *Queries) InsertReminderVersion(ctx context.Context, arg InsertReminderV
 	var version int32
 	err := row.Scan(&version)
 	return version, err
+}
+
+const listDevices = `-- name: ListDevices :many
+SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.seen_at,
+       s.tx_hash,
+       s.remark
+  FROM devices s
+ ORDER BY s.device_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListDevicesParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+// One page of the Device rows in effect, ordered by primary key.
+// Repo.List builds on this statement, appending the conditions and the
+// ORDER BY its filter and order ask for; the column list and the join are
+// the same, so what a page returns does not depend on how it was narrowed.
+func (q *Queries) ListDevices(ctx context.Context, arg ListDevicesParams) ([]Device, error) {
+	rows, err := q.db.Query(ctx, listDevices, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Device{}
+	for rows.Next() {
+		var i Device
+		if err := rows.Scan(
+			&i.DeviceID,
+			&i.Owner,
+			&i.Label,
+			&i.SeenAt,
+			&i.TxHash,
+			&i.Remark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listInvoiceHistory = `-- name: ListInvoiceHistory :many
@@ -1906,6 +2664,196 @@ func (q *Queries) ListInvoices(ctx context.Context, arg ListInvoicesParams) ([]L
 			&i.Total,
 			&i.Lines,
 			&i.Metadata,
+			&i.Version,
+			&i.TxHash,
+			&i.Remark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLedgers = `-- name: ListLedgers :many
+SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+ ORDER BY s.ledger_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListLedgersParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListLedgersRow struct {
+	LedgerID   string      `json:"ledger_id"`
+	AccountRef pgtype.Text `json:"account_ref"`
+	OrgID      string      `json:"org_id"`
+	Label      string      `json:"label"`
+	Currency   string      `json:"currency"`
+	Balance    int64       `json:"balance"`
+	Note       pgtype.Text `json:"note"`
+	TxHash     []byte      `json:"tx_hash"`
+	Remark     pgtype.Text `json:"remark"`
+}
+
+// One page of the Ledger rows in effect, ordered by primary key.
+// Repo.List builds on this statement, appending the conditions and the
+// ORDER BY its filter and order ask for; the column list and the join are
+// the same, so what a page returns does not depend on how it was narrowed.
+func (q *Queries) ListLedgers(ctx context.Context, arg ListLedgersParams) ([]ListLedgersRow, error) {
+	rows, err := q.db.Query(ctx, listLedgers, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLedgersRow{}
+	for rows.Next() {
+		var i ListLedgersRow
+		if err := rows.Scan(
+			&i.LedgerID,
+			&i.AccountRef,
+			&i.OrgID,
+			&i.Label,
+			&i.Currency,
+			&i.Balance,
+			&i.Note,
+			&i.TxHash,
+			&i.Remark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMandateHistory = `-- name: ListMandateHistory :many
+SELECT h.mandate_id,
+       h.version,
+       h.base_version,
+       h.ledger_id,
+       h.status_note,
+       h.holder,
+       h.status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM mandates_history h
+ WHERE h.mandate_id = $1
+ ORDER BY h.version
+`
+
+// Every version of one Mandate, oldest first: the proposals that
+// were rejected and the drafts that were abandoned as well as the ones that
+// took effect. Nothing is ever deleted from this table.
+func (q *Queries) ListMandateHistory(ctx context.Context, mandateID string) ([]MandatesHistory, error) {
+	rows, err := q.db.Query(ctx, listMandateHistory, mandateID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MandatesHistory{}
+	for rows.Next() {
+		var i MandatesHistory
+		if err := rows.Scan(
+			&i.MandateID,
+			&i.Version,
+			&i.BaseVersion,
+			&i.LedgerID,
+			&i.StatusNote,
+			&i.Holder,
+			&i.Status,
+			&i.EffectiveFrom,
+			&i.EffectiveTo,
+			&i.Source,
+			&i.TxHashes,
+			&i.ProposedBy,
+			&i.ProposedByOrg,
+			&i.ProposedAt,
+			&i.Actions,
+			&i.Remark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMandates = `-- name: ListMandates :many
+SELECT s.mandate_id,
+       s.ledger_id,
+       s.status_note,
+       p.holder,
+       s.version,
+       s.tx_hash,
+       s.remark
+  FROM mandates s
+  LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+ ORDER BY s.mandate_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListMandatesParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListMandatesRow struct {
+	MandateID  string      `json:"mandate_id"`
+	LedgerID   string      `json:"ledger_id"`
+	StatusNote string      `json:"status_note"`
+	Holder     pgtype.Text `json:"holder"`
+	Version    int32       `json:"version"`
+	TxHash     []byte      `json:"tx_hash"`
+	Remark     pgtype.Text `json:"remark"`
+}
+
+// One page of the Mandate rows in effect, ordered by primary key.
+// Repo.List builds on this statement, appending the conditions and the
+// ORDER BY its filter and order ask for; the column list and the join are
+// the same, so what a page returns does not depend on how it was narrowed.
+func (q *Queries) ListMandates(ctx context.Context, arg ListMandatesParams) ([]ListMandatesRow, error) {
+	rows, err := q.db.Query(ctx, listMandates, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMandatesRow{}
+	for rows.Next() {
+		var i ListMandatesRow
+		if err := rows.Scan(
+			&i.MandateID,
+			&i.LedgerID,
+			&i.StatusNote,
+			&i.Holder,
 			&i.Version,
 			&i.TxHash,
 			&i.Remark,
@@ -2223,6 +3171,27 @@ func (q *Queries) LockInvoiceVersions(ctx context.Context, invoiceID string) (in
 	return version, err
 }
 
+const lockMandateVersions = `-- name: LockMandateVersions :one
+SELECT version FROM mandates_history
+ WHERE mandate_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE
+`
+
+// Takes a row lock on the newest version of one Mandate and returns
+// its number. Propose runs this before it allocates the next version, so
+// two proposals cannot read the same highest version and compute the same
+// successor. An object with no history yet locks nothing — there is no row
+// to lock — and there mandates_history_one_open is what serialises the writers:
+// the one that loses sees an open proposal.
+func (q *Queries) LockMandateVersions(ctx context.Context, mandateID string) (int32, error) {
+	row := q.db.QueryRow(ctx, lockMandateVersions, mandateID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
 const lockOrganisationVersions = `-- name: LockOrganisationVersions :one
 SELECT version FROM organisations_history
  WHERE org_id = $1
@@ -2337,6 +3306,42 @@ func (q *Queries) MatchInvoiceCurrent(ctx context.Context, arg MatchInvoiceCurre
 		arg.Metadata,
 	)
 	var i MatchInvoiceCurrentRow
+	err := row.Scan(&i.Version, &i.Matches)
+	return i, err
+}
+
+const matchMandateCurrent = `-- name: MatchMandateCurrent :one
+SELECT s.version,
+       (s.ledger_id IS NOT DISTINCT FROM $2
+        AND s.status_note IS NOT DISTINCT FROM $3) AS matches
+  FROM mandates s
+ WHERE s.mandate_id = $1
+`
+
+type MatchMandateCurrentParams struct {
+	MandateID  string `json:"mandate_id"`
+	LedgerID   string `json:"ledger_id"`
+	StatusNote string `json:"status_note"`
+}
+
+type MatchMandateCurrentRow struct {
+	Version int32       `json:"version"`
+	Matches pgtype.Bool `json:"matches"`
+}
+
+// The version of one Mandate in effect, and whether its shared values
+// are already the ones supplied. ApplyFromChain asks this to tell a replayed
+// chain change from a real one: equal values mean there is nothing to
+// record, and different ones mean the version in effect is what the new one
+// is based on. No row means the object has no version in effect yet.
+//
+// Only the shared columns are compared. They are the whole of what travels
+// on chain; the private tier never does, so an organisation that did not
+// propose a version holds none of its private values and comparing those
+// would call every change it receives different.
+func (q *Queries) MatchMandateCurrent(ctx context.Context, arg MatchMandateCurrentParams) (MatchMandateCurrentRow, error) {
+	row := q.db.QueryRow(ctx, matchMandateCurrent, arg.MandateID, arg.LedgerID, arg.StatusNote)
+	var i MatchMandateCurrentRow
 	err := row.Scan(&i.Version, &i.Matches)
 	return i, err
 }
@@ -2509,6 +3514,50 @@ func (q *Queries) ProbeInvoiceChainVersion(ctx context.Context, arg ProbeInvoice
 		arg.Metadata,
 	)
 	var i ProbeInvoiceChainVersionRow
+	err := row.Scan(&i.Status, &i.Replay, &i.Matches)
+	return i, err
+}
+
+const probeMandateChainVersion = `-- name: ProbeMandateChainVersion :one
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.ledger_id IS NOT DISTINCT FROM $4
+        AND h.status_note IS NOT DISTINCT FROM $5) AS matches
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   FOR UPDATE
+`
+
+type ProbeMandateChainVersionParams struct {
+	MandateID  string `json:"mandate_id"`
+	Version    int32  `json:"version"`
+	Column3    []byte `json:"column_3"`
+	LedgerID   string `json:"ledger_id"`
+	StatusNote string `json:"status_note"`
+}
+
+type ProbeMandateChainVersionRow struct {
+	Status  string      `json:"status"`
+	Replay  interface{} `json:"replay"`
+	Matches pgtype.Bool `json:"matches"`
+}
+
+// What this organisation already holds for one version of a
+// Mandate, taking a row lock on it: the status it is in, whether the
+// transaction being recorded is already in its trail, and whether its shared
+// values are the ones the event carries. RecordFromChain asks this first —
+// no row means the version is new here and has to be written; a replay means
+// there is nothing to do; and values that differ mean the two organisations
+// are not looking at the same proposal.
+func (q *Queries) ProbeMandateChainVersion(ctx context.Context, arg ProbeMandateChainVersionParams) (ProbeMandateChainVersionRow, error) {
+	row := q.db.QueryRow(ctx, probeMandateChainVersion,
+		arg.MandateID,
+		arg.Version,
+		arg.Column3,
+		arg.LedgerID,
+		arg.StatusNote,
+	)
+	var i ProbeMandateChainVersionRow
 	err := row.Scan(&i.Status, &i.Replay, &i.Matches)
 	return i, err
 }
@@ -2689,6 +3738,58 @@ func (q *Queries) RecordInvoiceChainVersion(ctx context.Context, arg RecordInvoi
 	return version, err
 }
 
+const recordMandateChainVersion = `-- name: RecordMandateChainVersion :one
+INSERT INTO mandates_history (
+  mandate_id, version, base_version, holder, ledger_id, status_note, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, p.holder, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$11::bytea] END, $12::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN mandates_private p ON p.mandate_id = k.id
+RETURNING version
+`
+
+type RecordMandateChainVersionParams struct {
+	Column1       string      `json:"column_1"`
+	Version       int32       `json:"version"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	LedgerID      string      `json:"ledger_id"`
+	StatusNote    string      `json:"status_note"`
+	Status        string      `json:"status"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	ProposedBy    pgtype.Text `json:"proposed_by"`
+	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
+	Remark        pgtype.Text `json:"remark"`
+	Column11      []byte      `json:"column_11"`
+	Column12      []byte      `json:"column_12"`
+}
+
+// Writes a version that arrived from the chain: the shared values from the
+// event, source CHAIN, the status the chain says it is in, and the one
+// transaction that carried it as the start of its trail.
+// The private tier is not on the event and never is: it is carried forward
+// from this organisation's own mandates_private row, so an organisation
+// that holds the private data keeps holding it across a change made
+// elsewhere, and one that does not records NULL rather than a blank.
+func (q *Queries) RecordMandateChainVersion(ctx context.Context, arg RecordMandateChainVersionParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordMandateChainVersion,
+		arg.Column1,
+		arg.Version,
+		arg.BaseVersion,
+		arg.LedgerID,
+		arg.StatusNote,
+		arg.Status,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+		arg.Column11,
+		arg.Column12,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
 const recordOrganisationChainVersion = `-- name: RecordOrganisationChainVersion :one
 INSERT INTO organisations_history (
   org_id, version, base_version, name, country, active, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
@@ -2825,6 +3926,40 @@ func (q *Queries) SetInvoiceStatus(ctx context.Context, arg SetInvoiceStatusPara
 	return result.RowsAffected(), nil
 }
 
+const setMandateStatus = `-- name: SetMandateStatus :execrows
+UPDATE mandates_history
+   SET status = $3,
+       actions = actions || $4::jsonb
+ WHERE mandate_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+`
+
+type SetMandateStatusParams struct {
+	MandateID string `json:"mandate_id"`
+	Version   int32  `json:"version"`
+	Status    string `json:"status"`
+	Column4   []byte `json:"column_4"`
+}
+
+// Moves one version between the statuses the application owns and appends
+// the decision to actions. Which transitions are legal, who may make them
+// and how many approvals a change needs are the application's to decide;
+// the database only keeps the set of values closed and refuses to touch a
+// version it has already applied.
+func (q *Queries) SetMandateStatus(ctx context.Context, arg SetMandateStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setMandateStatus,
+		arg.MandateID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setOrganisationStatus = `-- name: SetOrganisationStatus :execrows
 UPDATE organisations_history
    SET status = $3,
@@ -2891,4 +4026,214 @@ func (q *Queries) SetReminderStatus(ctx context.Context, arg SetReminderStatusPa
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const updateDevice = `-- name: UpdateDevice :execrows
+UPDATE devices SET
+       owner = $2,
+       label = $3,
+       seen_at = $4,
+       tx_hash = $5,
+       remark = $6
+ WHERE device_id = $1
+`
+
+type UpdateDeviceParams struct {
+	DeviceID string             `json:"device_id"`
+	Owner    string             `json:"owner"`
+	Label    string             `json:"label"`
+	SeenAt   pgtype.Timestamptz `json:"seen_at"`
+	TxHash   []byte             `json:"tx_hash"`
+	Remark   pgtype.Text        `json:"remark"`
+}
+
+// Replaces the values of one Device, which has to exist: it affects no
+// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+// than silently writing nothing.
+func (q *Queries) UpdateDevice(ctx context.Context, arg UpdateDeviceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateDevice,
+		arg.DeviceID,
+		arg.Owner,
+		arg.Label,
+		arg.SeenAt,
+		arg.TxHash,
+		arg.Remark,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateLedger = `-- name: UpdateLedger :execrows
+UPDATE ledgers SET
+       org_id = $2,
+       label = $3,
+       currency = $4::text::char(3),
+       balance = $5,
+       note = $6,
+       tx_hash = $7,
+       remark = $8
+ WHERE ledger_id = $1
+`
+
+type UpdateLedgerParams struct {
+	LedgerID string      `json:"ledger_id"`
+	OrgID    string      `json:"org_id"`
+	Label    string      `json:"label"`
+	Column4  string      `json:"column_4"`
+	Balance  int64       `json:"balance"`
+	Note     pgtype.Text `json:"note"`
+	TxHash   []byte      `json:"tx_hash"`
+	Remark   pgtype.Text `json:"remark"`
+}
+
+// Replaces the values of the shared tier of one Ledger, which has to exist: it affects no
+// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+// than silently writing nothing.
+func (q *Queries) UpdateLedger(ctx context.Context, arg UpdateLedgerParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateLedger,
+		arg.LedgerID,
+		arg.OrgID,
+		arg.Label,
+		arg.Column4,
+		arg.Balance,
+		arg.Note,
+		arg.TxHash,
+		arg.Remark,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateLedgerPrivate = `-- name: UpdateLedgerPrivate :execrows
+UPDATE ledgers_private SET
+       account_ref = $2
+ WHERE ledger_id = $1
+`
+
+type UpdateLedgerPrivateParams struct {
+	LedgerID   string `json:"ledger_id"`
+	AccountRef string `json:"account_ref"`
+}
+
+// Replaces the values of the (sdm.pii) tier of one Ledger, which has to exist: it affects no
+// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+// than silently writing nothing.
+func (q *Queries) UpdateLedgerPrivate(ctx context.Context, arg UpdateLedgerPrivateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateLedgerPrivate, arg.LedgerID, arg.AccountRef)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const upsertDevice = `-- name: UpsertDevice :exec
+INSERT INTO devices (
+  device_id, owner, label, seen_at, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4, $5, $6
+)
+    ON CONFLICT (device_id) DO UPDATE SET
+       owner = EXCLUDED.owner,
+       label = EXCLUDED.label,
+       seen_at = EXCLUDED.seen_at,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark
+`
+
+type UpsertDeviceParams struct {
+	DeviceID string             `json:"device_id"`
+	Owner    string             `json:"owner"`
+	Label    string             `json:"label"`
+	SeenAt   pgtype.Timestamptz `json:"seen_at"`
+	TxHash   []byte             `json:"tx_hash"`
+	Remark   pgtype.Text        `json:"remark"`
+}
+
+// Writes one Device whether or not it is there already: insert when it
+// is not, replace its values when it is. The conflict is taken on the
+// primary key only, so a row that collides on another UNIQUE column is
+// still an error — that is a different object with the same value in it.
+func (q *Queries) UpsertDevice(ctx context.Context, arg UpsertDeviceParams) error {
+	_, err := q.db.Exec(ctx, upsertDevice,
+		arg.DeviceID,
+		arg.Owner,
+		arg.Label,
+		arg.SeenAt,
+		arg.TxHash,
+		arg.Remark,
+	)
+	return err
+}
+
+const upsertLedger = `-- name: UpsertLedger :exec
+INSERT INTO ledgers (
+  ledger_id, org_id, label, currency, balance, note, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4::text::char(3), $5, $6, $7, $8
+)
+    ON CONFLICT (ledger_id) DO UPDATE SET
+       org_id = EXCLUDED.org_id,
+       label = EXCLUDED.label,
+       currency = EXCLUDED.currency,
+       balance = EXCLUDED.balance,
+       note = EXCLUDED.note,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark
+`
+
+type UpsertLedgerParams struct {
+	LedgerID string      `json:"ledger_id"`
+	OrgID    string      `json:"org_id"`
+	Label    string      `json:"label"`
+	Column4  string      `json:"column_4"`
+	Balance  int64       `json:"balance"`
+	Note     pgtype.Text `json:"note"`
+	TxHash   []byte      `json:"tx_hash"`
+	Remark   pgtype.Text `json:"remark"`
+}
+
+// Writes the shared tier of one Ledger whether or not it is there already: insert when it
+// is not, replace its values when it is. The conflict is taken on the
+// primary key only, so a row that collides on another UNIQUE column is
+// still an error — that is a different object with the same value in it.
+func (q *Queries) UpsertLedger(ctx context.Context, arg UpsertLedgerParams) error {
+	_, err := q.db.Exec(ctx, upsertLedger,
+		arg.LedgerID,
+		arg.OrgID,
+		arg.Label,
+		arg.Column4,
+		arg.Balance,
+		arg.Note,
+		arg.TxHash,
+		arg.Remark,
+	)
+	return err
+}
+
+const upsertLedgerPrivate = `-- name: UpsertLedgerPrivate :exec
+INSERT INTO ledgers_private (
+  ledger_id, account_ref
+) VALUES (
+  $1, $2
+)
+    ON CONFLICT (ledger_id) DO UPDATE SET
+       account_ref = EXCLUDED.account_ref
+`
+
+type UpsertLedgerPrivateParams struct {
+	LedgerID   string `json:"ledger_id"`
+	AccountRef string `json:"account_ref"`
+}
+
+// Writes the (sdm.pii) tier of one Ledger whether or not it is there already: insert when it
+// is not, replace its values when it is. The conflict is taken on the
+// primary key only, so a row that collides on another UNIQUE column is
+// still an error — that is a different object with the same value in it.
+func (q *Queries) UpsertLedgerPrivate(ctx context.Context, arg UpsertLedgerPrivateParams) error {
+	_, err := q.db.Exec(ctx, upsertLedgerPrivate, arg.LedgerID, arg.AccountRef)
+	return err
 }

@@ -1147,3 +1147,955 @@ func (r *OrganisationRepo) AsOf(ctx context.Context, orgId string, on time.Time)
 	}
 	return raw.asVersion()
 }
+
+// ──────────────────────────────────────────────────────────────────────
+// Ledger — storage typed-versioned, shared+private entity
+//
+//   ledgers                 the version in effect, one row per object
+//   ledgers_private         its (sdm.pii) tier, written separately
+//
+// (sdm.versioned) = false: no history table, no proposal lifecycle, no
+// triggers. The current tables above are written directly.
+// ──────────────────────────────────────────────────────────────────────
+
+// The statements this repo runs. They are the same text as the matching
+// `-- name:` blocks in the generated query file, which is what sqlc reads, so
+// a statement that does not type-check against the schema fails generation.
+const (
+	// ledgerCurrentSelectSQL is the SELECT and FROM of a current-row read.
+	// List and Count append their own conditions to it.
+	ledgerCurrentSelectSQL = `SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id`
+
+	ledgerCountSelectSQL = `SELECT COUNT(*)
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id`
+
+	// Reads the version of one Ledger that is in effect: the typed snapshot of both tiers,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	getLedgerSQL = `SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+ WHERE s.ledger_id = $1;`
+
+	// One page of the Ledger rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	listLedgersSQL = `SELECT s.ledger_id,
+       p.account_ref,
+       s.org_id,
+       s.label,
+       s.currency::text AS currency,
+       s.balance,
+       s.note,
+       s.tx_hash,
+       s.remark
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id
+ ORDER BY s.ledger_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Ledger objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	countLedgersSQL = `SELECT COUNT(*)
+  FROM ledgers s
+  LEFT JOIN ledgers_private p ON p.ledger_id = s.ledger_id;`
+
+	// Writes the shared tier of one Ledger. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	insertLedgerSQL = `INSERT INTO ledgers (
+  ledger_id, org_id, label, currency, balance, note, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4::text::char(3), $5, $6, $7, $8
+);`
+
+	// Writes the (sdm.pii) tier of one Ledger. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	insertLedgerPrivateSQL = `INSERT INTO ledgers_private (
+  ledger_id, account_ref
+) VALUES (
+  $1, $2
+);`
+
+	// Replaces the values of the shared tier of one Ledger, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	updateLedgerSQL = `UPDATE ledgers SET
+       org_id = $2,
+       label = $3,
+       currency = $4::text::char(3),
+       balance = $5,
+       note = $6,
+       tx_hash = $7,
+       remark = $8
+ WHERE ledger_id = $1;`
+
+	// Replaces the values of the (sdm.pii) tier of one Ledger, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	updateLedgerPrivateSQL = `UPDATE ledgers_private SET
+       account_ref = $2
+ WHERE ledger_id = $1;`
+
+	// Writes the shared tier of one Ledger whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	upsertLedgerSQL = `INSERT INTO ledgers (
+  ledger_id, org_id, label, currency, balance, note, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4::text::char(3), $5, $6, $7, $8
+)
+    ON CONFLICT (ledger_id) DO UPDATE SET
+       org_id = EXCLUDED.org_id,
+       label = EXCLUDED.label,
+       currency = EXCLUDED.currency,
+       balance = EXCLUDED.balance,
+       note = EXCLUDED.note,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark;`
+
+	// Writes the (sdm.pii) tier of one Ledger whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	upsertLedgerPrivateSQL = `INSERT INTO ledgers_private (
+  ledger_id, account_ref
+) VALUES (
+  $1, $2
+)
+    ON CONFLICT (ledger_id) DO UPDATE SET
+       account_ref = EXCLUDED.account_ref;`
+
+	// Deletes the shared tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	deleteLedgerSQL = `DELETE FROM ledgers
+ WHERE ledger_id = $1;`
+
+	// Deletes the (sdm.pii) tier of one Ledger. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	//
+	// The repo deletes this tier first and does not mind finding no row: the
+	// object's existence is the shared row, and this one may already have been
+	// dropped on its own.
+	deleteLedgerPrivateSQL = `DELETE FROM ledgers_private
+ WHERE ledger_id = $1;`
+)
+
+// LedgerCurrent is one Ledger as the current tables hold them:
+// the typed values as a Ledger, plus where the row came from.
+// There is no version: Ledger is (sdm.versioned) = false.
+type LedgerCurrent struct {
+	// Ledger is the object as the two current tables hold it. One read
+	// answers the whole object: the values of both tiers come back together.
+	Ledger *Ledger
+	// TxHash is the transaction that produced this version, or nil for a
+	// change that was not made on chain.
+	TxHash []byte
+	// Remark is the remark of the version in effect.
+	Remark *string
+}
+
+// ledgerCurrentRow is one current row as it is scanned. Every column is
+// nullable here, including the ones the schema declares NOT NULL: the
+// private tier is read through an outer join, and a row missing there
+// scans as NULLs rather than as no row at all.
+type ledgerCurrentRow struct {
+	ledgerID   *string
+	accountRef *string
+	orgID      *string
+	label      *string
+	currency   *string
+	balance    *int64
+	note       *string
+	txHash     []byte
+	remark     *string
+}
+
+// dests returns the scan destinations of ledgerCurrentSelectSQL's columns,
+// in order.
+func (r *ledgerCurrentRow) dests() []any {
+	return []any{
+		&r.ledgerID,
+		&r.accountRef,
+		&r.orgID,
+		&r.label,
+		&r.currency,
+		&r.balance,
+		&r.note,
+		&r.txHash, &r.remark,
+	}
+}
+
+// current rebuilds the Ledger from the scanned columns. It reports
+// pgx.ErrNoRows when there was no row to scan: the primary key is NOT NULL
+// in the table, so a NULL one came from an outer join that matched nothing.
+func (r *ledgerCurrentRow) current() (*LedgerCurrent, error) {
+	if r.ledgerID == nil {
+		return nil, pgx.ErrNoRows
+	}
+	m := &Ledger{}
+	if r.ledgerID != nil {
+		m.LedgerId = *r.ledgerID
+	}
+	if r.accountRef != nil {
+		m.AccountRef = *r.accountRef
+	}
+	if r.orgID != nil {
+		m.OrgId = *r.orgID
+	}
+	if r.label != nil {
+		m.Label = *r.label
+	}
+	if r.currency != nil {
+		m.Currency = *r.currency
+	}
+	if r.balance != nil {
+		m.Balance = *r.balance
+	}
+	m.Note = r.note
+	return &LedgerCurrent{
+		Ledger: m,
+		TxHash: r.txHash,
+		Remark: r.remark,
+	}, nil
+}
+
+// LedgerFilter narrows a List or a Count. A field left nil places no
+// condition on its column; several fields are combined with AND. Only the
+// indexed columns are offered — the primary key and anything carrying
+// (sdm.unique), (sdm.query_index) or (sdm.references) — so that narrowing a
+// page is an index lookup and not a scan.
+type LedgerFilter struct {
+	// LedgerId matches ledger_id exactly.
+	LedgerId *string
+	// AccountRef matches account_ref exactly.
+	AccountRef *string
+	// OrgId matches org_id exactly.
+	OrgId *string
+	// Label matches label exactly.
+	Label *string
+}
+
+// conditions appends this filter's WHERE clause to b and returns the values to
+// bind, in the order their placeholders were written. The column names come
+// from the generated set above, never from a caller, so the statement it
+// builds is as fixed as a written-out one.
+func (f LedgerFilter) conditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, "%s = $%d", col, len(args))
+	}
+	if f.LedgerId != nil {
+		add("s.ledger_id", *f.LedgerId)
+	}
+	if f.AccountRef != nil {
+		add("p.account_ref", *f.AccountRef)
+	}
+	if f.OrgId != nil {
+		add("s.org_id", *f.OrgId)
+	}
+	if f.Label != nil {
+		add("s.label", *f.Label)
+	}
+	return args
+}
+
+// LedgerOrderBy names a column List may sort by.
+type LedgerOrderBy string
+
+// The columns List may sort by. The zero value sorts by primary key.
+const (
+	LedgerOrderByLedgerId   LedgerOrderBy = "ledger_id"
+	LedgerOrderByAccountRef LedgerOrderBy = "account_ref"
+	LedgerOrderByOrgId      LedgerOrderBy = "org_id"
+	LedgerOrderByLabel      LedgerOrderBy = "label"
+)
+
+// column is the qualified column this order sorts by. An unknown value — and
+// the zero value — sorts by primary key, so a page always has a total order
+// and its SQL can never name a column that is not in this list.
+func (o LedgerOrderBy) column() string {
+	switch o {
+	case LedgerOrderByAccountRef:
+		return "p.account_ref"
+	case LedgerOrderByOrgId:
+		return "s.org_id"
+	case LedgerOrderByLabel:
+		return "s.label"
+	}
+	return "s.ledger_id"
+}
+
+// LedgerOrder is how a List is sorted.
+type LedgerOrder struct {
+	By   LedgerOrderBy
+	Desc bool
+}
+
+// LedgerRepo is the data-access handle for Ledger. It holds no mutable
+// state and is safe for concurrent use; who is acting travels on the ctx (see
+// sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
+type LedgerRepo struct {
+	db SdmDB
+	q  *sdmdb.Queries
+}
+
+// NewLedgerRepo returns a repo bound to db. A *pgxpool.Pool satisfies SdmDB,
+// and so does a pgx.Tx — passing a transaction runs every method inside it,
+// with the repo's own transactions nesting as savepoints.
+func NewLedgerRepo(db SdmDB) *LedgerRepo {
+	return &LedgerRepo{db: db, q: sdmdb.New(db)}
+}
+
+// Queries exposes the sqlc bindings generated from the query file. The repo
+// does not use them — it runs the statements above itself, so that a filtered,
+// sorted page is one indexed query — but they are the same statements, and a
+// caller who wants the typed methods rather than these ones can have them.
+func (r *LedgerRepo) Queries() *sdmdb.Queries { return r.q }
+
+// Get reads the version of one Ledger that is in effect. One that has
+// never had a version applied — whose first proposal is still open — is not
+// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+func (r *LedgerRepo) Get(ctx context.Context, ledgerId string) (*LedgerCurrent, error) {
+	var raw ledgerCurrentRow
+	if err := r.db.QueryRow(ctx, getLedgerSQL, ledgerId).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.current()
+}
+
+// List reads one page of the Ledger versions in effect, narrowed by filter
+// and sorted by order. Both are closed sets of indexed columns, so a page is
+// an index scan rather than a sort over the table; the zero LedgerFilter
+// narrows nothing and the zero LedgerOrder sorts by primary key.
+//
+// A zero page.Limit returns every matching row.
+func (r *LedgerRepo) List(ctx context.Context, filter LedgerFilter, order LedgerOrder, page sdm.Page) ([]LedgerCurrent, error) {
+	var b strings.Builder
+	b.WriteString(ledgerCurrentSelectSQL)
+	args := filter.conditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []LedgerCurrent{}
+	for rows.Next() {
+		var raw ledgerCurrentRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		cur, err := raw.current()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *cur)
+	}
+	return out, rows.Err()
+}
+
+// Count is how many Ledger objects a List with the same filter would
+// return, ignoring the page.
+func (r *LedgerRepo) Count(ctx context.Context, filter LedgerFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(ledgerCountSelectSQL)
+	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// ledgerWriteArgs binds one current row of ledgers: the
+// primary key, this tier's values, then the transaction and remark the
+// caller gave with sdm.WithTxHash and sdm.WithRemark.
+func ledgerWriteArgs(m *Ledger, o sdm.ProposeOptions) ([]any, error) {
+	return []any{
+		m.LedgerId,
+		m.OrgId,
+		m.Label,
+		m.Currency,
+		m.Balance,
+		m.Note,
+		o.TxHash, o.Remark,
+	}, nil
+}
+
+// ledgerPrivateWriteArgs binds one row of ledgers_private.
+func ledgerPrivateWriteArgs(m *Ledger) ([]any, error) {
+	return []any{
+		m.LedgerId,
+		m.AccountRef,
+	}, nil
+}
+
+// Insert writes a new Ledger. Both current tables are written in one transaction.
+//
+// It fails if the object is already there, or if any of its columns refuse
+// the value: the CHECKs, NOT NULLs, UNIQUEs and foreign keys of the current
+// tables are the whole of what guards a Ledger — there is no
+// proposal for anyone to reject first, because Ledger is
+// (sdm.versioned) = false.
+//
+// sdm.WithTxHash(h) and sdm.WithRemark(s) record where the row came from.
+// Nothing else in sdm.ProposeOptions applies here: the others describe a
+// version, and this entity has none.
+func (r *LedgerRepo) Insert(ctx context.Context, m *Ledger, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := ledgerWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	privArgs, err := ledgerPrivateWriteArgs(m)
+	if err != nil {
+		return err
+	}
+	if err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, insertLedgerSQL, args...); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, insertLedgerPrivateSQL, privArgs...)
+		return err
+	}); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Update replaces the values of one Ledger that exists, reporting
+// sdm.ErrNoSuchObject when it does not.
+//
+// The shared row is what says the object exists, so that is the row count
+// it reports on; the private row is written with it and a missing one is
+// not an error here. Insert and Upsert write both, so the pair only comes
+// apart if something dropped one tier on its own.
+func (r *LedgerRepo) Update(ctx context.Context, m *Ledger, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := ledgerWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	privArgs, err := ledgerPrivateWriteArgs(m)
+	if err != nil {
+		return err
+	}
+	var affected int64
+	if err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, updateLedgerSQL, args...)
+		if err != nil {
+			return err
+		}
+		affected = tag.RowsAffected()
+		_, err = tx.Exec(ctx, updateLedgerPrivateSQL, privArgs...)
+		return err
+	}); err != nil {
+		return sdmTypedErr(err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: ledgers %v", sdm.ErrNoSuchObject, m.LedgerId)
+	}
+	return nil
+}
+
+// Upsert writes one Ledger whether or not it is there already. The
+// conflict is taken on the primary key alone: a row that collides on another
+// UNIQUE column is a different object holding that value, and that is still
+// an error.
+func (r *LedgerRepo) Upsert(ctx context.Context, m *Ledger, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := ledgerWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	privArgs, err := ledgerPrivateWriteArgs(m)
+	if err != nil {
+		return err
+	}
+	if err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, upsertLedgerSQL, args...); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, upsertLedgerPrivateSQL, privArgs...)
+		return err
+	}); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Delete removes one Ledger, reporting sdm.ErrNoSuchObject when there was
+// nothing to remove. Ledger keeps no history, so the row is gone: that is
+// what (sdm.versioned) = false buys and costs.
+func (r *LedgerRepo) Delete(ctx context.Context, ledgerId string) error {
+	var affected int64
+	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, deleteLedgerPrivateSQL, ledgerId); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, deleteLedgerSQL, ledgerId)
+		if err != nil {
+			return err
+		}
+		affected = tag.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: ledgers %v", sdm.ErrNoSuchObject, ledgerId)
+	}
+	return nil
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Device — storage typed-versioned, local entity
+//
+//   devices                 the version in effect, one row per object
+//
+// (sdm.versioned) = false: no history table, no proposal lifecycle, no
+// triggers. The current table above is written directly.
+// ──────────────────────────────────────────────────────────────────────
+
+// The statements this repo runs. They are the same text as the matching
+// `-- name:` blocks in the generated query file, which is what sqlc reads, so
+// a statement that does not type-check against the schema fails generation.
+const (
+	// deviceCurrentSelectSQL is the SELECT and FROM of a current-row read.
+	// List and Count append their own conditions to it.
+	deviceCurrentSelectSQL = `SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.last_seen_ms,
+       s.tx_hash,
+       s.remark
+  FROM devices s`
+
+	deviceCountSelectSQL = `SELECT COUNT(*)
+  FROM devices s`
+
+	// Reads the version of one Device that is in effect: its typed values,
+	// the version number it holds, and the transaction and remark that
+	// produced it.
+	getDeviceSQL = `SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.last_seen_ms,
+       s.tx_hash,
+       s.remark
+  FROM devices s
+ WHERE s.device_id = $1;`
+
+	// One page of the Device rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list and the join are
+	// the same, so what a page returns does not depend on how it was narrowed.
+	listDevicesSQL = `SELECT s.device_id,
+       s.owner,
+       s.label,
+       s.last_seen_ms,
+       s.tx_hash,
+       s.remark
+  FROM devices s
+ ORDER BY s.device_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Device objects exist. Repo.Count narrows it with the
+	// same conditions List would apply, so a page and its total agree.
+	countDevicesSQL = `SELECT COUNT(*)
+  FROM devices s;`
+
+	// Writes one Device. The object must not exist: a second insert of the
+	// same primary key is a unique violation, which is what tells a caller
+	// that it does — Upsert is the one that does not mind.
+	insertDeviceSQL = `INSERT INTO devices (
+  device_id, owner, label, last_seen_ms, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4, $5, $6
+);`
+
+	// Replaces the values of one Device, which has to exist: it affects no
+	// rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
+	// than silently writing nothing.
+	updateDeviceSQL = `UPDATE devices SET
+       owner = $2,
+       label = $3,
+       last_seen_ms = $4,
+       tx_hash = $5,
+       remark = $6
+ WHERE device_id = $1;`
+
+	// Writes one Device whether or not it is there already: insert when it
+	// is not, replace its values when it is. The conflict is taken on the
+	// primary key only, so a row that collides on another UNIQUE column is
+	// still an error — that is a different object with the same value in it.
+	upsertDeviceSQL = `INSERT INTO devices (
+  device_id, owner, label, last_seen_ms, tx_hash, remark
+) VALUES (
+  $1, $2, $3, $4, $5, $6
+)
+    ON CONFLICT (device_id) DO UPDATE SET
+       owner = EXCLUDED.owner,
+       label = EXCLUDED.label,
+       last_seen_ms = EXCLUDED.last_seen_ms,
+       tx_hash = EXCLUDED.tx_hash,
+       remark = EXCLUDED.remark;`
+
+	// Deletes one Device. Gone is gone: an unversioned entity keeps no history,
+	// so nothing here can be read back afterwards.
+	deleteDeviceSQL = `DELETE FROM devices
+ WHERE device_id = $1;`
+)
+
+// DeviceCurrent is one Device as the current table hold it:
+// the typed values as a Device, plus where the row came from.
+// There is no version: Device is (sdm.versioned) = false.
+type DeviceCurrent struct {
+	// Device is the object as devices holds it.
+	Device *Device
+	// TxHash is always nil for Device: (sdm.local) means the object never
+	// goes on chain, so no transaction ever produced one of its versions. The
+	// column is there because every entity kind has the same shape.
+	TxHash []byte
+	// Remark is the remark of the version in effect.
+	Remark *string
+}
+
+// deviceCurrentRow is one current row as it is scanned. Every column is
+// nullable here, including the ones the schema declares NOT NULL: the
+// private tier is read through an outer join, and a row missing there
+// scans as NULLs rather than as no row at all.
+type deviceCurrentRow struct {
+	deviceID   *string
+	owner      *string
+	label      *string
+	lastSeenMs *int64
+	txHash     []byte
+	remark     *string
+}
+
+// dests returns the scan destinations of deviceCurrentSelectSQL's columns,
+// in order.
+func (r *deviceCurrentRow) dests() []any {
+	return []any{
+		&r.deviceID,
+		&r.owner,
+		&r.label,
+		&r.lastSeenMs,
+		&r.txHash, &r.remark,
+	}
+}
+
+// current rebuilds the Device from the scanned columns. It reports
+// pgx.ErrNoRows when there was no row to scan: the primary key is NOT NULL
+// in the table, so a NULL one came from an outer join that matched nothing.
+func (r *deviceCurrentRow) current() (*DeviceCurrent, error) {
+	if r.deviceID == nil {
+		return nil, pgx.ErrNoRows
+	}
+	m := &Device{}
+	if r.deviceID != nil {
+		m.DeviceId = *r.deviceID
+	}
+	if r.owner != nil {
+		m.Owner = *r.owner
+	}
+	if r.label != nil {
+		m.Label = *r.label
+	}
+	if r.lastSeenMs != nil {
+		m.LastSeenMs = *r.lastSeenMs
+	}
+	return &DeviceCurrent{
+		Device: m,
+		TxHash: r.txHash,
+		Remark: r.remark,
+	}, nil
+}
+
+// DeviceFilter narrows a List or a Count. A field left nil places no
+// condition on its column; several fields are combined with AND. Only the
+// indexed columns are offered — the primary key and anything carrying
+// (sdm.unique), (sdm.query_index) or (sdm.references) — so that narrowing a
+// page is an index lookup and not a scan.
+type DeviceFilter struct {
+	// DeviceId matches device_id exactly.
+	DeviceId *string
+	// Label matches label exactly.
+	Label *string
+	// LastSeenMs matches last_seen_ms exactly.
+	LastSeenMs *int64
+}
+
+// conditions appends this filter's WHERE clause to b and returns the values to
+// bind, in the order their placeholders were written. The column names come
+// from the generated set above, never from a caller, so the statement it
+// builds is as fixed as a written-out one.
+func (f DeviceFilter) conditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, "%s = $%d", col, len(args))
+	}
+	if f.DeviceId != nil {
+		add("s.device_id", *f.DeviceId)
+	}
+	if f.Label != nil {
+		add("s.label", *f.Label)
+	}
+	if f.LastSeenMs != nil {
+		add("s.last_seen_ms", *f.LastSeenMs)
+	}
+	return args
+}
+
+// DeviceOrderBy names a column List may sort by.
+type DeviceOrderBy string
+
+// The columns List may sort by. The zero value sorts by primary key.
+const (
+	DeviceOrderByDeviceId   DeviceOrderBy = "device_id"
+	DeviceOrderByLabel      DeviceOrderBy = "label"
+	DeviceOrderByLastSeenMs DeviceOrderBy = "last_seen_ms"
+)
+
+// column is the qualified column this order sorts by. An unknown value — and
+// the zero value — sorts by primary key, so a page always has a total order
+// and its SQL can never name a column that is not in this list.
+func (o DeviceOrderBy) column() string {
+	switch o {
+	case DeviceOrderByLabel:
+		return "s.label"
+	case DeviceOrderByLastSeenMs:
+		return "s.last_seen_ms"
+	}
+	return "s.device_id"
+}
+
+// DeviceOrder is how a List is sorted.
+type DeviceOrder struct {
+	By   DeviceOrderBy
+	Desc bool
+}
+
+// DeviceRepo is the data-access handle for Device. It holds no mutable
+// state and is safe for concurrent use; who is acting travels on the ctx (see
+// sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
+type DeviceRepo struct {
+	db SdmDB
+	q  *sdmdb.Queries
+}
+
+// NewDeviceRepo returns a repo bound to db. A *pgxpool.Pool satisfies SdmDB,
+// and so does a pgx.Tx — passing a transaction runs every method inside it,
+// with the repo's own transactions nesting as savepoints.
+func NewDeviceRepo(db SdmDB) *DeviceRepo {
+	return &DeviceRepo{db: db, q: sdmdb.New(db)}
+}
+
+// Queries exposes the sqlc bindings generated from the query file. The repo
+// does not use them — it runs the statements above itself, so that a filtered,
+// sorted page is one indexed query — but they are the same statements, and a
+// caller who wants the typed methods rather than these ones can have them.
+func (r *DeviceRepo) Queries() *sdmdb.Queries { return r.q }
+
+// Get reads the version of one Device that is in effect. One that has
+// never had a version applied — whose first proposal is still open — is not
+// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+func (r *DeviceRepo) Get(ctx context.Context, deviceId string) (*DeviceCurrent, error) {
+	var raw deviceCurrentRow
+	if err := r.db.QueryRow(ctx, getDeviceSQL, deviceId).Scan(raw.dests()...); err != nil {
+		return nil, err
+	}
+	return raw.current()
+}
+
+// List reads one page of the Device versions in effect, narrowed by filter
+// and sorted by order. Both are closed sets of indexed columns, so a page is
+// an index scan rather than a sort over the table; the zero DeviceFilter
+// narrows nothing and the zero DeviceOrder sorts by primary key.
+//
+// A zero page.Limit returns every matching row.
+func (r *DeviceRepo) List(ctx context.Context, filter DeviceFilter, order DeviceOrder, page sdm.Page) ([]DeviceCurrent, error) {
+	var b strings.Builder
+	b.WriteString(deviceCurrentSelectSQL)
+	args := filter.conditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DeviceCurrent{}
+	for rows.Next() {
+		var raw deviceCurrentRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		cur, err := raw.current()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *cur)
+	}
+	return out, rows.Err()
+}
+
+// Count is how many Device objects a List with the same filter would
+// return, ignoring the page.
+func (r *DeviceRepo) Count(ctx context.Context, filter DeviceFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(deviceCountSelectSQL)
+	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// deviceWriteArgs binds one current row of devices: the
+// primary key, this tier's values, then the transaction and remark the
+// caller gave with sdm.WithTxHash and sdm.WithRemark.
+func deviceWriteArgs(m *Device, o sdm.ProposeOptions) ([]any, error) {
+	return []any{
+		m.DeviceId,
+		m.Owner,
+		m.Label,
+		m.LastSeenMs,
+		o.TxHash, o.Remark,
+	}, nil
+}
+
+// Insert writes a new Device. One statement, one table.
+//
+// It fails if the object is already there, or if any of its columns refuse
+// the value: the CHECKs, NOT NULLs, UNIQUEs and foreign keys of the current
+// table are the whole of what guards a Device — there is no
+// proposal for anyone to reject first, because Device is
+// (sdm.versioned) = false.
+//
+// sdm.WithTxHash(h) and sdm.WithRemark(s) record where the row came from.
+// Nothing else in sdm.ProposeOptions applies here: the others describe a
+// version, and this entity has none.
+func (r *DeviceRepo) Insert(ctx context.Context, m *Device, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := deviceWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, insertDeviceSQL, args...); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Update replaces the values of one Device that exists, reporting
+// sdm.ErrNoSuchObject when it does not.
+func (r *DeviceRepo) Update(ctx context.Context, m *Device, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := deviceWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	var affected int64
+	tag, err := r.db.Exec(ctx, updateDeviceSQL, args...)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	affected = tag.RowsAffected()
+	if affected == 0 {
+		return fmt.Errorf("%w: devices %v", sdm.ErrNoSuchObject, m.DeviceId)
+	}
+	return nil
+}
+
+// Upsert writes one Device whether or not it is there already. The
+// conflict is taken on the primary key alone: a row that collides on another
+// UNIQUE column is a different object holding that value, and that is still
+// an error.
+func (r *DeviceRepo) Upsert(ctx context.Context, m *Device, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	args, err := deviceWriteArgs(m, o)
+	if err != nil {
+		return err
+	}
+	if _, err := r.db.Exec(ctx, upsertDeviceSQL, args...); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// Delete removes one Device, reporting sdm.ErrNoSuchObject when there was
+// nothing to remove. Device keeps no history, so the row is gone: that is
+// what (sdm.versioned) = false buys and costs.
+func (r *DeviceRepo) Delete(ctx context.Context, deviceId string) error {
+	tag, err := r.db.Exec(ctx, deleteDeviceSQL, deviceId)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	affected := tag.RowsAffected()
+	if affected == 0 {
+		return fmt.Errorf("%w: devices %v", sdm.ErrNoSuchObject, deviceId)
+	}
+	return nil
+}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // WritePerProtoMigrations writes files into dir, then removes stale
@@ -74,7 +75,7 @@ func WritePerProtoMigrations(dir string, files []MigrationFile) (written []strin
 //
 // The state file is rewritten only when its bytes change, so a no-op run
 // touches nothing.
-func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, warnings []string, err error) {
+func WriteDeclarativeMigrations(dir string, current []ProtoSchema, opts DeclarativeOptions) (written, warnings []string, err error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, nil, err
 	}
@@ -97,6 +98,13 @@ func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, war
 	plan, err := PlanDeclarativeMigrations(prev, current)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(plan.HistoryDrops) > 0 && !opts.AllowDropHistory {
+		return nil, plan.Warnings, fmt.Errorf("refusing to drop %s: %s went from (sdm.versioned) = true to false, "+
+			"and the history table holds every version of every object that is still there, "+
+			"including the drafts and the rejected proposals. Nothing recreates it. "+
+			"Pass --allow-drop-history to say that is what you mean",
+			strings.Join(plan.HistoryDrops, ", "), plural2(len(plan.HistoryDrops), "that entity", "those entities"))
 	}
 
 	for _, f := range plan.Files {
@@ -127,6 +135,27 @@ func WriteDeclarativeMigrations(dir string, current []ProtoSchema) (written, war
 		}
 	}
 	return written, plan.Warnings, nil
+}
+
+// DeclarativeOptions carries the decisions a declarative run cannot make on
+// its own.
+type DeclarativeOptions struct {
+	// AllowDropHistory permits a migration that drops an entity's history
+	// table, which is what switching it to (sdm.versioned) = false asks for.
+	// Without it such a run is refused and nothing is written: every other
+	// destructive change is reported as a warning, because the proto stopped
+	// describing a column or a table, while this one throws away versions of
+	// objects that are still there. sdm generate --allow-drop-history sets it.
+	AllowDropHistory bool
+}
+
+// plural2 picks between two phrasings by count, for an error message that
+// names one entity or several.
+func plural2(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 // highestOwnedMigration returns the largest number among the migration files
