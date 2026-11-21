@@ -107,7 +107,8 @@ type ProposeOptions struct {
 	// change agreed now and due later. Left unset, applying the version makes
 	// it effective from the day it is applied. Nothing schedules a future
 	// date: the version becomes EFFECTIVE when Apply runs, and
-	// effective_from is what AsOf reads.
+	// effective_from is what AsOf reads. Applying with WithEffectiveDate
+	// overrides it.
 	EffectiveFrom *time.Time
 	// Remark is the note that travels with the version and ends up on the
 	// current row once the version is in effect.
@@ -118,6 +119,12 @@ type ProposeOptions struct {
 	// step and decides for itself when the organisation wants the version in
 	// effect. Propose ignores it — a proposal is never applied by writing it.
 	ApplyIfApproved bool
+	// EffectiveDate is the date the applier puts the version into effect
+	// from, overriding both the effective_from the proposal carries and the
+	// date the apply happens on. Set it with WithEffectiveDate. Propose
+	// ignores it: the date a proposer asks for is EffectiveFrom, and this is
+	// the date the version is actually given when it goes into effect.
+	EffectiveDate *time.Time
 }
 
 // ProposeOption configures one proposal.
@@ -132,6 +139,27 @@ func WithEffectiveFrom(d time.Time) ProposeOption {
 // transaction it recorded it in, when the status it recorded is APPROVED.
 func ApplyIfApproved() ProposeOption {
 	return func(o *ProposeOptions) { o.ApplyIfApproved = true }
+}
+
+// WithEffectiveDate sets the date an apply puts the version into effect from —
+// the date part of d, read in UTC. The version becomes EFFECTIVE from that
+// date and the version it replaces is closed there, so the two periods still
+// abut and AsOf still has exactly one answer.
+//
+// It overrides what the proposal asked for with WithEffectiveFrom, and it
+// overrides the date the apply runs on, which is what makes applying
+// deterministic: an applier replaying the chain writes the date the event
+// carries rather than the day it happens to catch up, so two organisations
+// that have seen the same chain hold the same periods.
+//
+// Without it nothing changes: the version's own effective_from, or the current
+// date where the proposal named none.
+func WithEffectiveDate(d time.Time) ProposeOption {
+	return func(o *ProposeOptions) {
+		d = d.UTC()
+		day := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC)
+		o.EffectiveDate = &day
+	}
 }
 
 // WithRemark sets the remark stored with the proposed version.

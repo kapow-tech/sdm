@@ -1161,9 +1161,14 @@ func (r *InvoiceRepo) SetStatus(ctx context.Context, invoiceId string, version i
 // It reports sdm.ErrNotApproved when the version is not APPROVED, and
 // sdm.ErrStale when the Invoice has moved on since the version was proposed
 // — reread it and propose again from where it now is.
-func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32) error {
+//
+// sdm.WithEffectiveDate(d) puts the version into effect from d rather than
+// from the date the proposal asked for or the date this runs on, and closes
+// the version it replaces there.
+func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		return r.applyTx(ctx, tx, invoiceId, version)
+		return r.applyTx(ctx, tx, invoiceId, version, o)
 	})
 	if err != nil {
 		return sdmTypedErr(err)
@@ -1173,8 +1178,17 @@ func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32
 
 // applyTx is the body of Apply, so a caller driving its own transaction —
 // ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
-// Two statements for this entity, whatever the version number is.
-func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32) error {
+// Two statements for this entity, whatever the version number is,
+// plus two where an effective date is given: the setting the apply trigger
+// reads it from, and the one that clears it again so the rest of a
+// transaction the caller is driving does not inherit it.
+func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32, o sdm.ProposeOptions) error {
+	if o.EffectiveDate != nil {
+		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
+			return err
+		}
+		defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()
+	}
 	tag, err := tx.Exec(ctx, applyInvoiceSQL, invoiceId, version)
 	if err != nil {
 		return err
@@ -1192,9 +1206,10 @@ func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, 
 // that records a chain step and puts the version into effect as one unit of
 // work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
 // is for a caller that wants to decide after recording, or to apply a version
-// it recorded earlier.
-func (r *InvoiceRepo) ApplyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32) error {
-	if err := r.applyTx(ctx, tx, invoiceId, version); err != nil {
+// it recorded earlier. It takes the same options as Apply, so a replay can
+// name the date the version takes effect from with sdm.WithEffectiveDate.
+func (r *InvoiceRepo) ApplyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32, opts ...sdm.ProposeOption) error {
+	if err := r.applyTx(ctx, tx, invoiceId, version, sdm.ApplyProposeOptions(opts)); err != nil {
 		return sdmTypedErr(err)
 	}
 	return nil
@@ -1207,7 +1222,7 @@ func (r *InvoiceRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, invoiceId 
 	if !o.ApplyIfApproved || status != sdm.StatusApproved {
 		return nil
 	}
-	return r.applyTx(ctx, tx, invoiceId, version)
+	return r.applyTx(ctx, tx, invoiceId, version, o)
 }
 
 // DiscardDraft deletes an abandoned draft, and only a draft: it reports
@@ -1444,9 +1459,14 @@ func (r *InvoiceRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *Invoi
 // invoices_private row and is never written from m, so a change made
 // elsewhere cannot blank the private values of the organisation that holds
 // them — and an organisation that holds none keeps none.
-func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, actorOrg string, txHash []byte, remark string) (int32, error) {
+//
+// sdm.WithEffectiveDate(d) is the one option that changes what it does: the
+// version takes effect from d rather than from the day the applier caught up,
+// so an organisation replaying the chain lands on the dates the events carry.
+func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, actorOrg string, txHash []byte, remark string, opts ...sdm.ProposeOption) (int32, error) {
 	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
-	o := sdm.ProposeOptions{ApplyIfApproved: true}
+	o := sdm.ApplyProposeOptions(opts)
+	o.ApplyIfApproved = true
 	if remark != "" {
 		o.Remark = &remark
 	}

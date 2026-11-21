@@ -520,7 +520,9 @@ current table(s) then:
    current row and `base_version IS NULL` — or raises, because a proposal
    written against a version that has since been replaced would otherwise
    discard whatever happened in between;
-3. sets `N` to `EFFECTIVE`, from `N.effective_from` if it has one, else today;
+3. sets `N` to `EFFECTIVE`, from the date the applier named with
+   `sdm.WithEffectiveDate(d)`, else `N.effective_from` if it has one, else
+   today;
 4. sets the version that was `EFFECTIVE` to `SUPERSEDED`, with `effective_to`
    where `N` starts — so the periods abut, are half-open `[from, to)`, and a
    date is covered by exactly one version. The periods are dates, so two
@@ -569,9 +571,10 @@ RecordFromChain(ctx, m *X, version, baseVersion int32, status sdm.ProposalStatus
 RecordFromChainTx(ctx, tx pgx.Tx, /* …the same, inside your transaction */) error
 
 // putting an APPROVED version into effect
-Apply(ctx, id <pk>, version int32) error
-ApplyTx(ctx, tx pgx.Tx, id <pk>, version int32) error
-ApplyFromChain(ctx, m *X, actor, actorOrg string, txHash []byte, remark string) (int32, error)
+Apply(ctx, id <pk>, version int32, opts ...sdm.ProposeOption) error
+ApplyTx(ctx, tx pgx.Tx, id <pk>, version int32, opts ...sdm.ProposeOption) error
+ApplyFromChain(ctx, m *X, actor, actorOrg string, txHash []byte, remark string,
+               opts ...sdm.ProposeOption) (int32, error)
 
 // every version
 History(ctx, id <pk>) ([]XVersion, error)
@@ -600,6 +603,17 @@ the rest: `sdm.WithEffectiveFrom(d)` for a change agreed now and due later,
 `sdm.WithRemark(s)` for the note that travels with the version. Who is
 proposing comes from the context, via `sdm.CtxWithActor` and the new
 `sdm.CtxWithActorOrg`; `SetStatus` reads the same two for the action it appends.
+
+The apply calls take options too, and one matters: `sdm.WithEffectiveDate(d)`
+is the date the version is put into effect from — the date part of `d`, in UTC
+— overriding both what the proposal asked for and the day the apply happens to
+run on. The version it replaces is closed there as well, so the periods still
+abut. It is what makes applying deterministic: an applier replaying the chain
+writes the dates the events carry rather than the dates of its catch-up, so an
+organisation that rebuilds its database holds the periods it held before.
+Without it nothing changes — the version's own `effective_from`, else today.
+`RecordFromChain` never writes the effective dates at all; recording a step is
+not putting it into effect.
 
 The errors are sentinels in `pkg/sdm`, matched with `errors.Is` and wrapped
 around what the database said:
@@ -678,10 +692,11 @@ bindings stay reachable through `Queries()`.
 The approval flow itself: which stages there are and in what order, how many
 approvals a change needs, who may approve or edit, whether maker may be
 checker, and the transitions between `DRAFT`, `IN_APPROVAL`, `APPROVED` and
-`REJECTED`. Also: choosing the effective date (a gateway typically uses the
-approval date; a future date is possible through `effective_from`, and nothing
-schedules it — the version becomes effective when `Apply` runs), sharing with
-other organisations, and erasure.
+`REJECTED`. Also: choosing the effective date (a gateway
+typically uses the approval date, and passes it to the apply as
+`sdm.WithEffectiveDate`; a future date is possible, and nothing schedules it —
+the version becomes effective when `Apply` runs), sharing with other
+organisations, and erasure.
 
 ### A worked example
 
@@ -1901,9 +1916,11 @@ is no chain table, no view and no `audit_pii_*` — and these take its place:
   "when did this one field last change" is a question about consecutive
   snapshots rather than a row to look up. `(sdm.field_group)` is the first
   step towards per-group proposals; per-field history is not planned.
-- **`effective_from` is not scheduled**. A future date is recorded and read by
-  `AsOf`, but the version becomes `EFFECTIVE` when `Apply` runs, not when the
-  date arrives. Nothing in sdm wakes up.
+- **The effective date is not scheduled**. A future date — the proposal's
+  `effective_from` or the applier's `sdm.WithEffectiveDate` — is recorded and
+  read by `AsOf`, but the version becomes `EFFECTIVE` when `Apply` runs, not
+  when the date arrives. Nothing in sdm wakes up, and until then `Get` reports
+  a version `AsOf` says is not in effect yet.
 - **The approval flow is the application's**. sdm keeps the status set closed,
   freezes a snapshot that has left `DRAFT`, keeps `tx_hashes` append-only,
   allows one open proposal per object, and owns `EFFECTIVE` and `SUPERSEDED`.

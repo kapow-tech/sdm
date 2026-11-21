@@ -509,7 +509,8 @@ func TestAsOf(t *testing.T) {
 }
 
 // applyNew proposes, approves and applies one Invoice, returning its version.
-func applyNew(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *registry.Invoice) int32 {
+// Options go to the apply, so a caller can name the date it takes effect from.
+func applyNew(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *registry.Invoice, opts ...sdm.ProposeOption) int32 {
 	t.Helper()
 	v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
 	if err != nil {
@@ -518,7 +519,7 @@ func applyNew(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *
 	if err := repo.SetStatus(ctx, m.InvoiceId, v, sdm.StatusApproved, sdm.Action{}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if err := repo.Apply(ctx, m.InvoiceId, v); err != nil {
+	if err := repo.Apply(ctx, m.InvoiceId, v, opts...); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	return v

@@ -330,7 +330,8 @@ func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field)
 //  1. history row (id, N) must exist and be APPROVED;
 //  2. the object's current version must equal N's base_version — otherwise the
 //     proposal was written against a version that has since been replaced;
-//  3. N becomes EFFECTIVE, from its own effective_from or from today;
+//  3. N becomes EFFECTIVE, from the date the applier set for the transaction
+//     with sdm.WithEffectiveDate, else its own effective_from, else today;
 //  4. the version that was EFFECTIVE becomes SUPERSEDED, with effective_to set
 //     to where N starts, so the periods abut and AsOf has exactly one answer;
 //  5. on the shared table, remark must match history row N and tx_hash must be
@@ -391,7 +392,15 @@ func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
 	w.P("      USING ERRCODE = '", typedErrcodeStale, "';")
 	w.P("  END IF;")
 	w.P("")
-	w.P("  eff_from := COALESCE(h.effective_from, CURRENT_DATE);")
+	w.P("  -- The date the version takes effect from: the applier's own, where it")
+	w.P("  -- set one for this transaction with sdm.WithEffectiveDate; otherwise")
+	w.P("  -- the date the proposal asked for, otherwise today. The applier's wins")
+	w.P("  -- so that replaying a chain writes the dates the events carry rather")
+	w.P("  -- than the day the replay happens to run on.")
+	w.P("  eff_from := COALESCE(")
+	w.P("    NULLIF(current_setting('sdm.effective_date', true), '')::DATE,")
+	w.P("    h.effective_from,")
+	w.P("    CURRENT_DATE);")
 	w.P("")
 	w.P("  PERFORM set_config('sdm.promoting', '1', true);")
 	w.P("  UPDATE ", n.History, " SET status = 'SUPERSEDED', effective_to = eff_from")

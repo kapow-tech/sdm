@@ -794,9 +794,14 @@ func (r *OrganisationRepo) SetStatus(ctx context.Context, orgId string, version 
 // It reports sdm.ErrNotApproved when the version is not APPROVED, and
 // sdm.ErrStale when the Organisation has moved on since the version was proposed
 // — reread it and propose again from where it now is.
-func (r *OrganisationRepo) Apply(ctx context.Context, orgId string, version int32) error {
+//
+// sdm.WithEffectiveDate(d) puts the version into effect from d rather than
+// from the date the proposal asked for or the date this runs on, and closes
+// the version it replaces there.
+func (r *OrganisationRepo) Apply(ctx context.Context, orgId string, version int32, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		return r.applyTx(ctx, tx, orgId, version)
+		return r.applyTx(ctx, tx, orgId, version, o)
 	})
 	if err != nil {
 		return sdmTypedErr(err)
@@ -806,8 +811,17 @@ func (r *OrganisationRepo) Apply(ctx context.Context, orgId string, version int3
 
 // applyTx is the body of Apply, so a caller driving its own transaction —
 // ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
-// One statement for this entity, whatever the version number is.
-func (r *OrganisationRepo) applyTx(ctx context.Context, tx pgx.Tx, orgId string, version int32) error {
+// One statement for this entity, whatever the version number is,
+// plus two where an effective date is given: the setting the apply trigger
+// reads it from, and the one that clears it again so the rest of a
+// transaction the caller is driving does not inherit it.
+func (r *OrganisationRepo) applyTx(ctx context.Context, tx pgx.Tx, orgId string, version int32, o sdm.ProposeOptions) error {
+	if o.EffectiveDate != nil {
+		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
+			return err
+		}
+		defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()
+	}
 	tag, err := tx.Exec(ctx, applyOrganisationSQL, orgId, version)
 	if err != nil {
 		return err
@@ -822,9 +836,10 @@ func (r *OrganisationRepo) applyTx(ctx context.Context, tx pgx.Tx, orgId string,
 // that records a chain step and puts the version into effect as one unit of
 // work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
 // is for a caller that wants to decide after recording, or to apply a version
-// it recorded earlier.
-func (r *OrganisationRepo) ApplyTx(ctx context.Context, tx pgx.Tx, orgId string, version int32) error {
-	if err := r.applyTx(ctx, tx, orgId, version); err != nil {
+// it recorded earlier. It takes the same options as Apply, so a replay can
+// name the date the version takes effect from with sdm.WithEffectiveDate.
+func (r *OrganisationRepo) ApplyTx(ctx context.Context, tx pgx.Tx, orgId string, version int32, opts ...sdm.ProposeOption) error {
+	if err := r.applyTx(ctx, tx, orgId, version, sdm.ApplyProposeOptions(opts)); err != nil {
 		return sdmTypedErr(err)
 	}
 	return nil
@@ -837,7 +852,7 @@ func (r *OrganisationRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, orgId
 	if !o.ApplyIfApproved || status != sdm.StatusApproved {
 		return nil
 	}
-	return r.applyTx(ctx, tx, orgId, version)
+	return r.applyTx(ctx, tx, orgId, version, o)
 }
 
 // DiscardDraft deletes an abandoned draft, and only a draft: it reports
@@ -1024,9 +1039,14 @@ func (r *OrganisationRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *
 // column by column, so a value Postgres stores in its own form (a JSONB
 // document reparsed, a numeric without its leading zeros, a padded char(n))
 // still counts as equal to the value that produced it.
-func (r *OrganisationRepo) ApplyFromChain(ctx context.Context, m *Organisation, actor, actorOrg string, txHash []byte, remark string) (int32, error) {
+//
+// sdm.WithEffectiveDate(d) is the one option that changes what it does: the
+// version takes effect from d rather than from the day the applier caught up,
+// so an organisation replaying the chain lands on the dates the events carry.
+func (r *OrganisationRepo) ApplyFromChain(ctx context.Context, m *Organisation, actor, actorOrg string, txHash []byte, remark string, opts ...sdm.ProposeOption) (int32, error) {
 	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
-	o := sdm.ProposeOptions{ApplyIfApproved: true}
+	o := sdm.ApplyProposeOptions(opts)
+	o.ApplyIfApproved = true
 	if remark != "" {
 		o.Remark = &remark
 	}
@@ -2274,9 +2294,14 @@ func (r *InvoiceRepo) SetStatus(ctx context.Context, invoiceId string, version i
 // It reports sdm.ErrNotApproved when the version is not APPROVED, and
 // sdm.ErrStale when the Invoice has moved on since the version was proposed
 // — reread it and propose again from where it now is.
-func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32) error {
+//
+// sdm.WithEffectiveDate(d) puts the version into effect from d rather than
+// from the date the proposal asked for or the date this runs on, and closes
+// the version it replaces there.
+func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		return r.applyTx(ctx, tx, invoiceId, version)
+		return r.applyTx(ctx, tx, invoiceId, version, o)
 	})
 	if err != nil {
 		return sdmTypedErr(err)
@@ -2286,8 +2311,17 @@ func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32
 
 // applyTx is the body of Apply, so a caller driving its own transaction —
 // ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
-// Two statements for this entity, whatever the version number is.
-func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32) error {
+// Two statements for this entity, whatever the version number is,
+// plus two where an effective date is given: the setting the apply trigger
+// reads it from, and the one that clears it again so the rest of a
+// transaction the caller is driving does not inherit it.
+func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32, o sdm.ProposeOptions) error {
+	if o.EffectiveDate != nil {
+		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
+			return err
+		}
+		defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()
+	}
 	tag, err := tx.Exec(ctx, applyInvoiceSQL, invoiceId, version)
 	if err != nil {
 		return err
@@ -2305,9 +2339,10 @@ func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, 
 // that records a chain step and puts the version into effect as one unit of
 // work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
 // is for a caller that wants to decide after recording, or to apply a version
-// it recorded earlier.
-func (r *InvoiceRepo) ApplyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32) error {
-	if err := r.applyTx(ctx, tx, invoiceId, version); err != nil {
+// it recorded earlier. It takes the same options as Apply, so a replay can
+// name the date the version takes effect from with sdm.WithEffectiveDate.
+func (r *InvoiceRepo) ApplyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32, opts ...sdm.ProposeOption) error {
+	if err := r.applyTx(ctx, tx, invoiceId, version, sdm.ApplyProposeOptions(opts)); err != nil {
 		return sdmTypedErr(err)
 	}
 	return nil
@@ -2320,7 +2355,7 @@ func (r *InvoiceRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, invoiceId 
 	if !o.ApplyIfApproved || status != sdm.StatusApproved {
 		return nil
 	}
-	return r.applyTx(ctx, tx, invoiceId, version)
+	return r.applyTx(ctx, tx, invoiceId, version, o)
 }
 
 // DiscardDraft deletes an abandoned draft, and only a draft: it reports
@@ -2557,9 +2592,14 @@ func (r *InvoiceRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *Invoi
 // invoices_private row and is never written from m, so a change made
 // elsewhere cannot blank the private values of the organisation that holds
 // them — and an organisation that holds none keeps none.
-func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, actorOrg string, txHash []byte, remark string) (int32, error) {
+//
+// sdm.WithEffectiveDate(d) is the one option that changes what it does: the
+// version takes effect from d rather than from the day the applier caught up,
+// so an organisation replaying the chain lands on the dates the events carry.
+func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, actorOrg string, txHash []byte, remark string, opts ...sdm.ProposeOption) (int32, error) {
 	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
-	o := sdm.ProposeOptions{ApplyIfApproved: true}
+	o := sdm.ApplyProposeOptions(opts)
+	o.ApplyIfApproved = true
 	if remark != "" {
 		o.Remark = &remark
 	}
@@ -3522,9 +3562,14 @@ func (r *ReminderRepo) SetStatus(ctx context.Context, reminderId string, version
 // It reports sdm.ErrNotApproved when the version is not APPROVED, and
 // sdm.ErrStale when the Reminder has moved on since the version was proposed
 // — reread it and propose again from where it now is.
-func (r *ReminderRepo) Apply(ctx context.Context, reminderId string, version int32) error {
+//
+// sdm.WithEffectiveDate(d) puts the version into effect from d rather than
+// from the date the proposal asked for or the date this runs on, and closes
+// the version it replaces there.
+func (r *ReminderRepo) Apply(ctx context.Context, reminderId string, version int32, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		return r.applyTx(ctx, tx, reminderId, version)
+		return r.applyTx(ctx, tx, reminderId, version, o)
 	})
 	if err != nil {
 		return sdmTypedErr(err)
@@ -3534,8 +3579,17 @@ func (r *ReminderRepo) Apply(ctx context.Context, reminderId string, version int
 
 // applyTx is the body of Apply, so a caller driving its own transaction —
 // ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
-// One statement for this entity, whatever the version number is.
-func (r *ReminderRepo) applyTx(ctx context.Context, tx pgx.Tx, reminderId string, version int32) error {
+// One statement for this entity, whatever the version number is,
+// plus two where an effective date is given: the setting the apply trigger
+// reads it from, and the one that clears it again so the rest of a
+// transaction the caller is driving does not inherit it.
+func (r *ReminderRepo) applyTx(ctx context.Context, tx pgx.Tx, reminderId string, version int32, o sdm.ProposeOptions) error {
+	if o.EffectiveDate != nil {
+		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
+			return err
+		}
+		defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()
+	}
 	tag, err := tx.Exec(ctx, applyReminderSQL, reminderId, version)
 	if err != nil {
 		return err
@@ -3550,9 +3604,10 @@ func (r *ReminderRepo) applyTx(ctx context.Context, tx pgx.Tx, reminderId string
 // that records a chain step and puts the version into effect as one unit of
 // work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
 // is for a caller that wants to decide after recording, or to apply a version
-// it recorded earlier.
-func (r *ReminderRepo) ApplyTx(ctx context.Context, tx pgx.Tx, reminderId string, version int32) error {
-	if err := r.applyTx(ctx, tx, reminderId, version); err != nil {
+// it recorded earlier. It takes the same options as Apply, so a replay can
+// name the date the version takes effect from with sdm.WithEffectiveDate.
+func (r *ReminderRepo) ApplyTx(ctx context.Context, tx pgx.Tx, reminderId string, version int32, opts ...sdm.ProposeOption) error {
+	if err := r.applyTx(ctx, tx, reminderId, version, sdm.ApplyProposeOptions(opts)); err != nil {
 		return sdmTypedErr(err)
 	}
 	return nil
@@ -3565,7 +3620,7 @@ func (r *ReminderRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, reminderI
 	if !o.ApplyIfApproved || status != sdm.StatusApproved {
 		return nil
 	}
-	return r.applyTx(ctx, tx, reminderId, version)
+	return r.applyTx(ctx, tx, reminderId, version, o)
 }
 
 // DiscardDraft deletes an abandoned draft, and only a draft: it reports
@@ -3756,9 +3811,14 @@ func (r *ReminderRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *Remi
 // column by column, so a value Postgres stores in its own form (a JSONB
 // document reparsed, a numeric without its leading zeros, a padded char(n))
 // still counts as equal to the value that produced it.
-func (r *ReminderRepo) ApplyFromChain(ctx context.Context, m *Reminder, actor, actorOrg string, txHash []byte, remark string) (int32, error) {
+//
+// sdm.WithEffectiveDate(d) is the one option that changes what it does: the
+// version takes effect from d rather than from the day the applier caught up,
+// so an organisation replaying the chain lands on the dates the events carry.
+func (r *ReminderRepo) ApplyFromChain(ctx context.Context, m *Reminder, actor, actorOrg string, txHash []byte, remark string, opts ...sdm.ProposeOption) (int32, error) {
 	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
-	o := sdm.ProposeOptions{ApplyIfApproved: true}
+	o := sdm.ApplyProposeOptions(opts)
+	o.ApplyIfApproved = true
 	if remark != "" {
 		o.Remark = &remark
 	}

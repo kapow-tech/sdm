@@ -47,6 +47,21 @@ func sdmTypedTx(ctx context.Context, db SdmDB, fn func(pgx.Tx) error) error {
 	return tx.Commit(ctx)
 }
 
+// sdmTypedEffectiveDate installs the date sdm.WithEffectiveDate asked for as a
+// transaction-local setting, where the apply trigger reads it; a nil d clears
+// it again. The date travels this way rather than as a parameter because the
+// trigger, not the statement, decides the periods: the statement writes a
+// current row, and the trigger it fires is what marks the version EFFECTIVE
+// and closes the one it supersedes.
+func sdmTypedEffectiveDate(ctx context.Context, tx pgx.Tx, d *time.Time) error {
+	v := ""
+	if d != nil {
+		v = d.UTC().Format("2006-01-02")
+	}
+	_, err := tx.Exec(ctx, `SELECT set_config('sdm.effective_date', $1, true)`, v)
+	return err
+}
+
 // The SQLSTATEs the generated triggers raise. They are sdm's own, in a class
 // Postgres leaves to applications, so each condition arrives as itself rather
 // than as a message to match on.

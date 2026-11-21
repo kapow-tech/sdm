@@ -86,6 +86,18 @@ refusing to be shortened or reordered while accepting an append,
 `DiscardDraft` giving a version number back and refusing anything that is not
 a draft, and a rejection leaving nothing in effect while keeping its number.
 
+**`effective_date_test.go`** — the date a version takes effect from, when the
+applier names it. One applied with `sdm.WithEffectiveDate` on a date that is in
+the future on any day the test runs: the period starts there, `AsOf` changes
+version there, and `AsOf` on today answers that nothing is in effect yet
+although both versions are applied and current. The date overrides what the
+proposal asked for with `WithEffectiveFrom`, because it is the applier's
+decision rather than the proposer's. Then the reason it is the caller's to
+give: two versions applied from chain events, each naming its date, are
+recorded; the Invoice is deleted outright — every row, both current tables and
+the history — and the same two events are replayed, which has to produce the
+same two periods. It cannot, if an apply writes the day it runs on.
+
 **`read_test.go`** — the read surface and the constraints. The three entity
 kinds and what distinguishes them, a field-by-field round trip proving each
 type recovers the value it was given, `List` narrowed on a column of either

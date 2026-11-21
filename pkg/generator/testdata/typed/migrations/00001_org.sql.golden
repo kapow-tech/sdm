@@ -143,7 +143,15 @@ BEGIN
       USING ERRCODE = 'SD002';
   END IF;
 
-  eff_from := COALESCE(h.effective_from, CURRENT_DATE);
+  -- The date the version takes effect from: the applier's own, where it
+  -- set one for this transaction with sdm.WithEffectiveDate; otherwise
+  -- the date the proposal asked for, otherwise today. The applier's wins
+  -- so that replaying a chain writes the dates the events carry rather
+  -- than the day the replay happens to run on.
+  eff_from := COALESCE(
+    NULLIF(current_setting('sdm.effective_date', true), '')::DATE,
+    h.effective_from,
+    CURRENT_DATE);
 
   PERFORM set_config('sdm.promoting', '1', true);
   UPDATE organisations_history SET status = 'SUPERSEDED', effective_to = eff_from
