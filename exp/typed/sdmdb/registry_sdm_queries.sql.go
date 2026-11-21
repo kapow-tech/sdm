@@ -11,11 +11,131 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const advanceInvoiceChainVersion = `-- name: AdvanceInvoiceChainVersion :execrows
+UPDATE invoices_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE invoice_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+`
+
+type AdvanceInvoiceChainVersionParams struct {
+	InvoiceID string `json:"invoice_id"`
+	Version   int32  `json:"version"`
+	Status    string `json:"status"`
+	Column4   []byte `json:"column_4"`
+	Column5   []byte `json:"column_5"`
+}
+
+// Records one chain step on a version this organisation already holds: the
+// status it has reached, the transaction appended to its trail and the
+// decision appended to its actions. The snapshot is not touched — whoever
+// proposed the version is who holds its values, and invoices_history_guard
+// would refuse a change to them past DRAFT anyway.
+//
+// The WHERE narrows to the open statuses, so a step can never reopen a
+// version that was rejected or one the database has already applied.
+func (q *Queries) AdvanceInvoiceChainVersion(ctx context.Context, arg AdvanceInvoiceChainVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, advanceInvoiceChainVersion,
+		arg.InvoiceID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const advanceOrganisationChainVersion = `-- name: AdvanceOrganisationChainVersion :execrows
+UPDATE organisations_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE org_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+`
+
+type AdvanceOrganisationChainVersionParams struct {
+	OrgID   string `json:"org_id"`
+	Version int32  `json:"version"`
+	Status  string `json:"status"`
+	Column4 []byte `json:"column_4"`
+	Column5 []byte `json:"column_5"`
+}
+
+// Records one chain step on a version this organisation already holds: the
+// status it has reached, the transaction appended to its trail and the
+// decision appended to its actions. The snapshot is not touched — whoever
+// proposed the version is who holds its values, and organisations_history_guard
+// would refuse a change to them past DRAFT anyway.
+//
+// The WHERE narrows to the open statuses, so a step can never reopen a
+// version that was rejected or one the database has already applied.
+func (q *Queries) AdvanceOrganisationChainVersion(ctx context.Context, arg AdvanceOrganisationChainVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, advanceOrganisationChainVersion,
+		arg.OrgID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const advanceReminderChainVersion = `-- name: AdvanceReminderChainVersion :execrows
+UPDATE reminders_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE reminder_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+`
+
+type AdvanceReminderChainVersionParams struct {
+	ReminderID string `json:"reminder_id"`
+	Version    int32  `json:"version"`
+	Status     string `json:"status"`
+	Column4    []byte `json:"column_4"`
+	Column5    []byte `json:"column_5"`
+}
+
+// Records one chain step on a version this organisation already holds: the
+// status it has reached, the transaction appended to its trail and the
+// decision appended to its actions. The snapshot is not touched — whoever
+// proposed the version is who holds its values, and reminders_history_guard
+// would refuse a change to them past DRAFT anyway.
+//
+// The WHERE narrows to the open statuses, so a step can never reopen a
+// version that was rejected or one the database has already applied.
+func (q *Queries) AdvanceReminderChainVersion(ctx context.Context, arg AdvanceReminderChainVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, advanceReminderChainVersion,
+		arg.ReminderID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const applyInvoice = `-- name: ApplyInvoice :execrows
 INSERT INTO invoices (
   invoice_id, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, version, tx_hash, remark
 )
-SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hash, h.remark
+SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
     ON CONFLICT (invoice_id) DO UPDATE SET
@@ -63,6 +183,7 @@ INSERT INTO invoices_private (
 SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND (h.seller_gst IS NOT NULL OR h.buyer_name IS NOT NULL)
     ON CONFLICT (invoice_id) DO UPDATE SET
        seller_gst = EXCLUDED.seller_gst,
        buyer_name = EXCLUDED.buyer_name,
@@ -79,6 +200,11 @@ type ApplyInvoicePrivateParams struct {
 // current row holds exactly what was approved; invoices_apply_version then
 // checks that the version may take effect and marks it EFFECTIVE, retiring
 // the one it replaces. Affects no rows when that version does not exist.
+//
+// It also affects no rows when the version's private columns are all NULL:
+// this organisation does not hold the private data for it, which is the
+// normal case for a change another organisation proposed. The shared row is
+// written either way, and that is what puts the version into effect.
 func (q *Queries) ApplyInvoicePrivate(ctx context.Context, arg ApplyInvoicePrivateParams) (int64, error) {
 	result, err := q.db.Exec(ctx, applyInvoicePrivate, arg.InvoiceID, arg.Version)
 	if err != nil {
@@ -91,7 +217,7 @@ const applyOrganisation = `-- name: ApplyOrganisation :execrows
 INSERT INTO organisations (
   org_id, name, country, active, version, tx_hash, remark
 )
-SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hash, h.remark
+SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM organisations_history h
  WHERE h.org_id = $1 AND h.version = $2
     ON CONFLICT (org_id) DO UPDATE SET
@@ -125,7 +251,7 @@ const applyReminder = `-- name: ApplyReminder :execrows
 INSERT INTO reminders (
   reminder_id, invoice_id, body, priority, due_at, payload, version, tx_hash, remark
 )
-SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hash, h.remark
+SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2
     ON CONFLICT (reminder_id) DO UPDATE SET
@@ -198,6 +324,81 @@ func (q *Queries) CountReminders(ctx context.Context) (int64, error) {
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const discardInvoiceDraft = `-- name: DiscardInvoiceDraft :execrows
+DELETE FROM invoices_history
+ WHERE invoice_id = $1
+   AND version = $2
+   AND status = 'DRAFT'
+`
+
+type DiscardInvoiceDraftParams struct {
+	InvoiceID string `json:"invoice_id"`
+	Version   int32  `json:"version"`
+}
+
+// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+// should not hold the version number it was given — the next proposal takes
+// it instead, so the numbers this organisation allocates stay the ones the
+// chain will carry. Every other version is kept: a proposal that was
+// submitted, even one that was rejected, is part of the record.
+func (q *Queries) DiscardInvoiceDraft(ctx context.Context, arg DiscardInvoiceDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, discardInvoiceDraft, arg.InvoiceID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const discardOrganisationDraft = `-- name: DiscardOrganisationDraft :execrows
+DELETE FROM organisations_history
+ WHERE org_id = $1
+   AND version = $2
+   AND status = 'DRAFT'
+`
+
+type DiscardOrganisationDraftParams struct {
+	OrgID   string `json:"org_id"`
+	Version int32  `json:"version"`
+}
+
+// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+// should not hold the version number it was given — the next proposal takes
+// it instead, so the numbers this organisation allocates stay the ones the
+// chain will carry. Every other version is kept: a proposal that was
+// submitted, even one that was rejected, is part of the record.
+func (q *Queries) DiscardOrganisationDraft(ctx context.Context, arg DiscardOrganisationDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, discardOrganisationDraft, arg.OrgID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const discardReminderDraft = `-- name: DiscardReminderDraft :execrows
+DELETE FROM reminders_history
+ WHERE reminder_id = $1
+   AND version = $2
+   AND status = 'DRAFT'
+`
+
+type DiscardReminderDraftParams struct {
+	ReminderID string `json:"reminder_id"`
+	Version    int32  `json:"version"`
+}
+
+// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+// should not hold the version number it was given — the next proposal takes
+// it instead, so the numbers this organisation allocates stay the ones the
+// chain will carry. Every other version is kept: a proposal that was
+// submitted, even one that was rejected, is part of the record.
+func (q *Queries) DiscardReminderDraft(ctx context.Context, arg DiscardReminderDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, discardReminderDraft, arg.ReminderID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getInvoice = `-- name: GetInvoice :one
@@ -308,7 +509,7 @@ SELECT h.invoice_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -332,8 +533,8 @@ type GetInvoiceAsOfRow struct {
 	InvoiceID     string             `json:"invoice_id"`
 	Version       int32              `json:"version"`
 	BaseVersion   pgtype.Int4        `json:"base_version"`
-	SellerGst     string             `json:"seller_gst"`
-	BuyerName     string             `json:"buyer_name"`
+	SellerGst     pgtype.Text        `json:"seller_gst"`
+	BuyerName     pgtype.Text        `json:"buyer_name"`
 	OrgID         string             `json:"org_id"`
 	Amount        string             `json:"amount"`
 	Currency      string             `json:"currency"`
@@ -352,7 +553,7 @@ type GetInvoiceAsOfRow struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
@@ -391,7 +592,7 @@ func (q *Queries) GetInvoiceAsOf(ctx context.Context, arg GetInvoiceAsOfParams) 
 		&i.EffectiveFrom,
 		&i.EffectiveTo,
 		&i.Source,
-		&i.TxHash,
+		&i.TxHashes,
 		&i.ProposedBy,
 		&i.ProposedByOrg,
 		&i.ProposedAt,
@@ -399,6 +600,21 @@ func (q *Queries) GetInvoiceAsOf(ctx context.Context, arg GetInvoiceAsOfParams) 
 		&i.Remark,
 	)
 	return i, err
+}
+
+const getInvoiceCurrentVersion = `-- name: GetInvoiceCurrentVersion :one
+SELECT version FROM invoices
+ WHERE invoice_id = $1
+`
+
+// Which version of one Invoice is in effect, and nothing else. The
+// chain path asks this to check an event's base_version against the version
+// it would replace. No row means the object has no version in effect yet.
+func (q *Queries) GetInvoiceCurrentVersion(ctx context.Context, invoiceID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getInvoiceCurrentVersion, invoiceID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
 }
 
 const getInvoiceVersion = `-- name: GetInvoiceVersion :one
@@ -425,7 +641,7 @@ SELECT h.invoice_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -444,8 +660,8 @@ type GetInvoiceVersionRow struct {
 	InvoiceID     string             `json:"invoice_id"`
 	Version       int32              `json:"version"`
 	BaseVersion   pgtype.Int4        `json:"base_version"`
-	SellerGst     string             `json:"seller_gst"`
-	BuyerName     string             `json:"buyer_name"`
+	SellerGst     pgtype.Text        `json:"seller_gst"`
+	BuyerName     pgtype.Text        `json:"buyer_name"`
 	OrgID         string             `json:"org_id"`
 	Amount        string             `json:"amount"`
 	Currency      string             `json:"currency"`
@@ -464,7 +680,7 @@ type GetInvoiceVersionRow struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
@@ -500,7 +716,7 @@ func (q *Queries) GetInvoiceVersion(ctx context.Context, arg GetInvoiceVersionPa
 		&i.EffectiveFrom,
 		&i.EffectiveTo,
 		&i.Source,
-		&i.TxHash,
+		&i.TxHashes,
 		&i.ProposedBy,
 		&i.ProposedByOrg,
 		&i.ProposedAt,
@@ -554,7 +770,7 @@ SELECT s.invoice_id,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -611,7 +827,7 @@ type GetInvoiceWithOpenRow struct {
 	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
 	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
-	OpenTxHash        []byte             `json:"open_tx_hash"`
+	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
 	OpenProposedByOrg pgtype.Text        `json:"open_proposed_by_org"`
 	OpenProposedAt    pgtype.Timestamptz `json:"open_proposed_at"`
@@ -671,7 +887,7 @@ func (q *Queries) GetInvoiceWithOpen(ctx context.Context, dollar_1 string) (GetI
 		&i.OpenEffectiveFrom,
 		&i.OpenEffectiveTo,
 		&i.OpenSource,
-		&i.OpenTxHash,
+		&i.OpenTxHashes,
 		&i.OpenProposedBy,
 		&i.OpenProposedByOrg,
 		&i.OpenProposedAt,
@@ -749,7 +965,7 @@ SELECT h.org_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -780,7 +996,7 @@ type GetOrganisationAsOfRow struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
@@ -806,7 +1022,7 @@ func (q *Queries) GetOrganisationAsOf(ctx context.Context, arg GetOrganisationAs
 		&i.EffectiveFrom,
 		&i.EffectiveTo,
 		&i.Source,
-		&i.TxHash,
+		&i.TxHashes,
 		&i.ProposedBy,
 		&i.ProposedByOrg,
 		&i.ProposedAt,
@@ -814,6 +1030,21 @@ func (q *Queries) GetOrganisationAsOf(ctx context.Context, arg GetOrganisationAs
 		&i.Remark,
 	)
 	return i, err
+}
+
+const getOrganisationCurrentVersion = `-- name: GetOrganisationCurrentVersion :one
+SELECT version FROM organisations
+ WHERE org_id = $1
+`
+
+// Which version of one Organisation is in effect, and nothing else. The
+// chain path asks this to check an event's base_version against the version
+// it would replace. No row means the object has no version in effect yet.
+func (q *Queries) GetOrganisationCurrentVersion(ctx context.Context, orgID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getOrganisationCurrentVersion, orgID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
 }
 
 const getOrganisationVersion = `-- name: GetOrganisationVersion :one
@@ -827,7 +1058,7 @@ SELECT h.org_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -853,7 +1084,7 @@ type GetOrganisationVersionRow struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
@@ -876,7 +1107,7 @@ func (q *Queries) GetOrganisationVersion(ctx context.Context, arg GetOrganisatio
 		&i.EffectiveFrom,
 		&i.EffectiveTo,
 		&i.Source,
-		&i.TxHash,
+		&i.TxHashes,
 		&i.ProposedBy,
 		&i.ProposedByOrg,
 		&i.ProposedAt,
@@ -904,7 +1135,7 @@ SELECT s.org_id,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -934,7 +1165,7 @@ type GetOrganisationWithOpenRow struct {
 	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
 	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
-	OpenTxHash        []byte             `json:"open_tx_hash"`
+	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
 	OpenProposedByOrg pgtype.Text        `json:"open_proposed_by_org"`
 	OpenProposedAt    pgtype.Timestamptz `json:"open_proposed_at"`
@@ -968,7 +1199,7 @@ func (q *Queries) GetOrganisationWithOpen(ctx context.Context, dollar_1 string) 
 		&i.OpenEffectiveFrom,
 		&i.OpenEffectiveTo,
 		&i.OpenSource,
-		&i.OpenTxHash,
+		&i.OpenTxHashes,
 		&i.OpenProposedBy,
 		&i.OpenProposedByOrg,
 		&i.OpenProposedAt,
@@ -1029,7 +1260,7 @@ SELECT h.reminder_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -1049,13 +1280,34 @@ type GetReminderAsOfParams struct {
 	EffectiveFrom pgtype.Date `json:"effective_from"`
 }
 
+type GetReminderAsOfRow struct {
+	ReminderID    string             `json:"reminder_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	InvoiceID     string             `json:"invoice_id"`
+	Body          string             `json:"body"`
+	Priority      pgtype.Int4        `json:"priority"`
+	DueAt         pgtype.Timestamptz `json:"due_at"`
+	Payload       []byte             `json:"payload"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
 // The version of one Reminder that was in effect on a given date.
 // Only applied versions have a period, so drafts and rejected proposals are
 // not candidates. The periods abut and do not overlap, so a date before the
 // first version returns nothing and any later date returns exactly one row.
-func (q *Queries) GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams) (RemindersHistory, error) {
+func (q *Queries) GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams) (GetReminderAsOfRow, error) {
 	row := q.db.QueryRow(ctx, getReminderAsOf, arg.ReminderID, arg.EffectiveFrom)
-	var i RemindersHistory
+	var i GetReminderAsOfRow
 	err := row.Scan(
 		&i.ReminderID,
 		&i.Version,
@@ -1069,7 +1321,7 @@ func (q *Queries) GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams
 		&i.EffectiveFrom,
 		&i.EffectiveTo,
 		&i.Source,
-		&i.TxHash,
+		&i.TxHashes,
 		&i.ProposedBy,
 		&i.ProposedByOrg,
 		&i.ProposedAt,
@@ -1077,6 +1329,21 @@ func (q *Queries) GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams
 		&i.Remark,
 	)
 	return i, err
+}
+
+const getReminderCurrentVersion = `-- name: GetReminderCurrentVersion :one
+SELECT version FROM reminders
+ WHERE reminder_id = $1
+`
+
+// Which version of one Reminder is in effect, and nothing else. The
+// chain path asks this to check an event's base_version against the version
+// it would replace. No row means the object has no version in effect yet.
+func (q *Queries) GetReminderCurrentVersion(ctx context.Context, reminderID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getReminderCurrentVersion, reminderID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
 }
 
 const getReminderVersion = `-- name: GetReminderVersion :one
@@ -1092,7 +1359,7 @@ SELECT h.reminder_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -1107,10 +1374,31 @@ type GetReminderVersionParams struct {
 	Version    int32  `json:"version"`
 }
 
+type GetReminderVersionRow struct {
+	ReminderID    string             `json:"reminder_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	InvoiceID     string             `json:"invoice_id"`
+	Body          string             `json:"body"`
+	Priority      pgtype.Int4        `json:"priority"`
+	DueAt         pgtype.Timestamptz `json:"due_at"`
+	Payload       []byte             `json:"payload"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
 // One named version of one Reminder, whatever its status.
-func (q *Queries) GetReminderVersion(ctx context.Context, arg GetReminderVersionParams) (RemindersHistory, error) {
+func (q *Queries) GetReminderVersion(ctx context.Context, arg GetReminderVersionParams) (GetReminderVersionRow, error) {
 	row := q.db.QueryRow(ctx, getReminderVersion, arg.ReminderID, arg.Version)
-	var i RemindersHistory
+	var i GetReminderVersionRow
 	err := row.Scan(
 		&i.ReminderID,
 		&i.Version,
@@ -1124,7 +1412,7 @@ func (q *Queries) GetReminderVersion(ctx context.Context, arg GetReminderVersion
 		&i.EffectiveFrom,
 		&i.EffectiveTo,
 		&i.Source,
-		&i.TxHash,
+		&i.TxHashes,
 		&i.ProposedBy,
 		&i.ProposedByOrg,
 		&i.ProposedAt,
@@ -1156,7 +1444,7 @@ SELECT s.reminder_id,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -1190,7 +1478,7 @@ type GetReminderWithOpenRow struct {
 	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
 	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
-	OpenTxHash        []byte             `json:"open_tx_hash"`
+	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
 	OpenProposedByOrg pgtype.Text        `json:"open_proposed_by_org"`
 	OpenProposedAt    pgtype.Timestamptz `json:"open_proposed_at"`
@@ -1228,7 +1516,7 @@ func (q *Queries) GetReminderWithOpen(ctx context.Context, dollar_1 string) (Get
 		&i.OpenEffectiveFrom,
 		&i.OpenEffectiveTo,
 		&i.OpenSource,
-		&i.OpenTxHash,
+		&i.OpenTxHashes,
 		&i.OpenProposedBy,
 		&i.OpenProposedByOrg,
 		&i.OpenProposedAt,
@@ -1240,9 +1528,9 @@ func (q *Queries) GetReminderWithOpen(ctx context.Context, dollar_1 string) (Get
 
 const insertInvoiceVersion = `-- name: InsertInvoiceVersion :one
 INSERT INTO invoices_history (
-  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5, $6, $7::text::numeric(78,0), $8::text::char(3), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, NOW()
+  $1, $2, $3, $4, $5, $6, $7::text::numeric(78,0), $8::text::char(3), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, 'USER', '{}', NOW()
 )
 RETURNING version
 `
@@ -1251,8 +1539,8 @@ type InsertInvoiceVersionParams struct {
 	InvoiceID     string             `json:"invoice_id"`
 	Version       int32              `json:"version"`
 	BaseVersion   pgtype.Int4        `json:"base_version"`
-	SellerGst     string             `json:"seller_gst"`
-	BuyerName     string             `json:"buyer_name"`
+	SellerGst     pgtype.Text        `json:"seller_gst"`
+	BuyerName     pgtype.Text        `json:"buyer_name"`
 	OrgID         string             `json:"org_id"`
 	Column7       string             `json:"column_7"`
 	Column8       string             `json:"column_8"`
@@ -1269,17 +1557,16 @@ type InsertInvoiceVersionParams struct {
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	Remark        pgtype.Text        `json:"remark"`
 }
 
-// Writes one version of an Invoice into the history table: the
-// full typed snapshot plus who proposed it and what it was based on. The
-// status arrives as a parameter, and invoices_history_guard rejects the two
-// values only the database may assign. actions starts empty and SetStatus
+// Writes a proposal of this organisation's own into the history table: the
+// full typed snapshot of both tiers, plus who proposed it and what it
+// was based on. The status arrives as a parameter, and invoices_history_guard
+// rejects the two values only the database may assign. actions starts empty
+// and SetStatus appends to it; tx_hashes starts empty and the chain path
 // appends to it.
 func (q *Queries) InsertInvoiceVersion(ctx context.Context, arg InsertInvoiceVersionParams) (int32, error) {
 	row := q.db.QueryRow(ctx, insertInvoiceVersion,
@@ -1304,8 +1591,6 @@ func (q *Queries) InsertInvoiceVersion(ctx context.Context, arg InsertInvoiceVer
 		arg.Metadata,
 		arg.Status,
 		arg.EffectiveFrom,
-		arg.Source,
-		arg.TxHash,
 		arg.ProposedBy,
 		arg.ProposedByOrg,
 		arg.Remark,
@@ -1317,9 +1602,9 @@ func (q *Queries) InsertInvoiceVersion(ctx context.Context, arg InsertInvoiceVer
 
 const insertOrganisationVersion = `-- name: InsertOrganisationVersion :one
 INSERT INTO organisations_history (
-  org_id, version, base_version, name, country, active, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  org_id, version, base_version, name, country, active, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5::text::char(2), $6, $7, $8, $9, $10, $11, $12, $13, NOW()
+  $1, $2, $3, $4, $5::text::char(2), $6, $7, $8, $9, $10, $11, 'USER', '{}', NOW()
 )
 RETURNING version
 `
@@ -1333,17 +1618,16 @@ type InsertOrganisationVersionParams struct {
 	Active        bool        `json:"active"`
 	Status        string      `json:"status"`
 	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Source        pgtype.Text `json:"source"`
-	TxHash        []byte      `json:"tx_hash"`
 	ProposedBy    pgtype.Text `json:"proposed_by"`
 	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
 	Remark        pgtype.Text `json:"remark"`
 }
 
-// Writes one version of an Organisation into the history table: the
-// full typed snapshot plus who proposed it and what it was based on. The
-// status arrives as a parameter, and organisations_history_guard rejects the two
-// values only the database may assign. actions starts empty and SetStatus
+// Writes a proposal of this organisation's own into the history table: the
+// full typed snapshot, plus who proposed it and what it
+// was based on. The status arrives as a parameter, and organisations_history_guard
+// rejects the two values only the database may assign. actions starts empty
+// and SetStatus appends to it; tx_hashes starts empty and the chain path
 // appends to it.
 func (q *Queries) InsertOrganisationVersion(ctx context.Context, arg InsertOrganisationVersionParams) (int32, error) {
 	row := q.db.QueryRow(ctx, insertOrganisationVersion,
@@ -1355,8 +1639,6 @@ func (q *Queries) InsertOrganisationVersion(ctx context.Context, arg InsertOrgan
 		arg.Active,
 		arg.Status,
 		arg.EffectiveFrom,
-		arg.Source,
-		arg.TxHash,
 		arg.ProposedBy,
 		arg.ProposedByOrg,
 		arg.Remark,
@@ -1368,9 +1650,9 @@ func (q *Queries) InsertOrganisationVersion(ctx context.Context, arg InsertOrgan
 
 const insertReminderVersion = `-- name: InsertReminderVersion :one
 INSERT INTO reminders_history (
-  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW()
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'USER', '{}', NOW()
 )
 RETURNING version
 `
@@ -1386,17 +1668,16 @@ type InsertReminderVersionParams struct {
 	Payload       []byte             `json:"payload"`
 	Status        string             `json:"status"`
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	Remark        pgtype.Text        `json:"remark"`
 }
 
-// Writes one version of a Reminder into the history table: the
-// full typed snapshot plus who proposed it and what it was based on. The
-// status arrives as a parameter, and reminders_history_guard rejects the two
-// values only the database may assign. actions starts empty and SetStatus
+// Writes a proposal of this organisation's own into the history table: the
+// full typed snapshot, plus who proposed it and what it
+// was based on. The status arrives as a parameter, and reminders_history_guard
+// rejects the two values only the database may assign. actions starts empty
+// and SetStatus appends to it; tx_hashes starts empty and the chain path
 // appends to it.
 func (q *Queries) InsertReminderVersion(ctx context.Context, arg InsertReminderVersionParams) (int32, error) {
 	row := q.db.QueryRow(ctx, insertReminderVersion,
@@ -1410,8 +1691,6 @@ func (q *Queries) InsertReminderVersion(ctx context.Context, arg InsertReminderV
 		arg.Payload,
 		arg.Status,
 		arg.EffectiveFrom,
-		arg.Source,
-		arg.TxHash,
 		arg.ProposedBy,
 		arg.ProposedByOrg,
 		arg.Remark,
@@ -1445,7 +1724,7 @@ SELECT h.invoice_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -1460,8 +1739,8 @@ type ListInvoiceHistoryRow struct {
 	InvoiceID     string             `json:"invoice_id"`
 	Version       int32              `json:"version"`
 	BaseVersion   pgtype.Int4        `json:"base_version"`
-	SellerGst     string             `json:"seller_gst"`
-	BuyerName     string             `json:"buyer_name"`
+	SellerGst     pgtype.Text        `json:"seller_gst"`
+	BuyerName     pgtype.Text        `json:"buyer_name"`
 	OrgID         string             `json:"org_id"`
 	Amount        string             `json:"amount"`
 	Currency      string             `json:"currency"`
@@ -1480,7 +1759,7 @@ type ListInvoiceHistoryRow struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
@@ -1524,7 +1803,7 @@ func (q *Queries) ListInvoiceHistory(ctx context.Context, invoiceID string) ([]L
 			&i.EffectiveFrom,
 			&i.EffectiveTo,
 			&i.Source,
-			&i.TxHash,
+			&i.TxHashes,
 			&i.ProposedBy,
 			&i.ProposedByOrg,
 			&i.ProposedAt,
@@ -1652,7 +1931,7 @@ SELECT h.org_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -1674,7 +1953,7 @@ type ListOrganisationHistoryRow struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
@@ -1705,7 +1984,7 @@ func (q *Queries) ListOrganisationHistory(ctx context.Context, orgID string) ([]
 			&i.EffectiveFrom,
 			&i.EffectiveTo,
 			&i.Source,
-			&i.TxHash,
+			&i.TxHashes,
 			&i.ProposedBy,
 			&i.ProposedByOrg,
 			&i.ProposedAt,
@@ -1795,7 +2074,7 @@ SELECT h.reminder_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -1806,18 +2085,39 @@ SELECT h.reminder_id,
  ORDER BY h.version
 `
 
+type ListReminderHistoryRow struct {
+	ReminderID    string             `json:"reminder_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	InvoiceID     string             `json:"invoice_id"`
+	Body          string             `json:"body"`
+	Priority      pgtype.Int4        `json:"priority"`
+	DueAt         pgtype.Timestamptz `json:"due_at"`
+	Payload       []byte             `json:"payload"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
 // Every version of one Reminder, oldest first: the proposals that
 // were rejected and the drafts that were abandoned as well as the ones that
 // took effect. Nothing is ever deleted from this table.
-func (q *Queries) ListReminderHistory(ctx context.Context, reminderID string) ([]RemindersHistory, error) {
+func (q *Queries) ListReminderHistory(ctx context.Context, reminderID string) ([]ListReminderHistoryRow, error) {
 	rows, err := q.db.Query(ctx, listReminderHistory, reminderID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []RemindersHistory{}
+	items := []ListReminderHistoryRow{}
 	for rows.Next() {
-		var i RemindersHistory
+		var i ListReminderHistoryRow
 		if err := rows.Scan(
 			&i.ReminderID,
 			&i.Version,
@@ -1831,7 +2131,7 @@ func (q *Queries) ListReminderHistory(ctx context.Context, reminderID string) ([
 			&i.EffectiveFrom,
 			&i.EffectiveTo,
 			&i.Source,
-			&i.TxHash,
+			&i.TxHashes,
 			&i.ProposedBy,
 			&i.ProposedByOrg,
 			&i.ProposedAt,
@@ -1967,34 +2267,29 @@ func (q *Queries) LockReminderVersions(ctx context.Context, reminderID string) (
 
 const matchInvoiceCurrent = `-- name: MatchInvoiceCurrent :one
 SELECT s.version,
-       (p.seller_gst IS NOT DISTINCT FROM $2
-        AND p.buyer_name IS NOT DISTINCT FROM $3
-        AND s.org_id IS NOT DISTINCT FROM $4
-        AND s.amount IS NOT DISTINCT FROM $5::text::numeric(78,0)
-        AND s.currency IS NOT DISTINCT FROM $6::text::char(3)
-        AND s.line_count IS NOT DISTINCT FROM $7
-        AND s.note IS NOT DISTINCT FROM $8
-        AND s.disputed IS NOT DISTINCT FROM $9
-        AND s.doc_hash IS NOT DISTINCT FROM $10
-        AND s.issued_at IS NOT DISTINCT FROM $11
-        AND s.settled_at IS NOT DISTINCT FROM $12
-        AND s.tags IS NOT DISTINCT FROM $13
-        AND s.kind IS NOT DISTINCT FROM $14
-        AND s.total IS NOT DISTINCT FROM $15
-        AND s.lines IS NOT DISTINCT FROM $16
-        AND s.metadata IS NOT DISTINCT FROM $17) AS matches
+       (s.org_id IS NOT DISTINCT FROM $2
+        AND s.amount IS NOT DISTINCT FROM $3::text::numeric(78,0)
+        AND s.currency IS NOT DISTINCT FROM $4::text::char(3)
+        AND s.line_count IS NOT DISTINCT FROM $5
+        AND s.note IS NOT DISTINCT FROM $6
+        AND s.disputed IS NOT DISTINCT FROM $7
+        AND s.doc_hash IS NOT DISTINCT FROM $8
+        AND s.issued_at IS NOT DISTINCT FROM $9
+        AND s.settled_at IS NOT DISTINCT FROM $10
+        AND s.tags IS NOT DISTINCT FROM $11
+        AND s.kind IS NOT DISTINCT FROM $12
+        AND s.total IS NOT DISTINCT FROM $13
+        AND s.lines IS NOT DISTINCT FROM $14
+        AND s.metadata IS NOT DISTINCT FROM $15) AS matches
   FROM invoices s
-  LEFT JOIN invoices_private p ON p.invoice_id = s.invoice_id
  WHERE s.invoice_id = $1
 `
 
 type MatchInvoiceCurrentParams struct {
 	InvoiceID string             `json:"invoice_id"`
-	SellerGst string             `json:"seller_gst"`
-	BuyerName string             `json:"buyer_name"`
 	OrgID     string             `json:"org_id"`
-	Column5   string             `json:"column_5"`
-	Column6   string             `json:"column_6"`
+	Column3   string             `json:"column_3"`
+	Column4   string             `json:"column_4"`
 	LineCount int64              `json:"line_count"`
 	Note      pgtype.Text        `json:"note"`
 	Disputed  bool               `json:"disputed"`
@@ -2013,19 +2308,22 @@ type MatchInvoiceCurrentRow struct {
 	Matches pgtype.Bool `json:"matches"`
 }
 
-// The version of one Invoice in effect, and whether its values are
-// already the ones supplied. ApplyFromChain asks this to tell a replayed
+// The version of one Invoice in effect, and whether its shared values
+// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 // chain change from a real one: equal values mean there is nothing to
-// record, and different ones mean the version in effect is what the new
-// one is based on. No row means the object has no version in effect yet.
+// record, and different ones mean the version in effect is what the new one
+// is based on. No row means the object has no version in effect yet.
+//
+// Only the shared columns are compared. They are the whole of what travels
+// on chain; the private tier never does, so an organisation that did not
+// propose a version holds none of its private values and comparing those
+// would call every change it receives different.
 func (q *Queries) MatchInvoiceCurrent(ctx context.Context, arg MatchInvoiceCurrentParams) (MatchInvoiceCurrentRow, error) {
 	row := q.db.QueryRow(ctx, matchInvoiceCurrent,
 		arg.InvoiceID,
-		arg.SellerGst,
-		arg.BuyerName,
 		arg.OrgID,
-		arg.Column5,
-		arg.Column6,
+		arg.Column3,
+		arg.Column4,
 		arg.LineCount,
 		arg.Note,
 		arg.Disputed,
@@ -2064,11 +2362,16 @@ type MatchOrganisationCurrentRow struct {
 	Matches pgtype.Bool `json:"matches"`
 }
 
-// The version of one Organisation in effect, and whether its values are
-// already the ones supplied. ApplyFromChain asks this to tell a replayed
+// The version of one Organisation in effect, and whether its shared values
+// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 // chain change from a real one: equal values mean there is nothing to
-// record, and different ones mean the version in effect is what the new
-// one is based on. No row means the object has no version in effect yet.
+// record, and different ones mean the version in effect is what the new one
+// is based on. No row means the object has no version in effect yet.
+//
+// Only the shared columns are compared. They are the whole of what travels
+// on chain; the private tier never does, so an organisation that did not
+// propose a version holds none of its private values and comparing those
+// would call every change it receives different.
 func (q *Queries) MatchOrganisationCurrent(ctx context.Context, arg MatchOrganisationCurrentParams) (MatchOrganisationCurrentRow, error) {
 	row := q.db.QueryRow(ctx, matchOrganisationCurrent,
 		arg.OrgID,
@@ -2106,11 +2409,16 @@ type MatchReminderCurrentRow struct {
 	Matches pgtype.Bool `json:"matches"`
 }
 
-// The version of one Reminder in effect, and whether its values are
-// already the ones supplied. ApplyFromChain asks this to tell a replayed
+// The version of one Reminder in effect, and whether its shared values
+// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 // chain change from a real one: equal values mean there is nothing to
-// record, and different ones mean the version in effect is what the new
-// one is based on. No row means the object has no version in effect yet.
+// record, and different ones mean the version in effect is what the new one
+// is based on. No row means the object has no version in effect yet.
+//
+// Only the shared columns are compared. They are the whole of what travels
+// on chain; the private tier never does, so an organisation that did not
+// propose a version holds none of its private values and comparing those
+// would call every change it receives different.
 func (q *Queries) MatchReminderCurrent(ctx context.Context, arg MatchReminderCurrentParams) (MatchReminderCurrentRow, error) {
 	row := q.db.QueryRow(ctx, matchReminderCurrent,
 		arg.ReminderID,
@@ -2123,6 +2431,364 @@ func (q *Queries) MatchReminderCurrent(ctx context.Context, arg MatchReminderCur
 	var i MatchReminderCurrentRow
 	err := row.Scan(&i.Version, &i.Matches)
 	return i, err
+}
+
+const probeInvoiceChainVersion = `-- name: ProbeInvoiceChainVersion :one
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.org_id IS NOT DISTINCT FROM $4
+        AND h.amount IS NOT DISTINCT FROM $5::text::numeric(78,0)
+        AND h.currency IS NOT DISTINCT FROM $6::text::char(3)
+        AND h.line_count IS NOT DISTINCT FROM $7
+        AND h.note IS NOT DISTINCT FROM $8
+        AND h.disputed IS NOT DISTINCT FROM $9
+        AND h.doc_hash IS NOT DISTINCT FROM $10
+        AND h.issued_at IS NOT DISTINCT FROM $11
+        AND h.settled_at IS NOT DISTINCT FROM $12
+        AND h.tags IS NOT DISTINCT FROM $13
+        AND h.kind IS NOT DISTINCT FROM $14
+        AND h.total IS NOT DISTINCT FROM $15
+        AND h.lines IS NOT DISTINCT FROM $16
+        AND h.metadata IS NOT DISTINCT FROM $17) AS matches
+  FROM invoices_history h
+ WHERE h.invoice_id = $1 AND h.version = $2
+   FOR UPDATE
+`
+
+type ProbeInvoiceChainVersionParams struct {
+	InvoiceID string             `json:"invoice_id"`
+	Version   int32              `json:"version"`
+	Column3   []byte             `json:"column_3"`
+	OrgID     string             `json:"org_id"`
+	Column5   string             `json:"column_5"`
+	Column6   string             `json:"column_6"`
+	LineCount int64              `json:"line_count"`
+	Note      pgtype.Text        `json:"note"`
+	Disputed  bool               `json:"disputed"`
+	DocHash   []byte             `json:"doc_hash"`
+	IssuedAt  pgtype.Timestamptz `json:"issued_at"`
+	SettledAt pgtype.Timestamptz `json:"settled_at"`
+	Tags      []string           `json:"tags"`
+	Kind      string             `json:"kind"`
+	Total     []byte             `json:"total"`
+	Lines     []byte             `json:"lines"`
+	Metadata  []byte             `json:"metadata"`
+}
+
+type ProbeInvoiceChainVersionRow struct {
+	Status  string      `json:"status"`
+	Replay  interface{} `json:"replay"`
+	Matches pgtype.Bool `json:"matches"`
+}
+
+// What this organisation already holds for one version of an
+// Invoice, taking a row lock on it: the status it is in, whether the
+// transaction being recorded is already in its trail, and whether its shared
+// values are the ones the event carries. RecordFromChain asks this first —
+// no row means the version is new here and has to be written; a replay means
+// there is nothing to do; and values that differ mean the two organisations
+// are not looking at the same proposal.
+func (q *Queries) ProbeInvoiceChainVersion(ctx context.Context, arg ProbeInvoiceChainVersionParams) (ProbeInvoiceChainVersionRow, error) {
+	row := q.db.QueryRow(ctx, probeInvoiceChainVersion,
+		arg.InvoiceID,
+		arg.Version,
+		arg.Column3,
+		arg.OrgID,
+		arg.Column5,
+		arg.Column6,
+		arg.LineCount,
+		arg.Note,
+		arg.Disputed,
+		arg.DocHash,
+		arg.IssuedAt,
+		arg.SettledAt,
+		arg.Tags,
+		arg.Kind,
+		arg.Total,
+		arg.Lines,
+		arg.Metadata,
+	)
+	var i ProbeInvoiceChainVersionRow
+	err := row.Scan(&i.Status, &i.Replay, &i.Matches)
+	return i, err
+}
+
+const probeOrganisationChainVersion = `-- name: ProbeOrganisationChainVersion :one
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.name IS NOT DISTINCT FROM $4
+        AND h.country IS NOT DISTINCT FROM $5::text::char(2)
+        AND h.active IS NOT DISTINCT FROM $6) AS matches
+  FROM organisations_history h
+ WHERE h.org_id = $1 AND h.version = $2
+   FOR UPDATE
+`
+
+type ProbeOrganisationChainVersionParams struct {
+	OrgID   string `json:"org_id"`
+	Version int32  `json:"version"`
+	Column3 []byte `json:"column_3"`
+	Name    string `json:"name"`
+	Column5 string `json:"column_5"`
+	Active  bool   `json:"active"`
+}
+
+type ProbeOrganisationChainVersionRow struct {
+	Status  string      `json:"status"`
+	Replay  interface{} `json:"replay"`
+	Matches pgtype.Bool `json:"matches"`
+}
+
+// What this organisation already holds for one version of an
+// Organisation, taking a row lock on it: the status it is in, whether the
+// transaction being recorded is already in its trail, and whether its shared
+// values are the ones the event carries. RecordFromChain asks this first —
+// no row means the version is new here and has to be written; a replay means
+// there is nothing to do; and values that differ mean the two organisations
+// are not looking at the same proposal.
+func (q *Queries) ProbeOrganisationChainVersion(ctx context.Context, arg ProbeOrganisationChainVersionParams) (ProbeOrganisationChainVersionRow, error) {
+	row := q.db.QueryRow(ctx, probeOrganisationChainVersion,
+		arg.OrgID,
+		arg.Version,
+		arg.Column3,
+		arg.Name,
+		arg.Column5,
+		arg.Active,
+	)
+	var i ProbeOrganisationChainVersionRow
+	err := row.Scan(&i.Status, &i.Replay, &i.Matches)
+	return i, err
+}
+
+const probeReminderChainVersion = `-- name: ProbeReminderChainVersion :one
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.invoice_id IS NOT DISTINCT FROM $4
+        AND h.body IS NOT DISTINCT FROM $5
+        AND h.priority IS NOT DISTINCT FROM $6
+        AND h.due_at IS NOT DISTINCT FROM $7
+        AND h.payload IS NOT DISTINCT FROM $8) AS matches
+  FROM reminders_history h
+ WHERE h.reminder_id = $1 AND h.version = $2
+   FOR UPDATE
+`
+
+type ProbeReminderChainVersionParams struct {
+	ReminderID string             `json:"reminder_id"`
+	Version    int32              `json:"version"`
+	Column3    []byte             `json:"column_3"`
+	InvoiceID  string             `json:"invoice_id"`
+	Body       string             `json:"body"`
+	Priority   pgtype.Int4        `json:"priority"`
+	DueAt      pgtype.Timestamptz `json:"due_at"`
+	Payload    []byte             `json:"payload"`
+}
+
+type ProbeReminderChainVersionRow struct {
+	Status  string      `json:"status"`
+	Replay  interface{} `json:"replay"`
+	Matches pgtype.Bool `json:"matches"`
+}
+
+// What this organisation already holds for one version of a
+// Reminder, taking a row lock on it: the status it is in, whether the
+// transaction being recorded is already in its trail, and whether its shared
+// values are the ones the event carries. RecordFromChain asks this first —
+// no row means the version is new here and has to be written; a replay means
+// there is nothing to do; and values that differ mean the two organisations
+// are not looking at the same proposal.
+func (q *Queries) ProbeReminderChainVersion(ctx context.Context, arg ProbeReminderChainVersionParams) (ProbeReminderChainVersionRow, error) {
+	row := q.db.QueryRow(ctx, probeReminderChainVersion,
+		arg.ReminderID,
+		arg.Version,
+		arg.Column3,
+		arg.InvoiceID,
+		arg.Body,
+		arg.Priority,
+		arg.DueAt,
+		arg.Payload,
+	)
+	var i ProbeReminderChainVersionRow
+	err := row.Scan(&i.Status, &i.Replay, &i.Matches)
+	return i, err
+}
+
+const recordInvoiceChainVersion = `-- name: RecordInvoiceChainVersion :one
+INSERT INTO invoices_history (
+  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, p.seller_gst, p.buyer_name, $4, $5::text::numeric(78,0), $6::text::char(3), $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, CASE WHEN $23::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$23::bytea] END, $24::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN invoices_private p ON p.invoice_id = k.id
+RETURNING version
+`
+
+type RecordInvoiceChainVersionParams struct {
+	Column1       string             `json:"column_1"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	OrgID         string             `json:"org_id"`
+	Column5       string             `json:"column_5"`
+	Column6       string             `json:"column_6"`
+	LineCount     int64              `json:"line_count"`
+	Note          pgtype.Text        `json:"note"`
+	Disputed      bool               `json:"disputed"`
+	DocHash       []byte             `json:"doc_hash"`
+	IssuedAt      pgtype.Timestamptz `json:"issued_at"`
+	SettledAt     pgtype.Timestamptz `json:"settled_at"`
+	Tags          []string           `json:"tags"`
+	Kind          string             `json:"kind"`
+	Total         []byte             `json:"total"`
+	Lines         []byte             `json:"lines"`
+	Metadata      []byte             `json:"metadata"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	Remark        pgtype.Text        `json:"remark"`
+	Column23      []byte             `json:"column_23"`
+	Column24      []byte             `json:"column_24"`
+}
+
+// Writes a version that arrived from the chain: the shared values from the
+// event, source CHAIN, the status the chain says it is in, and the one
+// transaction that carried it as the start of its trail.
+// The private tier is not on the event and never is: it is carried forward
+// from this organisation's own invoices_private row, so an organisation
+// that holds the private data keeps holding it across a change made
+// elsewhere, and one that does not records NULL rather than a blank.
+func (q *Queries) RecordInvoiceChainVersion(ctx context.Context, arg RecordInvoiceChainVersionParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordInvoiceChainVersion,
+		arg.Column1,
+		arg.Version,
+		arg.BaseVersion,
+		arg.OrgID,
+		arg.Column5,
+		arg.Column6,
+		arg.LineCount,
+		arg.Note,
+		arg.Disputed,
+		arg.DocHash,
+		arg.IssuedAt,
+		arg.SettledAt,
+		arg.Tags,
+		arg.Kind,
+		arg.Total,
+		arg.Lines,
+		arg.Metadata,
+		arg.Status,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+		arg.Column23,
+		arg.Column24,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const recordOrganisationChainVersion = `-- name: RecordOrganisationChainVersion :one
+INSERT INTO organisations_history (
+  org_id, version, base_version, name, country, active, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5::text::char(2), $6, $7, $8, $9, $10, $11, CASE WHEN $12::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$12::bytea] END, $13::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+RETURNING version
+`
+
+type RecordOrganisationChainVersionParams struct {
+	Column1       string      `json:"column_1"`
+	Version       int32       `json:"version"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	Name          string      `json:"name"`
+	Column5       string      `json:"column_5"`
+	Active        bool        `json:"active"`
+	Status        string      `json:"status"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	ProposedBy    pgtype.Text `json:"proposed_by"`
+	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
+	Remark        pgtype.Text `json:"remark"`
+	Column12      []byte      `json:"column_12"`
+	Column13      []byte      `json:"column_13"`
+}
+
+// Writes a version that arrived from the chain: the shared values from the
+// event, source CHAIN, the status the chain says it is in, and the one
+// transaction that carried it as the start of its trail.
+func (q *Queries) RecordOrganisationChainVersion(ctx context.Context, arg RecordOrganisationChainVersionParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordOrganisationChainVersion,
+		arg.Column1,
+		arg.Version,
+		arg.BaseVersion,
+		arg.Name,
+		arg.Column5,
+		arg.Active,
+		arg.Status,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+		arg.Column12,
+		arg.Column13,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const recordReminderChainVersion = `-- name: RecordReminderChainVersion :one
+INSERT INTO reminders_history (
+  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CASE WHEN $14::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$14::bytea] END, $15::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+RETURNING version
+`
+
+type RecordReminderChainVersionParams struct {
+	Column1       string             `json:"column_1"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	InvoiceID     string             `json:"invoice_id"`
+	Body          string             `json:"body"`
+	Priority      pgtype.Int4        `json:"priority"`
+	DueAt         pgtype.Timestamptz `json:"due_at"`
+	Payload       []byte             `json:"payload"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	Remark        pgtype.Text        `json:"remark"`
+	Column14      []byte             `json:"column_14"`
+	Column15      []byte             `json:"column_15"`
+}
+
+// Writes a version that arrived from the chain: the shared values from the
+// event, source CHAIN, the status the chain says it is in, and the one
+// transaction that carried it as the start of its trail.
+func (q *Queries) RecordReminderChainVersion(ctx context.Context, arg RecordReminderChainVersionParams) (int32, error) {
+	row := q.db.QueryRow(ctx, recordReminderChainVersion,
+		arg.Column1,
+		arg.Version,
+		arg.BaseVersion,
+		arg.InvoiceID,
+		arg.Body,
+		arg.Priority,
+		arg.DueAt,
+		arg.Payload,
+		arg.Status,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+		arg.Column14,
+		arg.Column15,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
 }
 
 const setInvoiceStatus = `-- name: SetInvoiceStatus :execrows

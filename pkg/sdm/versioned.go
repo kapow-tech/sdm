@@ -56,6 +56,20 @@ func (s ProposalStatus) IsApplicationOwned() bool {
 	return false
 }
 
+// IsChainRecordable reports whether RecordFromChain may record this status.
+// Approvals happen on chain, so what arrives from it is a proposal under
+// review, one that was approved, or one that was rejected. DRAFT never does:
+// a draft is the one state that stays inside the organisation that wrote it.
+// EFFECTIVE and SUPERSEDED never do either — those are the database's, set
+// when a version is applied.
+func (s ProposalStatus) IsChainRecordable() bool {
+	switch s {
+	case StatusInApproval, StatusApproved, StatusRejected:
+		return true
+	}
+	return false
+}
+
 // Valid reports whether s is one of the six statuses the history table's CHECK
 // constraint permits.
 func (s ProposalStatus) Valid() bool {
@@ -69,11 +83,15 @@ func (s ProposalStatus) Valid() bool {
 // What the decisions mean, who may make them and how many are needed is the
 // application's to define — sdm only stores them.
 type Action struct {
-	Actor    string    `json:"actor,omitempty"`
-	ActorOrg string    `json:"actor_org,omitempty"`
-	Decision string    `json:"decision,omitempty"`
-	Remark   string    `json:"remark,omitempty"`
-	At       time.Time `json:"at"`
+	Actor    string `json:"actor,omitempty"`
+	ActorOrg string `json:"actor_org,omitempty"`
+	Decision string `json:"decision,omitempty"`
+	Remark   string `json:"remark,omitempty"`
+	// TxHash is the chain transaction this decision was made in, for a
+	// decision that was. The version's tx_hashes holds the same hashes in
+	// order; this says which action each one belongs to.
+	TxHash []byte    `json:"tx_hash,omitempty"`
+	At     time.Time `json:"at"`
 }
 
 // Page is one page of a List result. A zero Limit means "no limit".
@@ -94,6 +112,12 @@ type ProposeOptions struct {
 	// Remark is the note that travels with the version and ends up on the
 	// current row once the version is in effect.
 	Remark *string
+	// ApplyIfApproved makes RecordFromChain apply the version, in the same
+	// transaction, when the status it recorded is APPROVED. Without it
+	// recording and applying are separate: the gateway records every chain
+	// step and decides for itself when the organisation wants the version in
+	// effect. Propose ignores it — a proposal is never applied by writing it.
+	ApplyIfApproved bool
 }
 
 // ProposeOption configures one proposal.
@@ -102,6 +126,12 @@ type ProposeOption func(*ProposeOptions)
 // WithEffectiveFrom sets the date the proposed version takes effect from.
 func WithEffectiveFrom(d time.Time) ProposeOption {
 	return func(o *ProposeOptions) { o.EffectiveFrom = &d }
+}
+
+// ApplyIfApproved makes RecordFromChain put the version into effect, in the
+// transaction it recorded it in, when the status it recorded is APPROVED.
+func ApplyIfApproved() ProposeOption {
+	return func(o *ProposeOptions) { o.ApplyIfApproved = true }
 }
 
 // WithRemark sets the remark stored with the proposed version.
@@ -156,6 +186,31 @@ var (
 	// copies both from the history row, so this points at a write that did
 	// not go through it.
 	ErrVersionMismatch = errors.New("sdm: the current row disagrees with the history version it holds")
+
+	// ErrChainMismatch means a chain step names a version this organisation
+	// already holds, but with different shared values. The snapshot of a
+	// version is what was proposed; a step that disagrees about it is not a
+	// step on the same version, and recording it would quietly rewrite what
+	// is under approval. Either the event is for another object, or the two
+	// organisations are not looking at the same proposal.
+	ErrChainMismatch = errors.New("sdm: the chain step's shared values differ from the recorded version's")
+
+	// ErrVersionDrift means the version number on a chain event is not the one
+	// this organisation would allocate next — it has a version the chain does
+	// not, or it is missing one the chain has. Recording it anyway would leave
+	// the history tables of two organisations disagreeing about what version a
+	// change is, so the applier has to catch up or be repaired first.
+	ErrVersionDrift = errors.New("sdm: the chain event's version is not the next one here")
+
+	// ErrNotDraft means DiscardDraft was asked to drop a version that is not a
+	// DRAFT. Every other version is kept: a proposal that was submitted, even
+	// one that was rejected, is part of the record.
+	ErrNotDraft = errors.New("sdm: only a DRAFT can be discarded")
+
+	// ErrTxHashesAppendOnly means something tried to rewrite or shorten a
+	// version's tx_hashes. A chain step may be appended; the trail of how a
+	// version was approved cannot be edited after the fact.
+	ErrTxHashesAppendOnly = errors.New("sdm: a version's tx_hashes is append-only")
 
 	// ErrNoSuchVersion means the named version of the object does not exist.
 	ErrNoSuchVersion = errors.New("sdm: no such version")

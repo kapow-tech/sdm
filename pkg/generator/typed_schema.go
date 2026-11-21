@@ -38,7 +38,22 @@ const (
 	typedErrcodeReservedStatus = "SD003" // EFFECTIVE / SUPERSEDED set by the application
 	typedErrcodeFrozen         = "SD004" // snapshot edited after leaving DRAFT
 	typedErrcodeMismatch       = "SD005" // current row's tx_hash / remark differ from history
+	typedErrcodeTxHashes       = "SD006" // tx_hashes rewritten rather than appended to
 )
+
+// typedLastTxHash is the current row's tx_hash: the last transaction recorded
+// against the version in effect. A version goes through several transactions
+// on chain — proposed, approved by each organisation that has to — and
+// tx_hashes keeps all of them in order, so "the transaction that produced this
+// row" is the last one. An empty array yields NULL, which is what a version
+// that never went on chain has.
+func typedLastTxHash(alias string) string {
+	ref := "tx_hashes"
+	if alias != "" {
+		ref = alias + ".tx_hashes"
+	}
+	return fmt.Sprintf("%s[array_length(%s, 1)]", ref, ref)
+}
 
 // sqlList renders a SQL string list for an IN predicate.
 func sqlList(vals []string) string {
@@ -193,10 +208,17 @@ func typedCurrentTable(msg *protogen.Message, n typedNames, pk *protogen.Field, 
 // typedHistoryTable builds <name>s_history: one row per version, holding the
 // full typed snapshot of both tiers plus the proposal's own bookkeeping.
 //
-// The snapshot columns keep each field's declared nullability, so a NOT NULL
-// field has to be supplied by the proposal that carries it. No uniqueness or
-// foreign-key constraints are placed on them: the table holds many versions of
-// the same object, and a rejected proposal must be storable whatever it says.
+// A shared column keeps its declared nullability, so a NOT NULL field has to
+// be supplied by the proposal that carries it. Every (sdm.pii) column is
+// nullable here whatever the field says, because approvals happen on chain and
+// every organisation records every step: only the organisation that proposed a
+// version holds its private values, and NULL is how the others record not
+// holding them. <name>s_private keeps its NOT NULL — it is only written where
+// the private values exist.
+//
+// No uniqueness or foreign-key constraints are placed on the snapshot: the
+// table holds many versions of the same object, and a rejected proposal must
+// be storable whatever it says.
 func typedHistoryTable(msg *protogen.Message, n typedNames, pk *protogen.Field) SchemaObject {
 	cols := []ColumnDef{
 		typedColumnDef(pk, false),
@@ -205,14 +227,19 @@ func typedHistoryTable(msg *protogen.Message, n typedNames, pk *protogen.Field) 
 		{"base_version", "INTEGER"},
 	}
 	for _, f := range typedSnapshotFields(msg) {
-		cols = append(cols, typedColumnDef(f, false))
+		// A private column is nullable regardless of the field's own
+		// nullability: an organisation that holds no private data for this
+		// version has nothing to put there.
+		cols = append(cols, typedColumnDef(f, typedIsPrivateField(n.Kind, f)))
 	}
 	cols = append(cols,
 		ColumnDef{"status", fmt.Sprintf("TEXT NOT NULL CHECK (status IN (%s))", sqlList(typedStatuses))},
 		ColumnDef{"effective_from", "DATE"},
 		ColumnDef{"effective_to", "DATE"},
 		ColumnDef{"source", "TEXT CHECK (source IN ('USER', 'CHAIN'))"},
-		ColumnDef{"tx_hash", "BYTEA"},
+		// Every transaction that moved this version along, oldest first. The
+		// guard trigger allows appending to it and nothing else.
+		ColumnDef{"tx_hashes", "BYTEA[] NOT NULL DEFAULT '{}'"},
 		ColumnDef{"proposed_by", "TEXT"},
 		ColumnDef{"proposed_by_org", "TEXT"},
 		ColumnDef{"proposed_at", "TIMESTAMPTZ"},
@@ -231,8 +258,9 @@ func typedHistoryTable(msg *protogen.Message, n typedNames, pk *protogen.Field) 
 func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field) SchemaObject {
 	// The frozen tuple: the object's identity, what it was based on, its
 	// version, and every snapshot column. Everything else on the row —
-	// status, the effective dates, source, tx_hash, the proposer columns,
-	// actions and remark — is bookkeeping the approval flow still writes.
+	// status, the effective dates, source, tx_hashes, the proposer columns,
+	// actions and remark — is bookkeeping the approval flow still writes as a
+	// version moves through it.
 	var frozen []string
 	frozen = append(frozen, n.PKCol, "version", "base_version")
 	for _, f := range typedSnapshotFields(msg) {
@@ -267,6 +295,16 @@ func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field)
 	w.P("      USING ERRCODE = '", typedErrcodeReservedStatus, "';")
 	w.P("  END IF;")
 	w.P("")
+	w.P("  -- tx_hashes records the chain transactions this version went through,")
+	w.P("  -- in order. A step may be appended; nothing may rewrite or drop one,")
+	w.P("  -- so the trail of how a version was approved cannot be edited after")
+	w.P("  -- the fact.")
+	w.P("  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]")
+	w.P("     IS DISTINCT FROM OLD.tx_hashes THEN")
+	w.P("    RAISE EXCEPTION 'sdm: ", n.History, ".tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes")
+	w.P("      USING ERRCODE = '", typedErrcodeTxHashes, "';")
+	w.P("  END IF;")
+	w.P("")
 	w.P("  -- A draft is editable; once it is in approval or beyond, the values")
 	w.P("  -- under review are what everyone approved or rejected.")
 	w.P("  IF OLD.status <> 'DRAFT'")
@@ -295,8 +333,9 @@ func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field)
 //  3. N becomes EFFECTIVE, from its own effective_from or from today;
 //  4. the version that was EFFECTIVE becomes SUPERSEDED, with effective_to set
 //     to where N starts, so the periods abut and AsOf has exactly one answer;
-//  5. on the shared table, tx_hash and remark must match history row N — Apply
-//     copies them from it, so a row that disagrees was written by hand.
+//  5. on the shared table, remark must match history row N and tx_hash must be
+//     the last entry of its tx_hashes — Apply copies both from it, so a row
+//     that disagrees was written by hand.
 //
 // Steps 2 to 4 happen once per version even when the entity has two current
 // tables: the second write finds N already EFFECTIVE and only re-checks the
@@ -319,10 +358,13 @@ func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
 	w.P("  END IF;")
 	w.P("")
 	w.P("  -- Apply copies these from the history row, so a disagreement means")
-	w.P("  -- the current row was written by something else.")
+	w.P("  -- the current row was written by something else. tx_hash is the last")
+	w.P("  -- transaction recorded against the version: a version goes through")
+	w.P("  -- several on chain, and the current row carries the one that finished")
+	w.P("  -- it.")
 	w.P("  IF TG_TABLE_NAME = '", n.Table, "' THEN")
-	w.P("    IF NEW.tx_hash IS DISTINCT FROM h.tx_hash OR NEW.remark IS DISTINCT FROM h.remark THEN")
-	w.P("      RAISE EXCEPTION 'sdm: ", n.Table, ".tx_hash and remark must match ", n.History, " % version %', NEW.", n.PKCol, ", NEW.version")
+	w.P("    IF NEW.tx_hash IS DISTINCT FROM ", typedLastTxHash("h"), " OR NEW.remark IS DISTINCT FROM h.remark THEN")
+	w.P("      RAISE EXCEPTION 'sdm: ", n.Table, ".tx_hash must be the last entry of ", n.History, ".tx_hashes, and remark must match, for % version %', NEW.", n.PKCol, ", NEW.version")
 	w.P("        USING ERRCODE = '", typedErrcodeMismatch, "';")
 	w.P("    END IF;")
 	w.P("  END IF;")

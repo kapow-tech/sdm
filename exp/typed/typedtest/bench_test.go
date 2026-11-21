@@ -92,7 +92,8 @@ func seedBench(tb testing.TB) string {
 			)
 			SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note,
 			  h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind,
-			  h.total, h.lines, h.metadata, h.version, h.tx_hash, h.remark
+			  h.total, h.lines, h.metadata, h.version,
+			  h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
 			FROM invoices_history h WHERE h.invoice_id LIKE $1 || '-%'`, prefix); err != nil {
 			benchErr = fmt.Errorf("seeding the shared tier: %w", err)
 			return

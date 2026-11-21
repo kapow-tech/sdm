@@ -74,7 +74,7 @@ SELECT s.org_id,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -97,7 +97,7 @@ SELECT h.org_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -106,16 +106,24 @@ SELECT h.org_id,
   FROM organisations_history h
  WHERE h.org_id = $1 AND h.version = $2;
 
+-- name: GetOrganisationCurrentVersion :one
+-- Which version of one Organisation is in effect, and nothing else. The
+-- chain path asks this to check an event's base_version against the version
+-- it would replace. No row means the object has no version in effect yet.
+SELECT version FROM organisations
+ WHERE org_id = $1;
+
 -- name: InsertOrganisationVersion :one
--- Writes one version of an Organisation into the history table: the
--- full typed snapshot plus who proposed it and what it was based on. The
--- status arrives as a parameter, and organisations_history_guard rejects the two
--- values only the database may assign. actions starts empty and SetStatus
+-- Writes a proposal of this organisation's own into the history table: the
+-- full typed snapshot, plus who proposed it and what it
+-- was based on. The status arrives as a parameter, and organisations_history_guard
+-- rejects the two values only the database may assign. actions starts empty
+-- and SetStatus appends to it; tx_hashes starts empty and the chain path
 -- appends to it.
 INSERT INTO organisations_history (
-  org_id, version, base_version, name, country, active, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  org_id, version, base_version, name, country, active, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5::text::char(2), $6, $7, $8, $9, $10, $11, $12, $13, NOW()
+  $1, $2, $3, $4, $5::text::char(2), $6, $7, $8, $9, $10, $11, 'USER', '{}', NOW()
 )
 RETURNING version;
 
@@ -133,17 +141,78 @@ SELECT version FROM organisations_history
    FOR UPDATE;
 
 -- name: MatchOrganisationCurrent :one
--- The version of one Organisation in effect, and whether its values are
--- already the ones supplied. ApplyFromChain asks this to tell a replayed
+-- The version of one Organisation in effect, and whether its shared values
+-- are already the ones supplied. ApplyFromChain asks this to tell a replayed
 -- chain change from a real one: equal values mean there is nothing to
--- record, and different ones mean the version in effect is what the new
--- one is based on. No row means the object has no version in effect yet.
+-- record, and different ones mean the version in effect is what the new one
+-- is based on. No row means the object has no version in effect yet.
+--
+-- Only the shared columns are compared. They are the whole of what travels
+-- on chain; the private tier never does, so an organisation that did not
+-- propose a version holds none of its private values and comparing those
+-- would call every change it receives different.
 SELECT s.version,
        (s.name IS NOT DISTINCT FROM $2
         AND s.country IS NOT DISTINCT FROM $3::text::char(2)
         AND s.active IS NOT DISTINCT FROM $4) AS matches
   FROM organisations s
  WHERE s.org_id = $1;
+
+-- name: ProbeOrganisationChainVersion :one
+-- What this organisation already holds for one version of an
+-- Organisation, taking a row lock on it: the status it is in, whether the
+-- transaction being recorded is already in its trail, and whether its shared
+-- values are the ones the event carries. RecordFromChain asks this first —
+-- no row means the version is new here and has to be written; a replay means
+-- there is nothing to do; and values that differ mean the two organisations
+-- are not looking at the same proposal.
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.name IS NOT DISTINCT FROM $4
+        AND h.country IS NOT DISTINCT FROM $5::text::char(2)
+        AND h.active IS NOT DISTINCT FROM $6) AS matches
+  FROM organisations_history h
+ WHERE h.org_id = $1 AND h.version = $2
+   FOR UPDATE;
+
+-- name: RecordOrganisationChainVersion :one
+-- Writes a version that arrived from the chain: the shared values from the
+-- event, source CHAIN, the status the chain says it is in, and the one
+-- transaction that carried it as the start of its trail.
+INSERT INTO organisations_history (
+  org_id, version, base_version, name, country, active, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5::text::char(2), $6, $7, $8, $9, $10, $11, CASE WHEN $12::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$12::bytea] END, $13::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+RETURNING version;
+
+-- name: AdvanceOrganisationChainVersion :execrows
+-- Records one chain step on a version this organisation already holds: the
+-- status it has reached, the transaction appended to its trail and the
+-- decision appended to its actions. The snapshot is not touched — whoever
+-- proposed the version is who holds its values, and organisations_history_guard
+-- would refuse a change to them past DRAFT anyway.
+--
+-- The WHERE narrows to the open statuses, so a step can never reopen a
+-- version that was rejected or one the database has already applied.
+UPDATE organisations_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE org_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');
+
+-- name: DiscardOrganisationDraft :execrows
+-- Deletes an abandoned draft, and only a draft. A draft that is thrown away
+-- should not hold the version number it was given — the next proposal takes
+-- it instead, so the numbers this organisation allocates stay the ones the
+-- chain will carry. Every other version is kept: a proposal that was
+-- submitted, even one that was rejected, is part of the record.
+DELETE FROM organisations_history
+ WHERE org_id = $1
+   AND version = $2
+   AND status = 'DRAFT';
 
 -- name: SetOrganisationStatus :execrows
 -- Moves one version between the statuses the application owns and appends
@@ -167,7 +236,7 @@ UPDATE organisations_history
 INSERT INTO organisations (
   org_id, name, country, active, version, tx_hash, remark
 )
-SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hash, h.remark
+SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM organisations_history h
  WHERE h.org_id = $1 AND h.version = $2
     ON CONFLICT (org_id) DO UPDATE SET
@@ -192,7 +261,7 @@ SELECT h.org_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -217,7 +286,7 @@ SELECT h.org_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -349,7 +418,7 @@ SELECT s.invoice_id,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -386,7 +455,7 @@ SELECT h.invoice_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -395,16 +464,24 @@ SELECT h.invoice_id,
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2;
 
+-- name: GetInvoiceCurrentVersion :one
+-- Which version of one Invoice is in effect, and nothing else. The
+-- chain path asks this to check an event's base_version against the version
+-- it would replace. No row means the object has no version in effect yet.
+SELECT version FROM invoices
+ WHERE invoice_id = $1;
+
 -- name: InsertInvoiceVersion :one
--- Writes one version of an Invoice into the history table: the
--- full typed snapshot plus who proposed it and what it was based on. The
--- status arrives as a parameter, and invoices_history_guard rejects the two
--- values only the database may assign. actions starts empty and SetStatus
+-- Writes a proposal of this organisation's own into the history table: the
+-- full typed snapshot of both tiers, plus who proposed it and what it
+-- was based on. The status arrives as a parameter, and invoices_history_guard
+-- rejects the two values only the database may assign. actions starts empty
+-- and SetStatus appends to it; tx_hashes starts empty and the chain path
 -- appends to it.
 INSERT INTO invoices_history (
-  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5, $6, $7::text::numeric(78,0), $8::text::char(3), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, NOW()
+  $1, $2, $3, $4, $5, $6, $7::text::numeric(78,0), $8::text::char(3), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, 'USER', '{}', NOW()
 )
 RETURNING version;
 
@@ -422,31 +499,105 @@ SELECT version FROM invoices_history
    FOR UPDATE;
 
 -- name: MatchInvoiceCurrent :one
--- The version of one Invoice in effect, and whether its values are
--- already the ones supplied. ApplyFromChain asks this to tell a replayed
+-- The version of one Invoice in effect, and whether its shared values
+-- are already the ones supplied. ApplyFromChain asks this to tell a replayed
 -- chain change from a real one: equal values mean there is nothing to
--- record, and different ones mean the version in effect is what the new
--- one is based on. No row means the object has no version in effect yet.
+-- record, and different ones mean the version in effect is what the new one
+-- is based on. No row means the object has no version in effect yet.
+--
+-- Only the shared columns are compared. They are the whole of what travels
+-- on chain; the private tier never does, so an organisation that did not
+-- propose a version holds none of its private values and comparing those
+-- would call every change it receives different.
 SELECT s.version,
-       (p.seller_gst IS NOT DISTINCT FROM $2
-        AND p.buyer_name IS NOT DISTINCT FROM $3
-        AND s.org_id IS NOT DISTINCT FROM $4
-        AND s.amount IS NOT DISTINCT FROM $5::text::numeric(78,0)
-        AND s.currency IS NOT DISTINCT FROM $6::text::char(3)
-        AND s.line_count IS NOT DISTINCT FROM $7
-        AND s.note IS NOT DISTINCT FROM $8
-        AND s.disputed IS NOT DISTINCT FROM $9
-        AND s.doc_hash IS NOT DISTINCT FROM $10
-        AND s.issued_at IS NOT DISTINCT FROM $11
-        AND s.settled_at IS NOT DISTINCT FROM $12
-        AND s.tags IS NOT DISTINCT FROM $13
-        AND s.kind IS NOT DISTINCT FROM $14
-        AND s.total IS NOT DISTINCT FROM $15
-        AND s.lines IS NOT DISTINCT FROM $16
-        AND s.metadata IS NOT DISTINCT FROM $17) AS matches
+       (s.org_id IS NOT DISTINCT FROM $2
+        AND s.amount IS NOT DISTINCT FROM $3::text::numeric(78,0)
+        AND s.currency IS NOT DISTINCT FROM $4::text::char(3)
+        AND s.line_count IS NOT DISTINCT FROM $5
+        AND s.note IS NOT DISTINCT FROM $6
+        AND s.disputed IS NOT DISTINCT FROM $7
+        AND s.doc_hash IS NOT DISTINCT FROM $8
+        AND s.issued_at IS NOT DISTINCT FROM $9
+        AND s.settled_at IS NOT DISTINCT FROM $10
+        AND s.tags IS NOT DISTINCT FROM $11
+        AND s.kind IS NOT DISTINCT FROM $12
+        AND s.total IS NOT DISTINCT FROM $13
+        AND s.lines IS NOT DISTINCT FROM $14
+        AND s.metadata IS NOT DISTINCT FROM $15) AS matches
   FROM invoices s
-  LEFT JOIN invoices_private p ON p.invoice_id = s.invoice_id
  WHERE s.invoice_id = $1;
+
+-- name: ProbeInvoiceChainVersion :one
+-- What this organisation already holds for one version of an
+-- Invoice, taking a row lock on it: the status it is in, whether the
+-- transaction being recorded is already in its trail, and whether its shared
+-- values are the ones the event carries. RecordFromChain asks this first —
+-- no row means the version is new here and has to be written; a replay means
+-- there is nothing to do; and values that differ mean the two organisations
+-- are not looking at the same proposal.
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.org_id IS NOT DISTINCT FROM $4
+        AND h.amount IS NOT DISTINCT FROM $5::text::numeric(78,0)
+        AND h.currency IS NOT DISTINCT FROM $6::text::char(3)
+        AND h.line_count IS NOT DISTINCT FROM $7
+        AND h.note IS NOT DISTINCT FROM $8
+        AND h.disputed IS NOT DISTINCT FROM $9
+        AND h.doc_hash IS NOT DISTINCT FROM $10
+        AND h.issued_at IS NOT DISTINCT FROM $11
+        AND h.settled_at IS NOT DISTINCT FROM $12
+        AND h.tags IS NOT DISTINCT FROM $13
+        AND h.kind IS NOT DISTINCT FROM $14
+        AND h.total IS NOT DISTINCT FROM $15
+        AND h.lines IS NOT DISTINCT FROM $16
+        AND h.metadata IS NOT DISTINCT FROM $17) AS matches
+  FROM invoices_history h
+ WHERE h.invoice_id = $1 AND h.version = $2
+   FOR UPDATE;
+
+-- name: RecordInvoiceChainVersion :one
+-- Writes a version that arrived from the chain: the shared values from the
+-- event, source CHAIN, the status the chain says it is in, and the one
+-- transaction that carried it as the start of its trail.
+-- The private tier is not on the event and never is: it is carried forward
+-- from this organisation's own invoices_private row, so an organisation
+-- that holds the private data keeps holding it across a change made
+-- elsewhere, and one that does not records NULL rather than a blank.
+INSERT INTO invoices_history (
+  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, p.seller_gst, p.buyer_name, $4, $5::text::numeric(78,0), $6::text::char(3), $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, CASE WHEN $23::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$23::bytea] END, $24::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN invoices_private p ON p.invoice_id = k.id
+RETURNING version;
+
+-- name: AdvanceInvoiceChainVersion :execrows
+-- Records one chain step on a version this organisation already holds: the
+-- status it has reached, the transaction appended to its trail and the
+-- decision appended to its actions. The snapshot is not touched — whoever
+-- proposed the version is who holds its values, and invoices_history_guard
+-- would refuse a change to them past DRAFT anyway.
+--
+-- The WHERE narrows to the open statuses, so a step can never reopen a
+-- version that was rejected or one the database has already applied.
+UPDATE invoices_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE invoice_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');
+
+-- name: DiscardInvoiceDraft :execrows
+-- Deletes an abandoned draft, and only a draft. A draft that is thrown away
+-- should not hold the version number it was given — the next proposal takes
+-- it instead, so the numbers this organisation allocates stay the ones the
+-- chain will carry. Every other version is kept: a proposal that was
+-- submitted, even one that was rejected, is part of the record.
+DELETE FROM invoices_history
+ WHERE invoice_id = $1
+   AND version = $2
+   AND status = 'DRAFT';
 
 -- name: SetInvoiceStatus :execrows
 -- Moves one version between the statuses the application owns and appends
@@ -470,7 +621,7 @@ UPDATE invoices_history
 INSERT INTO invoices (
   invoice_id, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, version, tx_hash, remark
 )
-SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hash, h.remark
+SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
     ON CONFLICT (invoice_id) DO UPDATE SET
@@ -498,12 +649,18 @@ SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.dis
 -- current row holds exactly what was approved; invoices_apply_version then
 -- checks that the version may take effect and marks it EFFECTIVE, retiring
 -- the one it replaces. Affects no rows when that version does not exist.
+--
+-- It also affects no rows when the version's private columns are all NULL:
+-- this organisation does not hold the private data for it, which is the
+-- normal case for a change another organisation proposed. The shared row is
+-- written either way, and that is what puts the version into effect.
 INSERT INTO invoices_private (
   invoice_id, seller_gst, buyer_name, version
 )
 SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND (h.seller_gst IS NOT NULL OR h.buyer_name IS NOT NULL)
     ON CONFLICT (invoice_id) DO UPDATE SET
        seller_gst = EXCLUDED.seller_gst,
        buyer_name = EXCLUDED.buyer_name,
@@ -536,7 +693,7 @@ SELECT h.invoice_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -574,7 +731,7 @@ SELECT h.invoice_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -659,7 +816,7 @@ SELECT s.reminder_id,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -684,7 +841,7 @@ SELECT h.reminder_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -693,16 +850,24 @@ SELECT h.reminder_id,
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2;
 
+-- name: GetReminderCurrentVersion :one
+-- Which version of one Reminder is in effect, and nothing else. The
+-- chain path asks this to check an event's base_version against the version
+-- it would replace. No row means the object has no version in effect yet.
+SELECT version FROM reminders
+ WHERE reminder_id = $1;
+
 -- name: InsertReminderVersion :one
--- Writes one version of a Reminder into the history table: the
--- full typed snapshot plus who proposed it and what it was based on. The
--- status arrives as a parameter, and reminders_history_guard rejects the two
--- values only the database may assign. actions starts empty and SetStatus
+-- Writes a proposal of this organisation's own into the history table: the
+-- full typed snapshot, plus who proposed it and what it
+-- was based on. The status arrives as a parameter, and reminders_history_guard
+-- rejects the two values only the database may assign. actions starts empty
+-- and SetStatus appends to it; tx_hashes starts empty and the chain path
 -- appends to it.
 INSERT INTO reminders_history (
-  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW()
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'USER', '{}', NOW()
 )
 RETURNING version;
 
@@ -720,11 +885,16 @@ SELECT version FROM reminders_history
    FOR UPDATE;
 
 -- name: MatchReminderCurrent :one
--- The version of one Reminder in effect, and whether its values are
--- already the ones supplied. ApplyFromChain asks this to tell a replayed
+-- The version of one Reminder in effect, and whether its shared values
+-- are already the ones supplied. ApplyFromChain asks this to tell a replayed
 -- chain change from a real one: equal values mean there is nothing to
--- record, and different ones mean the version in effect is what the new
--- one is based on. No row means the object has no version in effect yet.
+-- record, and different ones mean the version in effect is what the new one
+-- is based on. No row means the object has no version in effect yet.
+--
+-- Only the shared columns are compared. They are the whole of what travels
+-- on chain; the private tier never does, so an organisation that did not
+-- propose a version holds none of its private values and comparing those
+-- would call every change it receives different.
 SELECT s.version,
        (s.invoice_id IS NOT DISTINCT FROM $2
         AND s.body IS NOT DISTINCT FROM $3
@@ -733,6 +903,64 @@ SELECT s.version,
         AND s.payload IS NOT DISTINCT FROM $6) AS matches
   FROM reminders s
  WHERE s.reminder_id = $1;
+
+-- name: ProbeReminderChainVersion :one
+-- What this organisation already holds for one version of a
+-- Reminder, taking a row lock on it: the status it is in, whether the
+-- transaction being recorded is already in its trail, and whether its shared
+-- values are the ones the event carries. RecordFromChain asks this first —
+-- no row means the version is new here and has to be written; a replay means
+-- there is nothing to do; and values that differ mean the two organisations
+-- are not looking at the same proposal.
+SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.invoice_id IS NOT DISTINCT FROM $4
+        AND h.body IS NOT DISTINCT FROM $5
+        AND h.priority IS NOT DISTINCT FROM $6
+        AND h.due_at IS NOT DISTINCT FROM $7
+        AND h.payload IS NOT DISTINCT FROM $8) AS matches
+  FROM reminders_history h
+ WHERE h.reminder_id = $1 AND h.version = $2
+   FOR UPDATE;
+
+-- name: RecordReminderChainVersion :one
+-- Writes a version that arrived from the chain: the shared values from the
+-- event, source CHAIN, the status the chain says it is in, and the one
+-- transaction that carried it as the start of its trail.
+INSERT INTO reminders_history (
+  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CASE WHEN $14::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$14::bytea] END, $15::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+RETURNING version;
+
+-- name: AdvanceReminderChainVersion :execrows
+-- Records one chain step on a version this organisation already holds: the
+-- status it has reached, the transaction appended to its trail and the
+-- decision appended to its actions. The snapshot is not touched — whoever
+-- proposed the version is who holds its values, and reminders_history_guard
+-- would refuse a change to them past DRAFT anyway.
+--
+-- The WHERE narrows to the open statuses, so a step can never reopen a
+-- version that was rejected or one the database has already applied.
+UPDATE reminders_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE reminder_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');
+
+-- name: DiscardReminderDraft :execrows
+-- Deletes an abandoned draft, and only a draft. A draft that is thrown away
+-- should not hold the version number it was given — the next proposal takes
+-- it instead, so the numbers this organisation allocates stay the ones the
+-- chain will carry. Every other version is kept: a proposal that was
+-- submitted, even one that was rejected, is part of the record.
+DELETE FROM reminders_history
+ WHERE reminder_id = $1
+   AND version = $2
+   AND status = 'DRAFT';
 
 -- name: SetReminderStatus :execrows
 -- Moves one version between the statuses the application owns and appends
@@ -756,7 +984,7 @@ UPDATE reminders_history
 INSERT INTO reminders (
   reminder_id, invoice_id, body, priority, due_at, payload, version, tx_hash, remark
 )
-SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hash, h.remark
+SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2
     ON CONFLICT (reminder_id) DO UPDATE SET
@@ -785,7 +1013,7 @@ SELECT h.reminder_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -812,7 +1040,7 @@ SELECT h.reminder_id,
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,

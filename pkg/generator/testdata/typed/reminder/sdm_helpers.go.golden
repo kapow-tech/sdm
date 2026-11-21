@@ -56,13 +56,8 @@ const (
 	sdmCodeReservedStatus  = "SD003"
 	sdmCodeFrozen          = "SD004"
 	sdmCodeMismatch        = "SD005"
+	sdmCodeTxHashes        = "SD006"
 	sdmCodeUniqueViolation = "23505"
-)
-
-// The two values of the history table's source column.
-const (
-	sdmSourceUser  = "USER"
-	sdmSourceChain = "CHAIN"
 )
 
 // sdmTypedErr turns a Postgres error into one of pkg/sdm's sentinels, wrapped
@@ -88,6 +83,8 @@ func sdmTypedErr(err error) error {
 		return fmt.Errorf("%w: %s", sdm.ErrSnapshotFrozen, pg.Message)
 	case sdmCodeMismatch:
 		return fmt.Errorf("%w: %s", sdm.ErrVersionMismatch, pg.Message)
+	case sdmCodeTxHashes:
+		return fmt.Errorf("%w: %s", sdm.ErrTxHashesAppendOnly, pg.Message)
 	case sdmCodeUniqueViolation:
 		// The partial unique index on the open statuses is the usual one. The
 		// primary key of a history table is the other: two writers proposing a

@@ -12,7 +12,7 @@ registry/registry.proto
   │  sdm generate  (engine: sqlc, storage: typed-versioned)
   ├─────────────────────────► sql/schema/registry_sdm_schema.sql   tables, indexes, triggers
   ├─────────────────────────► sql/query/registry_sdm_queries.sql   the statements the repo runs
-  ├─────────────────────────► sql/migrations/00001_registry.sql    goose, declarative
+  ├─────────────────────────► sql/migrations/0000N_registry*.sql   goose, declarative
   ├─────────────────────────► sqlc.yaml
   ├─────────────────────────► registry/registry.pb.go              protoc-gen-go
   ├─────────────────────────► registry/registry_sdm_repo.go        the repo
@@ -70,6 +70,22 @@ a second open proposal (`ErrOpenProposal`), applying something rejected
 a snapshot that has left DRAFT. Plus `ApplyFromChain` replayed with the same
 values adding no second version, and `AsOf` across a change.
 
+**`chain_test.go`** — the chain-driven half of the write path, which is where
+the private tier earns its keep. An organisation that did not propose a change
+records every step of its approval with its pii columns `NULL`, and applying it
+writes the shared row and no private row. The organisation that did propose it
+has the chain step land on its own draft rather than on a second version, and
+keeps its private values through a later change made elsewhere — carried
+forward from its own private row, because the event cannot carry them. Then
+each way it can go wrong: a step whose shared values differ from the recorded
+version's (`ErrChainMismatch`), an event numbered something other than the next
+version (`ErrVersionDrift`), one based on a version that is no longer in effect
+(`ErrStale`), a `DRAFT` or a database-owned status offered from the chain
+(`ErrBadStatus`). Plus a replayed event recording nothing twice, `tx_hashes`
+refusing to be shortened or reordered while accepting an append,
+`DiscardDraft` giving a version number back and refusing anything that is not
+a draft, and a rejection leaving nothing in effect while keeping its number.
+
 **`read_test.go`** — the read surface and the constraints. The three entity
 kinds and what distinguishes them, a field-by-field round trip proving each
 type recovers the value it was given, `List` narrowed on a column of either
@@ -87,9 +103,9 @@ On the machine this was written on, with 20k objects:
 
 | Read | Median | p95 |
 |---|---|---|
-| `Get` by primary key | 0.46 ms | 0.72 ms |
-| page sorted by an indexed timestamp | 2.51 ms | 3.04 ms |
-| lookup by a `query_index` column | 0.69 ms | 0.98 ms |
+| `Get` by primary key | 0.31 ms | 0.47 ms |
+| page sorted by an indexed timestamp | 2.02 ms | 2.60 ms |
+| lookup by a `query_index` column | 0.65 ms | 0.80 ms |
 
 `Apply` sends four statements: begin, one write per current table, commit. The
 snapshot is copied from the history row inside the database and the promotion
@@ -102,7 +118,10 @@ happens in a trigger, so neither costs a round trip.
   test on the same definition the bindings were generated from.
 - Each test run tags its object ids with a nonce, so a second `go test` against
   a database that was not dropped in between does not collide with what the
-  first one left.
+  first one left. The harness also keeps its own record of which migrations it
+  has applied, the way goose keeps `goose_db_version`: the first migration
+  creates its objects with `IF NOT EXISTS`, but a later one that alters them
+  cannot, so a re-run would otherwise fail on the second pass.
 - `TestJSONNormalised` documents the one thing that does not round-trip byte
   for byte: a JSONB column reparses the document and renders it in Postgres's
   own form. Nothing compares those fields as text — `ApplyFromChain` asks the

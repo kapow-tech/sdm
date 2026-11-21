@@ -33,8 +33,8 @@ type InvoicesHistory struct {
 	InvoiceID     string             `json:"invoice_id"`
 	Version       int32              `json:"version"`
 	BaseVersion   pgtype.Int4        `json:"base_version"`
-	SellerGst     string             `json:"seller_gst"`
-	BuyerName     string             `json:"buyer_name"`
+	SellerGst     pgtype.Text        `json:"seller_gst"`
+	BuyerName     pgtype.Text        `json:"buyer_name"`
 	OrgID         string             `json:"org_id"`
 	Amount        pgtype.Numeric     `json:"amount"`
 	Currency      string             `json:"currency"`
@@ -53,12 +53,12 @@ type InvoicesHistory struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 }
 
 type InvoicesPrivate struct {
@@ -89,12 +89,12 @@ type OrganisationsHistory struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 }
 
 type Reminder struct {
@@ -122,10 +122,10 @@ type RemindersHistory struct {
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
-	TxHash        []byte             `json:"tx_hash"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 }

@@ -172,6 +172,22 @@ func typedTierFields(msg *protogen.Message, private bool) []*protogen.Field {
 	return out
 }
 
+// typedSharedSnapshotFields returns the snapshot fields on the shared current
+// table: everything except the (sdm.pii) tier. These are the columns a change
+// arriving over the chain carries — every organisation sees them, and they are
+// what RecordFromChain compares a recorded version against.
+func typedSharedSnapshotFields(msg *protogen.Message) []*protogen.Field {
+	return typedTierFields(msg, false)
+}
+
+// typedPiiSnapshotFields returns the snapshot fields on <name>s_private, empty
+// for an entity without a private tier. In the history table these columns are
+// nullable: an organisation that did not propose a version never holds its
+// private values, and NULL is how it records not holding them.
+func typedPiiSnapshotFields(msg *protogen.Message) []*protogen.Field {
+	return typedTierFields(msg, true)
+}
+
 // typedIndexedFields returns the fields List may filter and sort on: the
 // primary key and every column carrying an index or a uniqueness constraint.
 // Restricting List to these is what keeps a sorted page an index scan instead
@@ -318,7 +334,7 @@ func typedBindExpr(field *protogen.Field, n int) string {
 // version bookkeeping on the current tables and the proposal bookkeeping on
 // the history table. A proto field may not be named after any of them.
 var typedReservedColumnList = []string{
-	"version", "base_version", "tx_hash", "remark", "status",
+	"version", "base_version", "tx_hash", "tx_hashes", "remark", "status",
 	"effective_from", "effective_to", "source",
 	"proposed_by", "proposed_by_org", "proposed_at", "actions",
 }

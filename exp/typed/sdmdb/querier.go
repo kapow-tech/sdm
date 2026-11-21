@@ -9,6 +9,33 @@ import (
 )
 
 type Querier interface {
+	// Records one chain step on a version this organisation already holds: the
+	// status it has reached, the transaction appended to its trail and the
+	// decision appended to its actions. The snapshot is not touched — whoever
+	// proposed the version is who holds its values, and invoices_history_guard
+	// would refuse a change to them past DRAFT anyway.
+	//
+	// The WHERE narrows to the open statuses, so a step can never reopen a
+	// version that was rejected or one the database has already applied.
+	AdvanceInvoiceChainVersion(ctx context.Context, arg AdvanceInvoiceChainVersionParams) (int64, error)
+	// Records one chain step on a version this organisation already holds: the
+	// status it has reached, the transaction appended to its trail and the
+	// decision appended to its actions. The snapshot is not touched — whoever
+	// proposed the version is who holds its values, and organisations_history_guard
+	// would refuse a change to them past DRAFT anyway.
+	//
+	// The WHERE narrows to the open statuses, so a step can never reopen a
+	// version that was rejected or one the database has already applied.
+	AdvanceOrganisationChainVersion(ctx context.Context, arg AdvanceOrganisationChainVersionParams) (int64, error)
+	// Records one chain step on a version this organisation already holds: the
+	// status it has reached, the transaction appended to its trail and the
+	// decision appended to its actions. The snapshot is not touched — whoever
+	// proposed the version is who holds its values, and reminders_history_guard
+	// would refuse a change to them past DRAFT anyway.
+	//
+	// The WHERE narrows to the open statuses, so a step can never reopen a
+	// version that was rejected or one the database has already applied.
+	AdvanceReminderChainVersion(ctx context.Context, arg AdvanceReminderChainVersionParams) (int64, error)
 	// Writes the shared tier of one approved version into invoices.
 	// The values are copied from the history row inside the database, so the
 	// current row holds exactly what was approved; invoices_apply_version then
@@ -20,6 +47,11 @@ type Querier interface {
 	// current row holds exactly what was approved; invoices_apply_version then
 	// checks that the version may take effect and marks it EFFECTIVE, retiring
 	// the one it replaces. Affects no rows when that version does not exist.
+	//
+	// It also affects no rows when the version's private columns are all NULL:
+	// this organisation does not hold the private data for it, which is the
+	// normal case for a change another organisation proposed. The shared row is
+	// written either way, and that is what puts the version into effect.
 	ApplyInvoicePrivate(ctx context.Context, arg ApplyInvoicePrivateParams) (int64, error)
 	// Writes the shared tier of one approved version into organisations.
 	// The values are copied from the history row inside the database, so the
@@ -42,6 +74,24 @@ type Querier interface {
 	// How many Reminder objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountReminders(ctx context.Context) (int64, error)
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every other version is kept: a proposal that was
+	// submitted, even one that was rejected, is part of the record.
+	DiscardInvoiceDraft(ctx context.Context, arg DiscardInvoiceDraftParams) (int64, error)
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every other version is kept: a proposal that was
+	// submitted, even one that was rejected, is part of the record.
+	DiscardOrganisationDraft(ctx context.Context, arg DiscardOrganisationDraftParams) (int64, error)
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every other version is kept: a proposal that was
+	// submitted, even one that was rejected, is part of the record.
+	DiscardReminderDraft(ctx context.Context, arg DiscardReminderDraftParams) (int64, error)
 	// Reads the version of one Invoice that is in effect: the typed snapshot of both tiers,
 	// the version number it holds, and the transaction and remark that
 	// produced it.
@@ -51,6 +101,10 @@ type Querier interface {
 	// not candidates. The periods abut and do not overlap, so a date before the
 	// first version returns nothing and any later date returns exactly one row.
 	GetInvoiceAsOf(ctx context.Context, arg GetInvoiceAsOfParams) (GetInvoiceAsOfRow, error)
+	// Which version of one Invoice is in effect, and nothing else. The
+	// chain path asks this to check an event's base_version against the version
+	// it would replace. No row means the object has no version in effect yet.
+	GetInvoiceCurrentVersion(ctx context.Context, invoiceID string) (int32, error)
 	// One named version of one Invoice, whatever its status.
 	GetInvoiceVersion(ctx context.Context, arg GetInvoiceVersionParams) (GetInvoiceVersionRow, error)
 	// The version in effect together with the open proposal, if there is one.
@@ -68,6 +122,10 @@ type Querier interface {
 	// not candidates. The periods abut and do not overlap, so a date before the
 	// first version returns nothing and any later date returns exactly one row.
 	GetOrganisationAsOf(ctx context.Context, arg GetOrganisationAsOfParams) (GetOrganisationAsOfRow, error)
+	// Which version of one Organisation is in effect, and nothing else. The
+	// chain path asks this to check an event's base_version against the version
+	// it would replace. No row means the object has no version in effect yet.
+	GetOrganisationCurrentVersion(ctx context.Context, orgID string) (int32, error)
 	// One named version of one Organisation, whatever its status.
 	GetOrganisationVersion(ctx context.Context, arg GetOrganisationVersionParams) (GetOrganisationVersionRow, error)
 	// The version in effect together with the open proposal, if there is one.
@@ -84,31 +142,38 @@ type Querier interface {
 	// Only applied versions have a period, so drafts and rejected proposals are
 	// not candidates. The periods abut and do not overlap, so a date before the
 	// first version returns nothing and any later date returns exactly one row.
-	GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams) (RemindersHistory, error)
+	GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams) (GetReminderAsOfRow, error)
+	// Which version of one Reminder is in effect, and nothing else. The
+	// chain path asks this to check an event's base_version against the version
+	// it would replace. No row means the object has no version in effect yet.
+	GetReminderCurrentVersion(ctx context.Context, reminderID string) (int32, error)
 	// One named version of one Reminder, whatever its status.
-	GetReminderVersion(ctx context.Context, arg GetReminderVersionParams) (RemindersHistory, error)
+	GetReminderVersion(ctx context.Context, arg GetReminderVersionParams) (GetReminderVersionRow, error)
 	// The version in effect together with the open proposal, if there is one.
 	// Both sides are optional: an object whose first version is still a draft
 	// has a proposal and no current row, and an object nobody is editing has a
 	// current row and no proposal. At most one proposal can be open, which is
 	// what reminders_history_one_open enforces.
 	GetReminderWithOpen(ctx context.Context, dollar_1 string) (GetReminderWithOpenRow, error)
-	// Writes one version of an Invoice into the history table: the
-	// full typed snapshot plus who proposed it and what it was based on. The
-	// status arrives as a parameter, and invoices_history_guard rejects the two
-	// values only the database may assign. actions starts empty and SetStatus
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot of both tiers, plus who proposed it and what it
+	// was based on. The status arrives as a parameter, and invoices_history_guard
+	// rejects the two values only the database may assign. actions starts empty
+	// and SetStatus appends to it; tx_hashes starts empty and the chain path
 	// appends to it.
 	InsertInvoiceVersion(ctx context.Context, arg InsertInvoiceVersionParams) (int32, error)
-	// Writes one version of an Organisation into the history table: the
-	// full typed snapshot plus who proposed it and what it was based on. The
-	// status arrives as a parameter, and organisations_history_guard rejects the two
-	// values only the database may assign. actions starts empty and SetStatus
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot, plus who proposed it and what it
+	// was based on. The status arrives as a parameter, and organisations_history_guard
+	// rejects the two values only the database may assign. actions starts empty
+	// and SetStatus appends to it; tx_hashes starts empty and the chain path
 	// appends to it.
 	InsertOrganisationVersion(ctx context.Context, arg InsertOrganisationVersionParams) (int32, error)
-	// Writes one version of a Reminder into the history table: the
-	// full typed snapshot plus who proposed it and what it was based on. The
-	// status arrives as a parameter, and reminders_history_guard rejects the two
-	// values only the database may assign. actions starts empty and SetStatus
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot, plus who proposed it and what it
+	// was based on. The status arrives as a parameter, and reminders_history_guard
+	// rejects the two values only the database may assign. actions starts empty
+	// and SetStatus appends to it; tx_hashes starts empty and the chain path
 	// appends to it.
 	InsertReminderVersion(ctx context.Context, arg InsertReminderVersionParams) (int32, error)
 	// Every version of one Invoice, oldest first: the proposals that
@@ -132,7 +197,7 @@ type Querier interface {
 	// Every version of one Reminder, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
 	// took effect. Nothing is ever deleted from this table.
-	ListReminderHistory(ctx context.Context, reminderID string) ([]RemindersHistory, error)
+	ListReminderHistory(ctx context.Context, reminderID string) ([]ListReminderHistoryRow, error)
 	// One page of the Reminder rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
 	// ORDER BY its filter and order ask for; the column list and the join are
@@ -159,24 +224,79 @@ type Querier interface {
 	// to lock — and there reminders_history_one_open is what serialises the writers:
 	// the one that loses sees an open proposal.
 	LockReminderVersions(ctx context.Context, reminderID string) (int32, error)
-	// The version of one Invoice in effect, and whether its values are
-	// already the ones supplied. ApplyFromChain asks this to tell a replayed
+	// The version of one Invoice in effect, and whether its shared values
+	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 	// chain change from a real one: equal values mean there is nothing to
-	// record, and different ones mean the version in effect is what the new
-	// one is based on. No row means the object has no version in effect yet.
+	// record, and different ones mean the version in effect is what the new one
+	// is based on. No row means the object has no version in effect yet.
+	//
+	// Only the shared columns are compared. They are the whole of what travels
+	// on chain; the private tier never does, so an organisation that did not
+	// propose a version holds none of its private values and comparing those
+	// would call every change it receives different.
 	MatchInvoiceCurrent(ctx context.Context, arg MatchInvoiceCurrentParams) (MatchInvoiceCurrentRow, error)
-	// The version of one Organisation in effect, and whether its values are
-	// already the ones supplied. ApplyFromChain asks this to tell a replayed
+	// The version of one Organisation in effect, and whether its shared values
+	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 	// chain change from a real one: equal values mean there is nothing to
-	// record, and different ones mean the version in effect is what the new
-	// one is based on. No row means the object has no version in effect yet.
+	// record, and different ones mean the version in effect is what the new one
+	// is based on. No row means the object has no version in effect yet.
+	//
+	// Only the shared columns are compared. They are the whole of what travels
+	// on chain; the private tier never does, so an organisation that did not
+	// propose a version holds none of its private values and comparing those
+	// would call every change it receives different.
 	MatchOrganisationCurrent(ctx context.Context, arg MatchOrganisationCurrentParams) (MatchOrganisationCurrentRow, error)
-	// The version of one Reminder in effect, and whether its values are
-	// already the ones supplied. ApplyFromChain asks this to tell a replayed
+	// The version of one Reminder in effect, and whether its shared values
+	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 	// chain change from a real one: equal values mean there is nothing to
-	// record, and different ones mean the version in effect is what the new
-	// one is based on. No row means the object has no version in effect yet.
+	// record, and different ones mean the version in effect is what the new one
+	// is based on. No row means the object has no version in effect yet.
+	//
+	// Only the shared columns are compared. They are the whole of what travels
+	// on chain; the private tier never does, so an organisation that did not
+	// propose a version holds none of its private values and comparing those
+	// would call every change it receives different.
 	MatchReminderCurrent(ctx context.Context, arg MatchReminderCurrentParams) (MatchReminderCurrentRow, error)
+	// What this organisation already holds for one version of an
+	// Invoice, taking a row lock on it: the status it is in, whether the
+	// transaction being recorded is already in its trail, and whether its shared
+	// values are the ones the event carries. RecordFromChain asks this first —
+	// no row means the version is new here and has to be written; a replay means
+	// there is nothing to do; and values that differ mean the two organisations
+	// are not looking at the same proposal.
+	ProbeInvoiceChainVersion(ctx context.Context, arg ProbeInvoiceChainVersionParams) (ProbeInvoiceChainVersionRow, error)
+	// What this organisation already holds for one version of an
+	// Organisation, taking a row lock on it: the status it is in, whether the
+	// transaction being recorded is already in its trail, and whether its shared
+	// values are the ones the event carries. RecordFromChain asks this first —
+	// no row means the version is new here and has to be written; a replay means
+	// there is nothing to do; and values that differ mean the two organisations
+	// are not looking at the same proposal.
+	ProbeOrganisationChainVersion(ctx context.Context, arg ProbeOrganisationChainVersionParams) (ProbeOrganisationChainVersionRow, error)
+	// What this organisation already holds for one version of a
+	// Reminder, taking a row lock on it: the status it is in, whether the
+	// transaction being recorded is already in its trail, and whether its shared
+	// values are the ones the event carries. RecordFromChain asks this first —
+	// no row means the version is new here and has to be written; a replay means
+	// there is nothing to do; and values that differ mean the two organisations
+	// are not looking at the same proposal.
+	ProbeReminderChainVersion(ctx context.Context, arg ProbeReminderChainVersionParams) (ProbeReminderChainVersionRow, error)
+	// Writes a version that arrived from the chain: the shared values from the
+	// event, source CHAIN, the status the chain says it is in, and the one
+	// transaction that carried it as the start of its trail.
+	// The private tier is not on the event and never is: it is carried forward
+	// from this organisation's own invoices_private row, so an organisation
+	// that holds the private data keeps holding it across a change made
+	// elsewhere, and one that does not records NULL rather than a blank.
+	RecordInvoiceChainVersion(ctx context.Context, arg RecordInvoiceChainVersionParams) (int32, error)
+	// Writes a version that arrived from the chain: the shared values from the
+	// event, source CHAIN, the status the chain says it is in, and the one
+	// transaction that carried it as the start of its trail.
+	RecordOrganisationChainVersion(ctx context.Context, arg RecordOrganisationChainVersionParams) (int32, error)
+	// Writes a version that arrived from the chain: the shared values from the
+	// event, source CHAIN, the status the chain says it is in, and the one
+	// transaction that carried it as the start of its trail.
+	RecordReminderChainVersion(ctx context.Context, arg RecordReminderChainVersionParams) (int32, error)
 	// Moves one version between the statuses the application owns and appends
 	// the decision to actions. Which transitions are legal, who may make them
 	// and how many approvals a change needs are the application's to decide;

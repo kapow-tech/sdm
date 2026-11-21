@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS organisations_history (
   effective_from DATE,
   effective_to DATE,
   source TEXT CHECK (source IN ('USER', 'CHAIN')),
-  tx_hash BYTEA,
+  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',
   proposed_by TEXT,
   proposed_by_org TEXT,
   proposed_at TIMESTAMPTZ,
@@ -61,6 +61,16 @@ BEGIN
       USING ERRCODE = 'SD003';
   END IF;
 
+  -- tx_hashes records the chain transactions this version went through,
+  -- in order. A step may be appended; nothing may rewrite or drop one,
+  -- so the trail of how a version was approved cannot be edited after
+  -- the fact.
+  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]
+     IS DISTINCT FROM OLD.tx_hashes THEN
+    RAISE EXCEPTION 'sdm: organisations_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes
+      USING ERRCODE = 'SD006';
+  END IF;
+
   -- A draft is editable; once it is in approval or beyond, the values
   -- under review are what everyone approved or rejected.
   IF OLD.status <> 'DRAFT'
@@ -96,10 +106,13 @@ BEGIN
   END IF;
 
   -- Apply copies these from the history row, so a disagreement means
-  -- the current row was written by something else.
+  -- the current row was written by something else. tx_hash is the last
+  -- transaction recorded against the version: a version goes through
+  -- several on chain, and the current row carries the one that finished
+  -- it.
   IF TG_TABLE_NAME = 'organisations' THEN
-    IF NEW.tx_hash IS DISTINCT FROM h.tx_hash OR NEW.remark IS DISTINCT FROM h.remark THEN
-      RAISE EXCEPTION 'sdm: organisations.tx_hash and remark must match organisations_history % version %', NEW.org_id, NEW.version
+    IF NEW.tx_hash IS DISTINCT FROM h.tx_hashes[array_length(h.tx_hashes, 1)] OR NEW.remark IS DISTINCT FROM h.remark THEN
+      RAISE EXCEPTION 'sdm: organisations.tx_hash must be the last entry of organisations_history.tx_hashes, and remark must match, for % version %', NEW.org_id, NEW.version
         USING ERRCODE = 'SD005';
     END IF;
   END IF;
@@ -179,8 +192,8 @@ CREATE TABLE IF NOT EXISTS invoices_history (
   invoice_id TEXT NOT NULL,
   version INTEGER NOT NULL,
   base_version INTEGER,
-  seller_gst TEXT NOT NULL,
-  buyer_name TEXT NOT NULL,
+  seller_gst TEXT,
+  buyer_name TEXT,
   org_id TEXT NOT NULL,
   amount numeric(78,0) NOT NULL,
   currency char(3) NOT NULL CHECK (currency = upper(currency)),
@@ -199,7 +212,7 @@ CREATE TABLE IF NOT EXISTS invoices_history (
   effective_from DATE,
   effective_to DATE,
   source TEXT CHECK (source IN ('USER', 'CHAIN')),
-  tx_hash BYTEA,
+  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',
   proposed_by TEXT,
   proposed_by_org TEXT,
   proposed_at TIMESTAMPTZ,
@@ -243,6 +256,16 @@ BEGIN
       USING ERRCODE = 'SD003';
   END IF;
 
+  -- tx_hashes records the chain transactions this version went through,
+  -- in order. A step may be appended; nothing may rewrite or drop one,
+  -- so the trail of how a version was approved cannot be edited after
+  -- the fact.
+  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]
+     IS DISTINCT FROM OLD.tx_hashes THEN
+    RAISE EXCEPTION 'sdm: invoices_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes
+      USING ERRCODE = 'SD006';
+  END IF;
+
   -- A draft is editable; once it is in approval or beyond, the values
   -- under review are what everyone approved or rejected.
   IF OLD.status <> 'DRAFT'
@@ -278,10 +301,13 @@ BEGIN
   END IF;
 
   -- Apply copies these from the history row, so a disagreement means
-  -- the current row was written by something else.
+  -- the current row was written by something else. tx_hash is the last
+  -- transaction recorded against the version: a version goes through
+  -- several on chain, and the current row carries the one that finished
+  -- it.
   IF TG_TABLE_NAME = 'invoices' THEN
-    IF NEW.tx_hash IS DISTINCT FROM h.tx_hash OR NEW.remark IS DISTINCT FROM h.remark THEN
-      RAISE EXCEPTION 'sdm: invoices.tx_hash and remark must match invoices_history % version %', NEW.invoice_id, NEW.version
+    IF NEW.tx_hash IS DISTINCT FROM h.tx_hashes[array_length(h.tx_hashes, 1)] OR NEW.remark IS DISTINCT FROM h.remark THEN
+      RAISE EXCEPTION 'sdm: invoices.tx_hash must be the last entry of invoices_history.tx_hashes, and remark must match, for % version %', NEW.invoice_id, NEW.version
         USING ERRCODE = 'SD005';
     END IF;
   END IF;
@@ -358,7 +384,7 @@ CREATE TABLE IF NOT EXISTS reminders_history (
   effective_from DATE,
   effective_to DATE,
   source TEXT CHECK (source IN ('USER', 'CHAIN')),
-  tx_hash BYTEA,
+  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',
   proposed_by TEXT,
   proposed_by_org TEXT,
   proposed_at TIMESTAMPTZ,
@@ -400,6 +426,16 @@ BEGIN
       USING ERRCODE = 'SD003';
   END IF;
 
+  -- tx_hashes records the chain transactions this version went through,
+  -- in order. A step may be appended; nothing may rewrite or drop one,
+  -- so the trail of how a version was approved cannot be edited after
+  -- the fact.
+  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]
+     IS DISTINCT FROM OLD.tx_hashes THEN
+    RAISE EXCEPTION 'sdm: reminders_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes
+      USING ERRCODE = 'SD006';
+  END IF;
+
   -- A draft is editable; once it is in approval or beyond, the values
   -- under review are what everyone approved or rejected.
   IF OLD.status <> 'DRAFT'
@@ -435,10 +471,13 @@ BEGIN
   END IF;
 
   -- Apply copies these from the history row, so a disagreement means
-  -- the current row was written by something else.
+  -- the current row was written by something else. tx_hash is the last
+  -- transaction recorded against the version: a version goes through
+  -- several on chain, and the current row carries the one that finished
+  -- it.
   IF TG_TABLE_NAME = 'reminders' THEN
-    IF NEW.tx_hash IS DISTINCT FROM h.tx_hash OR NEW.remark IS DISTINCT FROM h.remark THEN
-      RAISE EXCEPTION 'sdm: reminders.tx_hash and remark must match reminders_history % version %', NEW.reminder_id, NEW.version
+    IF NEW.tx_hash IS DISTINCT FROM h.tx_hashes[array_length(h.tx_hashes, 1)] OR NEW.remark IS DISTINCT FROM h.remark THEN
+      RAISE EXCEPTION 'sdm: reminders.tx_hash must be the last entry of reminders_history.tx_hashes, and remark must match, for % version %', NEW.reminder_id, NEW.version
         USING ERRCODE = 'SD005';
     END IF;
   END IF;

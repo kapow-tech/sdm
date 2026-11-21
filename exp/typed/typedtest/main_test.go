@@ -93,15 +93,46 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// applyMigrations runs the Up section of every generated goose migration, in
-// order. The migrations are what sqlc reads as its schema, so applying them
-// rather than the schema file keeps the test on the same definition the
-// bindings were generated from.
+// applyMigrations runs the Up section of every generated goose migration that
+// has not been applied to this database yet, in order. The migrations are what
+// sqlc reads as its schema, so applying them rather than the schema file keeps
+// the test on the same definition the bindings were generated from.
+//
+// It keeps its own record of what it applied, the way goose keeps
+// goose_db_version: the first migration creates its objects with IF NOT
+// EXISTS, but a later one that alters them does not and cannot, so running the
+// tests twice against a database that was not dropped in between would fail on
+// the second pass without this.
 //
 // Each Up section is sent as one statement string over the simple protocol:
 // the sections hold several statements and $$-quoted plpgsql bodies, which
 // pgx's extended protocol will not take.
 func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE IF NOT EXISTS sdm_test_migrations (
+		  name       TEXT PRIMARY KEY,
+		  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`); err != nil {
+		return fmt.Errorf("creating the migration record: %w", err)
+	}
+	applied := map[string]bool{}
+	rows, err := pool.Query(ctx, `SELECT name FROM sdm_test_migrations`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		applied[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
 	dir := filepath.Join("..", "sql", "migrations")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -118,6 +149,9 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("no migrations in %s: run `make -C typed generate`", dir)
 	}
 	for _, name := range names {
+		if applied[name] {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			return err
@@ -128,6 +162,10 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 		if _, err := pool.Exec(ctx, up); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
+		}
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO sdm_test_migrations (name) VALUES ($1)`, name); err != nil {
+			return fmt.Errorf("recording %s: %w", name, err)
 		}
 	}
 	return nil
@@ -218,6 +256,24 @@ func sampleInvoice(id, orgID string) *registry.Invoice {
 
 // mustTimestamp is timestamppb.New, named so the fixtures read as data.
 func mustTimestamp(t time.Time) *timestamppb.Timestamp { return timestamppb.New(t) }
+
+// lastTxHash is the transaction that finished a version: the last entry of its
+// trail, which is what the current row carries. An empty trail has none.
+func lastTxHash(hashes [][]byte) []byte {
+	if len(hashes) == 0 {
+		return nil
+	}
+	return hashes[len(hashes)-1]
+}
+
+// hexes renders a transaction trail for a failure message.
+func hexes(hashes [][]byte) string {
+	parts := make([]string, 0, len(hashes))
+	for _, h := range hashes {
+		parts = append(parts, fmt.Sprintf("%x", h))
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
 
 // containsCode reports whether err is a Postgres error with this SQLSTATE.
 // The tests that write behind the repo's back check the code rather than the

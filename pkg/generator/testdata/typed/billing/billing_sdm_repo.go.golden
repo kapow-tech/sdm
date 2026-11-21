@@ -169,7 +169,7 @@ const (
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
-       h.tx_hash AS open_tx_hash,
+       h.tx_hashes AS open_tx_hashes,
        h.proposed_by AS open_proposed_by,
        h.proposed_by_org AS open_proposed_by_org,
        h.proposed_at AS open_proposed_at,
@@ -205,7 +205,7 @@ const (
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -214,15 +214,22 @@ const (
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2;`
 
-	// Writes one version of an Invoice into the history table: the
-	// full typed snapshot plus who proposed it and what it was based on. The
-	// status arrives as a parameter, and invoices_history_guard rejects the two
-	// values only the database may assign. actions starts empty and SetStatus
+	// Which version of one Invoice is in effect, and nothing else. The
+	// chain path asks this to check an event's base_version against the version
+	// it would replace. No row means the object has no version in effect yet.
+	getInvoiceCurrentVersionSQL = `SELECT version FROM invoices
+ WHERE invoice_id = $1;`
+
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot of both tiers, plus who proposed it and what it
+	// was based on. The status arrives as a parameter, and invoices_history_guard
+	// rejects the two values only the database may assign. actions starts empty
+	// and SetStatus appends to it; tx_hashes starts empty and the chain path
 	// appends to it.
 	insertInvoiceVersionSQL = `INSERT INTO invoices_history (
-  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, source, tx_hash, proposed_by, proposed_by_org, remark, proposed_at
+  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
 ) VALUES (
-  $1, $2, $3, $4, $5, $6, $7::text::numeric(78,0), $8::text::char(3), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, NOW()
+  $1, $2, $3, $4, $5, $6, $7::text::numeric(78,0), $8::text::char(3), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, 'USER', '{}', NOW()
 )
 RETURNING version;`
 
@@ -238,31 +245,101 @@ RETURNING version;`
  LIMIT 1
    FOR UPDATE;`
 
-	// The version of one Invoice in effect, and whether its values are
-	// already the ones supplied. ApplyFromChain asks this to tell a replayed
+	// The version of one Invoice in effect, and whether its shared values
+	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
 	// chain change from a real one: equal values mean there is nothing to
-	// record, and different ones mean the version in effect is what the new
-	// one is based on. No row means the object has no version in effect yet.
+	// record, and different ones mean the version in effect is what the new one
+	// is based on. No row means the object has no version in effect yet.
+	//
+	// Only the shared columns are compared. They are the whole of what travels
+	// on chain; the private tier never does, so an organisation that did not
+	// propose a version holds none of its private values and comparing those
+	// would call every change it receives different.
 	matchInvoiceCurrentSQL = `SELECT s.version,
-       (p.seller_gst IS NOT DISTINCT FROM $2
-        AND p.buyer_name IS NOT DISTINCT FROM $3
-        AND s.org_id IS NOT DISTINCT FROM $4
-        AND s.amount IS NOT DISTINCT FROM $5::text::numeric(78,0)
-        AND s.currency IS NOT DISTINCT FROM $6::text::char(3)
-        AND s.line_count IS NOT DISTINCT FROM $7
-        AND s.note IS NOT DISTINCT FROM $8
-        AND s.disputed IS NOT DISTINCT FROM $9
-        AND s.doc_hash IS NOT DISTINCT FROM $10
-        AND s.issued_at IS NOT DISTINCT FROM $11
-        AND s.settled_at IS NOT DISTINCT FROM $12
-        AND s.tags IS NOT DISTINCT FROM $13
-        AND s.kind IS NOT DISTINCT FROM $14
-        AND s.total IS NOT DISTINCT FROM $15
-        AND s.lines IS NOT DISTINCT FROM $16
-        AND s.metadata IS NOT DISTINCT FROM $17) AS matches
+       (s.org_id IS NOT DISTINCT FROM $2
+        AND s.amount IS NOT DISTINCT FROM $3::text::numeric(78,0)
+        AND s.currency IS NOT DISTINCT FROM $4::text::char(3)
+        AND s.line_count IS NOT DISTINCT FROM $5
+        AND s.note IS NOT DISTINCT FROM $6
+        AND s.disputed IS NOT DISTINCT FROM $7
+        AND s.doc_hash IS NOT DISTINCT FROM $8
+        AND s.issued_at IS NOT DISTINCT FROM $9
+        AND s.settled_at IS NOT DISTINCT FROM $10
+        AND s.tags IS NOT DISTINCT FROM $11
+        AND s.kind IS NOT DISTINCT FROM $12
+        AND s.total IS NOT DISTINCT FROM $13
+        AND s.lines IS NOT DISTINCT FROM $14
+        AND s.metadata IS NOT DISTINCT FROM $15) AS matches
   FROM invoices s
-  LEFT JOIN invoices_private p ON p.invoice_id = s.invoice_id
  WHERE s.invoice_id = $1;`
+
+	// What this organisation already holds for one version of an
+	// Invoice, taking a row lock on it: the status it is in, whether the
+	// transaction being recorded is already in its trail, and whether its shared
+	// values are the ones the event carries. RecordFromChain asks this first —
+	// no row means the version is new here and has to be written; a replay means
+	// there is nothing to do; and values that differ mean the two organisations
+	// are not looking at the same proposal.
+	probeInvoiceChainVersionSQL = `SELECT h.status,
+       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
+       (h.org_id IS NOT DISTINCT FROM $4
+        AND h.amount IS NOT DISTINCT FROM $5::text::numeric(78,0)
+        AND h.currency IS NOT DISTINCT FROM $6::text::char(3)
+        AND h.line_count IS NOT DISTINCT FROM $7
+        AND h.note IS NOT DISTINCT FROM $8
+        AND h.disputed IS NOT DISTINCT FROM $9
+        AND h.doc_hash IS NOT DISTINCT FROM $10
+        AND h.issued_at IS NOT DISTINCT FROM $11
+        AND h.settled_at IS NOT DISTINCT FROM $12
+        AND h.tags IS NOT DISTINCT FROM $13
+        AND h.kind IS NOT DISTINCT FROM $14
+        AND h.total IS NOT DISTINCT FROM $15
+        AND h.lines IS NOT DISTINCT FROM $16
+        AND h.metadata IS NOT DISTINCT FROM $17) AS matches
+  FROM invoices_history h
+ WHERE h.invoice_id = $1 AND h.version = $2
+   FOR UPDATE;`
+
+	// Writes a version that arrived from the chain: the shared values from the
+	// event, source CHAIN, the status the chain says it is in, and the one
+	// transaction that carried it as the start of its trail.
+	// The private tier is not on the event and never is: it is carried forward
+	// from this organisation's own invoices_private row, so an organisation
+	// that holds the private data keeps holding it across a change made
+	// elsewhere, and one that does not records NULL rather than a blank.
+	recordInvoiceChainVersionSQL = `INSERT INTO invoices_history (
+  invoice_id, version, base_version, seller_gst, buyer_name, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+)
+SELECT k.id, $2, $3, p.seller_gst, p.buyer_name, $4, $5::text::numeric(78,0), $6::text::char(3), $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, CASE WHEN $23::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$23::bytea] END, $24::jsonb, 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN invoices_private p ON p.invoice_id = k.id
+RETURNING version;`
+
+	// Records one chain step on a version this organisation already holds: the
+	// status it has reached, the transaction appended to its trail and the
+	// decision appended to its actions. The snapshot is not touched — whoever
+	// proposed the version is who holds its values, and invoices_history_guard
+	// would refuse a change to them past DRAFT anyway.
+	//
+	// The WHERE narrows to the open statuses, so a step can never reopen a
+	// version that was rejected or one the database has already applied.
+	advanceInvoiceChainVersionSQL = `UPDATE invoices_history
+   SET status = $3,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
+       actions = actions || $5::jsonb
+ WHERE invoice_id = $1
+   AND version = $2
+   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');`
+
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every other version is kept: a proposal that was
+	// submitted, even one that was rejected, is part of the record.
+	discardInvoiceDraftSQL = `DELETE FROM invoices_history
+ WHERE invoice_id = $1
+   AND version = $2
+   AND status = 'DRAFT';`
 
 	// Moves one version between the statuses the application owns and appends
 	// the decision to actions. Which transitions are legal, who may make them
@@ -284,7 +361,7 @@ RETURNING version;`
 	applyInvoiceSQL = `INSERT INTO invoices (
   invoice_id, org_id, amount, currency, line_count, note, disputed, doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata, version, tx_hash, remark
 )
-SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hash, h.remark
+SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
     ON CONFLICT (invoice_id) DO UPDATE SET
@@ -311,12 +388,18 @@ SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.dis
 	// current row holds exactly what was approved; invoices_apply_version then
 	// checks that the version may take effect and marks it EFFECTIVE, retiring
 	// the one it replaces. Affects no rows when that version does not exist.
+	//
+	// It also affects no rows when the version's private columns are all NULL:
+	// this organisation does not hold the private data for it, which is the
+	// normal case for a change another organisation proposed. The shared row is
+	// written either way, and that is what puts the version into effect.
 	applyInvoicePrivateSQL = `INSERT INTO invoices_private (
   invoice_id, seller_gst, buyer_name, version
 )
 SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND (h.seller_gst IS NOT NULL OR h.buyer_name IS NOT NULL)
     ON CONFLICT (invoice_id) DO UPDATE SET
        seller_gst = EXCLUDED.seller_gst,
        buyer_name = EXCLUDED.buyer_name,
@@ -348,7 +431,7 @@ SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -385,7 +468,7 @@ SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
        h.effective_from,
        h.effective_to,
        h.source,
-       h.tx_hash,
+       h.tx_hashes,
        h.proposed_by,
        h.proposed_by_org,
        h.proposed_at,
@@ -435,10 +518,15 @@ type InvoiceVersion struct {
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
-	// Source is USER for a proposal made here and CHAIN for a change that
-	// arrived from another organisation.
-	Source        *string
-	TxHash        []byte
+	// Source is USER for a proposal made here and CHAIN for a version this
+	// organisation first learned about from the chain.
+	Source *string
+	// TxHashes is every chain transaction recorded against this version, in
+	// the order they arrived: a version is proposed and then approved, each
+	// step in its own transaction. The current row carries the last of them.
+	// It is append-only — the database refuses a write that rewrites or drops
+	// an entry.
+	TxHashes      [][]byte
 	ProposedBy    *string
 	ProposedByOrg *string
 	ProposedAt    *time.Time
@@ -601,7 +689,7 @@ type invoiceVersionRow struct {
 	effectiveFrom *time.Time
 	effectiveTo   *time.Time
 	source        *string
-	txHash        []byte
+	txHashes      [][]byte
 	proposedBy    *string
 	proposedByOrg *string
 	proposedAt    *time.Time
@@ -631,7 +719,7 @@ func (r *invoiceVersionRow) dests() []any {
 		&r.lines,
 		&r.metadata,
 		&r.status, &r.effectiveFrom, &r.effectiveTo, &r.source,
-		&r.txHash, &r.proposedBy, &r.proposedByOrg, &r.proposedAt,
+		&r.txHashes, &r.proposedBy, &r.proposedByOrg, &r.proposedAt,
 		&r.actions, &r.remark,
 	}
 }
@@ -718,7 +806,7 @@ func (r *invoiceVersionRow) asVersion() (*InvoiceVersion, error) {
 		EffectiveFrom: r.effectiveFrom,
 		EffectiveTo:   r.effectiveTo,
 		Source:        r.source,
-		TxHash:        r.txHash,
+		TxHashes:      r.txHashes,
 		ProposedBy:    r.proposedBy,
 		ProposedByOrg: r.proposedByOrg,
 		ProposedAt:    r.proposedAt,
@@ -942,7 +1030,7 @@ func (r *InvoiceRepo) Propose(ctx context.Context, m *Invoice, baseVersion int32
 	o := sdm.ApplyProposeOptions(opts)
 	var allocated int32
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		v, err := r.proposeTx(ctx, tx, m, baseVersion, status, string(sdmSourceUser), nil, o)
+		v, err := r.proposeTx(ctx, tx, m, baseVersion, status, o)
 		allocated = v
 		return err
 	})
@@ -952,9 +1040,11 @@ func (r *InvoiceRepo) Propose(ctx context.Context, m *Invoice, baseVersion int32
 	return allocated, nil
 }
 
-// proposeTx allocates the next version number and writes the history row.
-// Propose and ApplyFromChain share it, which is why source, tx_hash and the
-// status arrive as arguments.
+// proposeTx allocates the next version number and writes the history row of
+// a proposal made here: source USER, an empty transaction trail and an empty
+// decision trail. A version arriving from the chain takes the other path,
+// recordFromChainTx, which carries the private tier forward instead of
+// writing it.
 //
 // The version number is allocated under a row lock on the newest version
 // rather than from an unguarded MAX: two proposals written at the same moment
@@ -962,7 +1052,7 @@ func (r *InvoiceRepo) Propose(ctx context.Context, m *Invoice, baseVersion int32
 // successor. For the first version of an object there is no row to lock, and
 // there invoices_history_one_open is what serialises them — the writer that
 // loses sees sdm.ErrOpenProposal.
-func (r *InvoiceRepo) proposeTx(ctx context.Context, tx pgx.Tx, m *Invoice, baseVersion int32, status sdm.ProposalStatus, source string, txHash []byte, o sdm.ProposeOptions) (int32, error) {
+func (r *InvoiceRepo) proposeTx(ctx context.Context, tx pgx.Tx, m *Invoice, baseVersion int32, status sdm.ProposalStatus, o sdm.ProposeOptions) (int32, error) {
 	var newest int32
 	switch err := tx.QueryRow(ctx, lockInvoiceVersionsSQL, m.InvoiceId).Scan(&newest); {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -1014,7 +1104,7 @@ func (r *InvoiceRepo) proposeTx(ctx context.Context, tx pgx.Tx, m *Invoice, base
 		_argTotal,
 		_argLines,
 		sdmTypedJSON(m.Metadata),
-		string(status), o.EffectiveFrom, source, txHash,
+		string(status), o.EffectiveFrom,
 		sdmTypedText(sdm.ActorFromContext(ctx)), sdmTypedText(sdm.ActorOrgFromContext(ctx)), o.Remark,
 	}
 	if err := tx.QueryRow(ctx, insertInvoiceVersionSQL, args...).Scan(&allocated); err != nil {
@@ -1081,8 +1171,9 @@ func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32
 	return nil
 }
 
-// applyTx is the body of Apply, so ApplyFromChain can propose and apply in one
-// transaction. Two statements for this entity, whatever the version number is.
+// applyTx is the body of Apply, so a caller driving its own transaction —
+// ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
+// Two statements for this entity, whatever the version number is.
 func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32) error {
 	tag, err := tx.Exec(ctx, applyInvoiceSQL, invoiceId, version)
 	if err != nil {
@@ -1097,23 +1188,275 @@ func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, 
 	return nil
 }
 
-// ApplyFromChain records a change made by another organisation and puts it
-// into effect in one transaction: a history row with source CHAIN, already
-// APPROVED and carrying the transaction that produced it, and then the apply.
-// There is nothing to approve — the decision was made elsewhere, and the chain
-// is what attests to it.
+// ApplyTx is Apply inside a transaction the caller is driving, for an applier
+// that records a chain step and puts the version into effect as one unit of
+// work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
+// is for a caller that wants to decide after recording, or to apply a version
+// it recorded earlier.
+func (r *InvoiceRepo) ApplyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32) error {
+	if err := r.applyTx(ctx, tx, invoiceId, version); err != nil {
+		return sdmTypedErr(err)
+	}
+	return nil
+}
+
+// applyIfApproved is the sdm.ApplyIfApproved() option: a version recorded as
+// APPROVED goes into effect in the transaction that recorded it. Any other
+// status is recorded and left alone.
+func (r *InvoiceRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, invoiceId string, version int32, status sdm.ProposalStatus, o sdm.ProposeOptions) error {
+	if !o.ApplyIfApproved || status != sdm.StatusApproved {
+		return nil
+	}
+	return r.applyTx(ctx, tx, invoiceId, version)
+}
+
+// DiscardDraft deletes an abandoned draft, and only a draft: it reports
+// sdm.ErrNotDraft for a version in any other status, including one that was
+// rejected. A draft thrown away should not keep the version number it was
+// given — the next proposal takes it instead, so the numbers allocated here
+// stay the ones the chain will carry, and RecordFromChain does not see a gap.
 //
-// It is a no-op, reporting the version already in effect, when the typed
+// It is the one way a row leaves the history table. Everything that was ever
+// submitted is kept.
+func (r *InvoiceRepo) DiscardDraft(ctx context.Context, invoiceId string, version int32) error {
+	tag, err := r.db.Exec(ctx, discardInvoiceDraftSQL, invoiceId, version)
+	if err != nil {
+		return sdmTypedErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: invoices_history %v version %d", sdm.ErrNotDraft, invoiceId, version)
+	}
+	return nil
+}
+
+// RecordFromChain records one step of a version's approval, as the chain
+// reports it. Every organisation's applier calls it for every event, so the
+// history tables of all of them agree about what version a change is and how
+// it was approved.
+//
+// m carries the shared fields. Its private fields are ignored: the private
+// tier never goes on chain, so there is nothing on the event to take them
+// from. A version this organisation does not have yet takes its private
+// columns from its own invoices_private row — so the organisation that
+// holds the private data keeps holding it across a change made elsewhere —
+// and records NULL when it holds none.
+//
+// version and baseVersion come from the event, not from here. A version this
+// organisation does not have yet has to be the next one it would allocate
+// (sdm.ErrVersionDrift otherwise) and has to be based on the version in effect
+// (sdm.ErrStale otherwise). One it already has — its own draft, or an earlier
+// step on someone else's proposal — has to carry the same shared values
+// (sdm.ErrChainMismatch otherwise); the step is then recorded on it.
+//
+// status is IN_APPROVAL, APPROVED or REJECTED. DRAFT is never recorded from the
+// chain — a draft is the one state that stays inside the organisation that
+// wrote it — and EFFECTIVE and SUPERSEDED stay the database's.
+//
+// It does not apply. Recording that a version is APPROVED and putting it into
+// effect are separate decisions; pass sdm.ApplyIfApproved() to make them one,
+// or call ApplyTx in the same transaction through RecordFromChainTx.
+//
+// Replaying an event is a no-op: a txHash already in the version's trail
+// returns nil without recording it twice.
+func (r *InvoiceRepo) RecordFromChain(ctx context.Context, m *Invoice, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error {
+	o := sdm.ApplyProposeOptions(opts)
+	return sdmTypedErr(sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		return r.recordFromChainTx(ctx, tx, m, version, baseVersion, status, txHash, action, o)
+	}))
+}
+
+// RecordFromChainTx is RecordFromChain inside a transaction the caller is
+// driving, so an applier can record a step, read the result and apply the
+// version as one unit of work.
+func (r *InvoiceRepo) RecordFromChainTx(ctx context.Context, tx pgx.Tx, m *Invoice, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error {
+	return sdmTypedErr(r.recordFromChainTx(ctx, tx, m, version, baseVersion, status, txHash, action, sdm.ApplyProposeOptions(opts)))
+}
+
+// recordFromChainTx is the body both exported forms share. It returns the
+// database's error unchanged; the callers translate it.
+func (r *InvoiceRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *Invoice, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, o sdm.ProposeOptions) error {
+	if !status.IsChainRecordable() {
+		return fmt.Errorf("%w: RecordFromChain takes %s, %s or %s, got %q", sdm.ErrBadStatus, sdm.StatusInApproval, sdm.StatusApproved, sdm.StatusRejected, status)
+	}
+	if version < 1 {
+		return fmt.Errorf("%w: a version is numbered from 1, got %d", sdm.ErrVersionDrift, version)
+	}
+	if action.Actor == "" {
+		action.Actor = sdm.ActorFromContext(ctx)
+	}
+	if action.ActorOrg == "" {
+		action.ActorOrg = sdm.ActorOrgFromContext(ctx)
+	}
+	if action.Decision == "" {
+		action.Decision = string(status)
+	}
+	if action.TxHash == nil {
+		action.TxHash = txHash
+	}
+	if action.At.IsZero() {
+		action.At = time.Now().UTC()
+	}
+	entry, err := sdmTypedAction(action)
+	if err != nil {
+		return err
+	}
+	var _argTotal []byte
+	if m.Total != nil {
+		_b, err := protojson.Marshal(m.Total)
+		if err != nil {
+			return err
+		}
+		_argTotal = _b
+	}
+	_argLines := []byte("[]")
+	if len(m.Lines) > 0 {
+		_parts := make([]string, 0, len(m.Lines))
+		for _, _item := range m.Lines {
+			_b, err := protojson.Marshal(_item)
+			if err != nil {
+				return err
+			}
+			_parts = append(_parts, string(_b))
+		}
+		_argLines = []byte("[" + strings.Join(_parts, ",") + "]")
+	}
+
+	// What this organisation already holds for the version, under a row lock.
+	probe := []any{m.InvoiceId, version, txHash,
+		m.OrgId,
+		m.Amount,
+		m.Currency,
+		m.LineCount,
+		m.Note,
+		m.Disputed,
+		m.DocHash,
+		sdmTypedTime(m.IssuedAt),
+		sdmTypedTime(m.SettledAt),
+		m.Tags,
+		m.Kind.String(),
+		_argTotal,
+		_argLines,
+		sdmTypedJSON(m.Metadata),
+	}
+	var (
+		recorded string
+		replay   bool
+		matches  bool
+	)
+	switch err := tx.QueryRow(ctx, probeInvoiceChainVersionSQL, probe...).Scan(&recorded, &replay, &matches); {
+	case errors.Is(err, pgx.ErrNoRows):
+		// Not here yet: written below, after the version number is checked.
+	case err != nil:
+		return err
+	case !matches:
+		return fmt.Errorf("%w: invoices_history %v version %d", sdm.ErrChainMismatch, m.InvoiceId, version)
+	case replay:
+		// This transaction is already in the version's trail.
+		return nil
+	default:
+		if !sdm.ProposalStatus(recorded).IsOpen() {
+			return fmt.Errorf("%w: invoices_history %v version %d is %s", sdm.ErrNotOpen, m.InvoiceId, version, recorded)
+		}
+		tag, err := tx.Exec(ctx, advanceInvoiceChainVersionSQL, m.InvoiceId, version, string(status), txHash, entry)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: invoices_history %v version %d", sdm.ErrNotOpen, m.InvoiceId, version)
+		}
+		return r.applyIfApproved(ctx, tx, m.InvoiceId, version, status, o)
+	}
+
+	// A version this organisation does not have. It has to be the one it would
+	// allocate next: a number it has already used, or one beyond the next,
+	// means its history and the chain's have diverged.
+	var newest int32
+	switch err := tx.QueryRow(ctx, lockInvoiceVersionsSQL, m.InvoiceId).Scan(&newest); {
+	case errors.Is(err, pgx.ErrNoRows):
+		newest = 0
+	case err != nil:
+		return err
+	}
+	if version != newest+1 {
+		return fmt.Errorf("%w: invoices_history %v: the chain says version %d, the next one here is %d", sdm.ErrVersionDrift, m.InvoiceId, version, newest+1)
+	}
+
+	// And it has to be based on the version in effect, or applying it would
+	// discard whatever happened in between.
+	var current int32
+	switch err := tx.QueryRow(ctx, getInvoiceCurrentVersionSQL, m.InvoiceId).Scan(&current); {
+	case errors.Is(err, pgx.ErrNoRows):
+		current = 0
+	case err != nil:
+		return err
+	}
+	if baseVersion != current {
+		return fmt.Errorf("%w: invoices_history %v version %d is based on %d, the version in effect is %d", sdm.ErrStale, m.InvoiceId, version, baseVersion, current)
+	}
+	var base *int32
+	if baseVersion > 0 {
+		base = &baseVersion
+	}
+
+	args := []any{
+		m.InvoiceId, version, base,
+		m.OrgId,
+		m.Amount,
+		m.Currency,
+		m.LineCount,
+		m.Note,
+		m.Disputed,
+		m.DocHash,
+		sdmTypedTime(m.IssuedAt),
+		sdmTypedTime(m.SettledAt),
+		m.Tags,
+		m.Kind.String(),
+		_argTotal,
+		_argLines,
+		sdmTypedJSON(m.Metadata),
+		string(status), o.EffectiveFrom,
+		sdmTypedText(action.Actor), sdmTypedText(action.ActorOrg), o.Remark,
+		txHash, entry,
+	}
+	var written int32
+	if err := tx.QueryRow(ctx, recordInvoiceChainVersionSQL, args...).Scan(&written); err != nil {
+		return err
+	}
+	return r.applyIfApproved(ctx, tx, m.InvoiceId, version, status, o)
+}
+
+// ApplyFromChain records a change another organisation made and puts it into
+// effect in one transaction, allocating the version number itself: the whole
+// of RecordFromChain and Apply for a caller that has the new values and the
+// transaction that carried them but not a version number to go with them.
+// Where the chain reports version numbers, RecordFromChain is the one to use —
+// it records each step and checks the numbers against the chain's.
+//
+// It is a no-op, reporting the version already in effect, when the shared
 // values equal what the current row holds: replaying the chain must not add a
-// version per replay. The comparison happens in the database, column by
-// column, so a value Postgres stores in its own form — a JSONB document
-// reparsed, a numeric without its leading zeros, a padded char(n) — still
-// counts as equal to the value that produced it.
+// version per replay. Only the shared values are compared — they are the whole
+// of what travels on chain — and the comparison happens in the database,
+// column by column, so a value Postgres stores in its own form (a JSONB
+// document reparsed, a numeric without its leading zeros, a padded char(n))
+// still counts as equal to the value that produced it.
+//
+// The private tier is carried forward from this organisation's own
+// invoices_private row and is never written from m, so a change made
+// elsewhere cannot blank the private values of the organisation that holds
+// them — and an organisation that holds none keeps none.
 func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, actorOrg string, txHash []byte, remark string) (int32, error) {
 	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
-	o := sdm.ProposeOptions{}
+	o := sdm.ProposeOptions{ApplyIfApproved: true}
 	if remark != "" {
 		o.Remark = &remark
+	}
+	action := sdm.Action{
+		Actor:    actor,
+		ActorOrg: actorOrg,
+		Decision: string(sdm.StatusApproved),
+		Remark:   remark,
+		TxHash:   txHash,
+		At:       time.Now().UTC(),
 	}
 	var effective int32
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
@@ -1139,8 +1482,6 @@ func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, act
 		}
 		matchArgs := []any{
 			m.InvoiceId,
-			m.SellerGst,
-			m.BuyerName,
 			m.OrgId,
 			m.Amount,
 			m.Currency,
@@ -1174,11 +1515,15 @@ func (r *InvoiceRepo) ApplyFromChain(ctx context.Context, m *Invoice, actor, act
 		default:
 			base = current
 		}
-		version, err := r.proposeTx(ctx, tx, m, base, sdm.StatusApproved, string(sdmSourceChain), txHash, o)
-		if err != nil {
+		var newest int32
+		switch err := tx.QueryRow(ctx, lockInvoiceVersionsSQL, m.InvoiceId).Scan(&newest); {
+		case errors.Is(err, pgx.ErrNoRows):
+			newest = 0
+		case err != nil:
 			return err
 		}
-		if err := r.applyTx(ctx, tx, m.InvoiceId, version); err != nil {
+		version := newest + 1
+		if err := r.recordFromChainTx(ctx, tx, m, version, base, sdm.StatusApproved, txHash, action, o); err != nil {
 			return err
 		}
 		effective = version

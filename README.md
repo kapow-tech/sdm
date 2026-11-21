@@ -318,7 +318,8 @@ decision about the project, not a tuning knob.
 | `NOT NULL`, `CHECK`, `UNIQUE`, foreign keys | not possible | ordinary column and table constraints |
 | History | one row per field change | one row per version, holding the full typed snapshot |
 | Versions | `MAX(version) + 1` in a trigger, per `(key, field_name)` | allocated under a row lock, per object |
-| Writes | `SaveAll` — the values go in | `Propose` → `SetStatus` → `Apply` — a change is proposed, decided on, then put into effect |
+| Writes | `SaveAll` — the values go in | `Propose` → the chain approves → `Apply` — a change is proposed, decided on, then put into effect |
+| Approvals | not a concept | on chain; `RecordFromChain` records each step into every organisation's own history |
 
 Measured in a consumer with 20k invoices (240k chain rows):
 
@@ -436,9 +437,10 @@ remark    text    the remark of the version in effect
 ```
 
 **`<name>s_private`** — the same row's pii tier, with `version` and nothing
-else added. It has **no** foreign key to the shared table, deliberately: it is
-written before the chain confirms the shared row, and has to survive a rebuild
-of it.
+else added. It keeps each field's declared `NOT NULL`: the table is only
+written where the private values exist. It has **no** foreign key to the
+shared table, deliberately: it is written before the chain confirms the shared
+row, and has to survive a rebuild of it.
 
 **`<name>s_history`** — one row per version, kept forever:
 
@@ -446,18 +448,36 @@ of it.
 <pk>, version                 primary key (<pk>, version)
 base_version      int         the version this one was proposed against;
                               NULL for the first
-<every field>                 the full typed snapshot, both tiers together
+<shared fields>               the typed snapshot, declared nullability kept
+<pii fields>                  the same, but always nullable — see below
 status            text        NOT NULL, CHECK over the six statuses below
 effective_from    date        when this version took effect
 effective_to      date        when it stopped; NULL while it still is
 source            text        CHECK ('USER', 'CHAIN')
-tx_hash           bytea
+tx_hashes         bytea[]     NOT NULL DEFAULT '{}' — every chain transaction
+                              this version went through, in order; append-only
 proposed_by       text
 proposed_by_org   text
 proposed_at       timestamptz
 actions           jsonb       NOT NULL DEFAULT '[]' — the decision trail
 remark            text
 ```
+
+Every pii column is nullable here whatever the proto field says, and that is
+the one asymmetry in the layout worth knowing about. Approvals happen on chain
+and **every** organisation records every step, but only the one that proposed a
+version holds its private values. `NULL` is how the others record not holding
+them — the alternative is storing `''` and `0`, which is the thing this layout
+exists to stop. `<name>s_private` keeps its `NOT NULL` because applying a
+version whose private columns are all `NULL` writes no private row at all.
+
+`tx_hashes` is a trail rather than a single hash because a version goes through
+several transactions: proposed, then approved by each organisation that has to.
+The history guard allows appending to it and nothing else — not a rewrite, not
+a reorder, not a truncation — so how a version was approved cannot be edited
+after the fact. The current row's `tx_hash` is the last entry of the version in
+effect, the transaction that finished it. An `sdm.Action` may carry its own
+`TxHash`, which is what says which step each entry belongs to.
 
 Plus two indexes on the history table: `<name>s_history_one_open`, a partial
 unique index on the primary key where the status is one of the open ones, which
@@ -470,12 +490,20 @@ rename every caller has to learn about.
 ### Who owns which status
 
 ```
-                 ┌──────── the application's ────────┐  ┌─ the database's ─┐
-   Propose ─────► DRAFT ──► IN_APPROVAL ──► APPROVED ─────► EFFECTIVE
-                    │             │             │               │
-                    └─────────────┴──► REJECTED │               ▼
+                  ┌─ here ─┐ ┌───── on chain ──────┐  ┌─ the database's ─┐
+   Propose ───────► DRAFT ───► IN_APPROVAL ──► APPROVED ───► EFFECTIVE
+                       │            │             │              │
+      DiscardDraft ◄───┘            └──► REJECTED │              ▼
                                                             SUPERSEDED
+                     ╰─ RecordFromChain records each step ─╯
 ```
+
+`DRAFT` is the only status an organisation holds alone. Every step after it
+happens on chain — including an organisation's own maker/checker — and every
+organisation's gateway applier records each event into its own history table
+with `RecordFromChain`. So the history tables of all of them agree about what
+version a change is and how it was approved, and a version that was never
+submitted never leaves the organisation that wrote it.
 
 The application sets `DRAFT`, `IN_APPROVAL`, `APPROVED` and `REJECTED`. The
 database does not check the transitions between them — which ones are legal,
@@ -499,9 +527,9 @@ current table(s) then:
    versions applied on the same day leave the earlier one with an empty period
    and `AsOf` on that day answers with the later: within a day, the version in
    effect is the last one applied. `History` still has every one of them;
-5. requires the current row's `tx_hash` and `remark` to equal history row `N`'s.
-   `Apply` copies both from it inside the database, so a row that disagrees was
-   written by something else.
+5. requires the current row's `remark` to equal history row `N`'s, and its
+   `tx_hash` to be the last entry of `N.tx_hashes`. `Apply` copies both from it
+   inside the database, so a row that disagrees was written by something else.
 
 Steps 2 to 4 happen exactly once per version even for an entity with two
 current tables: whichever is written first does the promotion, and the second
@@ -510,8 +538,13 @@ finds it done.
 The application cannot set the two statuses the database owns by any route. A
 trigger on the history table rejects them on insert, and on update unless the
 promotion above is what is doing it. The same trigger freezes a version's
-snapshot once it leaves `DRAFT`: a draft is editable, and what is under review
-is what everyone approved or rejected.
+snapshot once it leaves `DRAFT`, and keeps `tx_hashes` append-only: a draft is
+editable, and what is under review is what everyone approved or rejected.
+
+Recording that a version is `APPROVED` and putting it into effect are separate
+decisions. `RecordFromChain` records; `Apply` is what makes the version the one
+in effect. Pass `sdm.ApplyIfApproved()` to do both in the transaction that
+recorded the step, or use `RecordFromChainTx` and `ApplyTx` to drive your own.
 
 ### Repo API
 
@@ -524,13 +557,20 @@ GetWithOpen(ctx, id <pk>) (*XCurrent, *XVersion, error)
 List(ctx, XFilter, XOrder, sdm.Page) ([]XCurrent, error)
 Count(ctx, XFilter) (int64, error)
 
-// writes — this organisation's own changes
+// writes — this organisation's own draft
 Propose(ctx, m *X, baseVersion int32, status sdm.ProposalStatus,
         opts ...sdm.ProposeOption) (int32, error)
 SetStatus(ctx, id <pk>, version int32, status sdm.ProposalStatus, a sdm.Action) error
-Apply(ctx, id <pk>, version int32) error
+DiscardDraft(ctx, id <pk>, version int32) error
 
-// a change that arrives already decided, from another organisation
+// one step of the approval, as the chain reports it
+RecordFromChain(ctx, m *X, version, baseVersion int32, status sdm.ProposalStatus,
+                txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error
+RecordFromChainTx(ctx, tx pgx.Tx, /* …the same, inside your transaction */) error
+
+// putting an APPROVED version into effect
+Apply(ctx, id <pk>, version int32) error
+ApplyTx(ctx, tx pgx.Tx, id <pk>, version int32) error
 ApplyFromChain(ctx, m *X, actor, actorOrg string, txHash []byte, remark string) (int32, error)
 
 // every version
@@ -544,7 +584,10 @@ Queries() *sdmdb.Queries
 `XCurrent` and `XVersion` wrap the proto message rather than restating its
 fields — the typed columns *are* the message — and add the bookkeeping:
 `Version`, `TxHash`, `Remark` on the first; the status, the effective period,
-the source, the proposer and the `actions` trail on the second.
+the source, the proposer, `TxHashes` and the `actions` trail on the second. On
+a version this organisation did not propose, the message's pii fields come back
+zero — the columns are `NULL` — which is what "we do not hold this" looks like
+in Go.
 
 `XFilter` has a pointer per indexed column and `XOrder` a constant per
 sortable one, both closed sets the generator derives from the annotations. That
@@ -569,14 +612,54 @@ around what the database said:
 | `sdm.ErrReservedStatus` | something tried to set `EFFECTIVE` or `SUPERSEDED` |
 | `sdm.ErrSnapshotFrozen` | something tried to change a version that has left `DRAFT` |
 | `sdm.ErrVersionMismatch` | a current row disagrees with the version it holds |
+| `sdm.ErrChainMismatch` | a chain step names a version this organisation holds, with different shared values |
+| `sdm.ErrVersionDrift` | the event's version number is not the one this organisation would allocate next |
+| `sdm.ErrNotDraft` | `DiscardDraft` was given a version that is not a `DRAFT` |
+| `sdm.ErrTxHashesAppendOnly` | something tried to rewrite or shorten a version's `tx_hashes` |
 | `sdm.ErrNoSuchVersion`, `sdm.ErrNotOpen`, `sdm.ErrBadStatus` | the named version does not exist; there is no open version to change; a status was passed where it is not allowed |
 
 A missing object reports `pgx.ErrNoRows`, as in the chain layout.
 
-`ApplyFromChain` writes the history row — `source` `CHAIN`, already `APPROVED`,
-carrying the transaction — and applies it in one transaction. It is a no-op,
-reporting the version already in effect, when the values equal what the current
-row holds. That comparison happens in the database, column by column, so a
+#### The chain path
+
+`RecordFromChain` is what a gateway applier calls for every event. `m` carries
+the shared fields; its private fields are ignored, because the private tier is
+not on the chain and cannot be. `version` and `baseVersion` come from the event
+rather than from here, and are checked against it:
+
+- a version this organisation does not have yet has to be the next one it would
+  allocate (`sdm.ErrVersionDrift` otherwise) and has to be based on the version
+  in effect (`sdm.ErrStale` otherwise). It is written with the shared values
+  from the event and the pii columns **carried forward** from this
+  organisation's own `<name>s_private` row — so an organisation that holds the
+  private data keeps holding it across a change made elsewhere, and one that
+  does not records `NULL`;
+- a version it already has — its own draft, or an earlier step on someone
+  else's proposal — has to carry the same shared values
+  (`sdm.ErrChainMismatch` otherwise). The step is recorded on it: the status,
+  the transaction appended to `tx_hashes`, the decision appended to `actions`.
+  The snapshot is not touched;
+- a `txHash` already in the version's trail is a replay, and returns `nil`
+  having recorded nothing.
+
+`status` is `IN_APPROVAL`, `APPROVED` or `REJECTED`. `DRAFT` is never recorded
+from the chain, and the two the database owns never are either.
+
+`DiscardDraft` is the one way a row leaves the history table, and it refuses
+anything that is not a `DRAFT`. A draft thrown away must not keep its version
+number — the next proposal takes it instead, so the numbers allocated here stay
+the ones the chain will carry. A rejected version keeps its number: it was
+submitted, so it is part of the record.
+
+`ApplyFromChain` is the whole of `RecordFromChain` plus `Apply` for a caller
+that has the new values and the transaction but no version number to go with
+them: it allocates one itself, records it as `APPROVED` with `source` `CHAIN`,
+and applies it in one transaction. Where the chain reports version numbers,
+`RecordFromChain` is the one to use. It is a no-op, reporting the version
+already in effect, when the **shared** values equal what the current row holds.
+Only the shared ones are compared — they are the whole of what travels on chain,
+and comparing the private tier would call every change an organisation receives
+different. That comparison happens in the database, column by column, so a
 value Postgres keeps in its own form — a `JSONB` document reparsed, a `numeric`
 without its leading zeros, a padded `char(n)` — still counts as equal to the
 value that produced it, and replaying the chain does not add a version per
@@ -1366,8 +1449,8 @@ bindings, and `sdm_helpers.go` carries `SdmDB`, the transaction helper and the
 ## Repository surface (per message)
 
 This section describes `storage: chain`, the default. The typed layout has a
-different surface — `Propose` / `SetStatus` / `Apply` rather than `Save`, and
-`Get` / `List` rather than `Fetch` — which
+different surface — `Propose` / `RecordFromChain` / `Apply` rather than `Save`,
+and `Get` / `List` rather than `Fetch` — which
 [Storage layouts](#storage-layouts-chain-or-typed-versioned) sets out.
 
 The exact method set depends on the `chain-drafts` knob — OFF mode emits
@@ -1822,10 +1905,20 @@ is no chain table, no view and no `audit_pii_*` — and these take its place:
   `AsOf`, but the version becomes `EFFECTIVE` when `Apply` runs, not when the
   date arrives. Nothing in sdm wakes up.
 - **The approval flow is the application's**. sdm keeps the status set closed,
-  freezes a snapshot that has left `DRAFT`, allows one open proposal per
-  object, and owns `EFFECTIVE` and `SUPERSEDED`. Which transitions are legal,
-  who may make them and how many approvals a change needs are not sdm's to
-  know.
+  freezes a snapshot that has left `DRAFT`, keeps `tx_hashes` append-only,
+  allows one open proposal per object, and owns `EFFECTIVE` and `SUPERSEDED`.
+  Which transitions are legal, who may make them and how many approvals a
+  change needs are not sdm's to know.
+- **A version's private values live wherever they were proposed**. The history
+  table of an organisation that did not propose a version holds `NULL` in its
+  pii columns, and nothing reconstructs them later: there is no back-fill, and
+  `History` on that organisation answers with the shared half of the old
+  versions. Carry-forward only reaches the versions recorded *after* the
+  private row exists.
+- **`RecordFromChain` trusts the event about the version number**. It checks
+  that the number is the next one it would allocate and that it is based on the
+  version in effect, and refuses otherwise — but it cannot repair a divergence,
+  only report it as `sdm.ErrVersionDrift` for an operator to look at.
 
 ## Using with buf directly
 

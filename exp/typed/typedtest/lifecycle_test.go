@@ -178,8 +178,11 @@ func TestApplyCopiesTxHashAndRemark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get version: %v", err)
 	}
-	if string(effective.TxHash) != string(cur.TxHash) {
-		t.Errorf("history tx_hash = %x, current = %x", effective.TxHash, cur.TxHash)
+	if len(effective.TxHashes) != 1 {
+		t.Errorf("history tx_hashes = %x, want one entry", effective.TxHashes)
+	}
+	if string(lastTxHash(effective.TxHashes)) != string(cur.TxHash) {
+		t.Errorf("history tx_hashes last = %x, current = %x", lastTxHash(effective.TxHashes), cur.TxHash)
 	}
 	if effective.Remark == nil || cur.Remark == nil || *effective.Remark != *cur.Remark {
 		t.Errorf("history remark = %v, current = %v", effective.Remark, cur.Remark)
