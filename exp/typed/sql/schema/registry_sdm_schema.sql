@@ -345,7 +345,13 @@ BEGIN
           USING ERRCODE = 'SD005';
       END IF;
     ELSE
-      IF (NEW.seller_gst, NEW.buyer_name)
+      -- The history row is the authority on this version's private values
+      -- only where it holds them. All-NULL means this organisation did not
+      -- hold them when the version was recorded, so it has no opinion about
+      -- what the private row should contain and a row restored from a backup
+      -- is allowed in.
+      IF NOT (h.seller_gst IS NULL AND h.buyer_name IS NULL)
+         AND (NEW.seller_gst, NEW.buyer_name)
          IS DISTINCT FROM
          (h.seller_gst, h.buyer_name) THEN
         RAISE EXCEPTION 'sdm: invoices_private % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.invoice_id, NEW.version
@@ -762,7 +768,13 @@ BEGIN
           USING ERRCODE = 'SD005';
       END IF;
     ELSE
-      IF (NEW.holder)
+      -- The history row is the authority on this version's private values
+      -- only where it holds them. All-NULL means this organisation did not
+      -- hold them when the version was recorded, so it has no opinion about
+      -- what the private row should contain and a row restored from a backup
+      -- is allowed in.
+      IF NOT (h.holder IS NULL)
+         AND (NEW.holder)
          IS DISTINCT FROM
          (h.holder) THEN
         RAISE EXCEPTION 'sdm: mandates_private % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.mandate_id, NEW.version

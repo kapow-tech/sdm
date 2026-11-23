@@ -145,6 +145,14 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P()
 	g.P("  ", lower, "CountSelectSQL = ", goStringLit(typedCountSelect(n)))
 	g.P()
+	if n.Versioned {
+		g.P("  // ", lower, "WithOpenSelectSQL is the same for ListWithOpen: one row per")
+		g.P("  // object, from the current tables or from the proposal waiting on it.")
+		g.P("  ", lower, "WithOpenSelectSQL = ", goStringLit(typedWithOpenSelect(msg, n)))
+		g.P()
+		g.P("  ", lower, "CountWithOpenSelectSQL = ", goStringLit(typedWithOpenCountSelect(msg, n)))
+		g.P()
+	}
 	for _, s := range q.All() {
 		for _, line := range s.Doc {
 			if line == "" {
@@ -363,6 +371,9 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 		return
 	}
 
+	// ── ListWithOpen / CountWithOpen ────────────────────────────────────────
+	generateTypedWithOpen(g, msg, n, pk)
+
 	// ── Propose ─────────────────────────────────────────────────────────────
 	generateTypedPropose(g, msg, n, pk)
 
@@ -425,6 +436,45 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("// reads it from, and the one that clears it again so the rest of a")
 	g.P("// transaction the caller is driving does not inherit it.")
 	g.P("func (r *", model, "Repo) applyTx(ctx context.Context, tx pgx.Tx, ", keyParam, " ", typedRawScalarGoType(pk), ", version int32, o sdm.ProposeOptions) error {")
+	g.P("  var (")
+	g.P("    status   string")
+	g.P("    recorded *time.Time")
+	g.P("  )")
+	g.P("  switch err := tx.QueryRow(ctx, ", q.Applied.GoConst(), ", ", keyParam, ", version).Scan(&status, &recorded); {")
+	g.P("  case errors.Is(err, pgx.ErrNoRows):")
+	g.P("    return fmt.Errorf(\"%w: ", n.History, " %v version %d\", sdm.ErrNoSuchVersion, ", keyParam, ", version)")
+	g.P("  case err != nil:")
+	g.P("    return err")
+	g.P("  }")
+	g.P("  switch sdm.ProposalStatus(status) {")
+	g.P("  case sdm.StatusApproved:")
+	g.P("    // The ordinary path: promote it.")
+	g.P("  case sdm.StatusEffective, sdm.StatusSuperseded:")
+	g.P("    // Already applied once. An applier replaying the chain, or rebuilding")
+	g.P("    // its database from it, reaches every version again — so this is not an")
+	g.P("    // error. But it may not move the date the version took effect: that is")
+	g.P("    // recorded, and a replay that disagrees about it is a replay of")
+	g.P("    // something else.")
+	g.P("    if o.EffectiveDate != nil && !sdmTypedSameDate(recorded, o.EffectiveDate) {")
+	g.P("      return fmt.Errorf(\"%w: ", n.History, " %v version %d took effect on %s, this apply asks for %s\",")
+	g.P("        sdm.ErrChainMismatch, ", keyParam, ", version, sdmTypedDay(recorded), sdmTypedDay(o.EffectiveDate))")
+	g.P("    }")
+	g.P("    if sdm.ProposalStatus(status) == sdm.StatusSuperseded {")
+	g.P("      // Not the version in effect, and nothing may make it one again:")
+	g.P("      // writing it would hand the object back to a version it has moved")
+	g.P("      // past. A rebuild replays v1, v2, v3 in order and only the last of")
+	g.P("      // them writes a row.")
+	g.P("      return nil")
+	g.P("    }")
+	g.P("    // EFFECTIVE: write the current row again. It is the version in effect,")
+	g.P("    // so the row should hold it — which it will not after a current table")
+	g.P("    // was truncated and is being rebuilt from history. The write carries")
+	g.P("    // the recorded snapshot either way, so where the row is already there")
+	g.P("    // this changes nothing, and ", n.ApplyFn(), " leaves the")
+	g.P("    // history row alone because the version is promoted already.")
+	g.P("  default:")
+	g.P("    return fmt.Errorf(\"%w: ", n.History, " %v version %d is %s\", sdm.ErrNotApproved, ", keyParam, ", version, status)")
+	g.P("  }")
 	g.P("  if o.EffectiveDate != nil {")
 	g.P("    if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil { return err }")
 	g.P("    defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()")
@@ -680,7 +730,15 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 		g.P("  // ", f.GoName, " matches ", string(f.Desc.Name()), " exactly.")
 		g.P("  ", f.GoName, " ", typedFilterGoType(f))
 	}
-	if len(fields) == 0 {
+	if n.Versioned {
+		g.P("  // OpenStatus narrows on the status of the proposal ListWithOpen shows")
+		g.P("  // with an object — DRAFT, IN_APPROVAL, APPROVED or REJECTED. Empty")
+		g.P("  // shows every object; naming statuses leaves out the objects whose")
+		g.P("  // shown proposal is not one of them, and so also the ones that have no")
+		g.P("  // proposal at all. List and Count ignore it: they read the current")
+		g.P("  // table" + plural(n.Kind.hasPrivate()) + ", where no proposal is visible.")
+		g.P("  OpenStatus []sdm.ProposalStatus")
+	} else if len(fields) == 0 {
 		g.P("  // This entity has no indexed column besides none at all, so there is")
 		g.P("  // nothing to narrow on.")
 		g.P("  _ struct{}")
@@ -712,6 +770,36 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 	g.P("}")
 	g.P()
 
+	if n.Versioned {
+		g.P("// openConditions is conditions for ListWithOpen and CountWithOpen, whose")
+		g.P("// columns are computed in a subquery and selected from it as v: the values")
+		g.P("// are the ones shown, whichever table they came from, and the proposal's")
+		g.P("// status is narrowable here and nowhere else.")
+		g.P("func (f ", model, "Filter) openConditions(b *strings.Builder) []any {")
+		g.P("  var args []any")
+		g.P("  add := func(col string, op string, v any) {")
+		g.P("    if len(args) == 0 {")
+		g.P("      b.WriteString(\"\\n WHERE \")")
+		g.P("    } else {")
+		g.P("      b.WriteString(\"\\n   AND \")")
+		g.P("    }")
+		g.P("    args = append(args, v)")
+		g.P("    fmt.Fprintf(b, op, col, len(args))")
+		g.P("  }")
+		for _, fl := range fields {
+			set, bind := typedFilterBind(fl, "f")
+			g.P("  if ", set, " { add(\"v.", fl.Desc.Name(), "\", \"%s = $%d\", ", bind, ") }")
+		}
+		g.P("  if len(f.OpenStatus) > 0 {")
+		g.P("    want := make([]string, len(f.OpenStatus))")
+		g.P("    for i, s := range f.OpenStatus { want[i] = string(s) }")
+		g.P("    add(\"v.open_status\", \"%s = ANY($%d)\", want)")
+		g.P("  }")
+		g.P("  return args")
+		g.P("}")
+		g.P()
+	}
+
 	g.P("// ", model, "OrderBy names a column List may sort by.")
 	g.P("type ", model, "OrderBy string")
 	g.P()
@@ -741,6 +829,23 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 	g.P("  return \"s.", n.PKCol, "\"")
 	g.P("}")
 	g.P()
+	if n.Versioned {
+		g.P("// openColumn is the same column inside ListWithOpen's subquery, where both")
+		g.P("// tiers and both sources are flattened under one alias.")
+		g.P("func (o ", model, "OrderBy) openColumn() string {")
+		g.P("  switch o {")
+		for _, f := range fields {
+			if f == pk {
+				continue
+			}
+			g.P("  case ", typedOrderConstName(n, f), ":")
+			g.P("    return \"v.", f.Desc.Name(), "\"")
+		}
+		g.P("  }")
+		g.P("  return \"v.", n.PKCol, "\"")
+		g.P("}")
+		g.P()
+	}
 	g.P("// ", model, "Order is how a List is sorted.")
 	g.P("type ", model, "Order struct {")
 	g.P("  By   ", model, "OrderBy")

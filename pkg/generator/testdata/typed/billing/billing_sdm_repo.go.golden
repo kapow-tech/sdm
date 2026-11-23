@@ -59,6 +59,125 @@ const (
   FROM invoices s
   LEFT JOIN invoices_private p ON p.invoice_id = s.invoice_id`
 
+	// invoiceWithOpenSelectSQL is the same for ListWithOpen: one row per
+	// object, from the current tables or from the proposal waiting on it.
+	invoiceWithOpenSelectSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.invoice_id) h.*
+    FROM invoices_history h
+    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
+   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT invoice_id FROM invoices
+  UNION
+  SELECT invoice_id FROM pending
+)
+SELECT v.invoice_id,
+       v.seller_gst,
+       v.buyer_name,
+       v.org_id,
+       v.amount,
+       v.currency,
+       v.line_count,
+       v.note,
+       v.disputed,
+       v.doc_hash,
+       v.issued_at,
+       v.settled_at,
+       v.tags,
+       v.kind,
+       v.total,
+       v.lines,
+       v.metadata,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.invoice_id AS invoice_id,
+         CASE WHEN s.invoice_id IS NULL THEN h.seller_gst ELSE p.seller_gst END AS seller_gst,
+         CASE WHEN s.invoice_id IS NULL THEN h.buyer_name ELSE p.buyer_name END AS buyer_name,
+         CASE WHEN s.invoice_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         (CASE WHEN s.invoice_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         (CASE WHEN s.invoice_id IS NULL THEN h.currency ELSE s.currency END)::text AS currency,
+         CASE WHEN s.invoice_id IS NULL THEN h.line_count ELSE s.line_count END AS line_count,
+         CASE WHEN s.invoice_id IS NULL THEN h.note ELSE s.note END AS note,
+         CASE WHEN s.invoice_id IS NULL THEN h.disputed ELSE s.disputed END AS disputed,
+         CASE WHEN s.invoice_id IS NULL THEN h.doc_hash ELSE s.doc_hash END AS doc_hash,
+         CASE WHEN s.invoice_id IS NULL THEN h.issued_at ELSE s.issued_at END AS issued_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.settled_at ELSE s.settled_at END AS settled_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.tags ELSE s.tags END AS tags,
+         CASE WHEN s.invoice_id IS NULL THEN h.kind ELSE s.kind END AS kind,
+         CASE WHEN s.invoice_id IS NULL THEN h.total ELSE s.total END AS total,
+         CASE WHEN s.invoice_id IS NULL THEN h.lines ELSE s.lines END AS lines,
+         CASE WHEN s.invoice_id IS NULL THEN h.metadata ELSE s.metadata END AS metadata,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
+    LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
+    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+  ) v`
+
+	invoiceCountWithOpenSelectSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.invoice_id) h.*
+    FROM invoices_history h
+    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
+   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT invoice_id FROM invoices
+  UNION
+  SELECT invoice_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.invoice_id AS invoice_id,
+         CASE WHEN s.invoice_id IS NULL THEN h.seller_gst ELSE p.seller_gst END AS seller_gst,
+         CASE WHEN s.invoice_id IS NULL THEN h.buyer_name ELSE p.buyer_name END AS buyer_name,
+         CASE WHEN s.invoice_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         (CASE WHEN s.invoice_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         (CASE WHEN s.invoice_id IS NULL THEN h.currency ELSE s.currency END)::text AS currency,
+         CASE WHEN s.invoice_id IS NULL THEN h.line_count ELSE s.line_count END AS line_count,
+         CASE WHEN s.invoice_id IS NULL THEN h.note ELSE s.note END AS note,
+         CASE WHEN s.invoice_id IS NULL THEN h.disputed ELSE s.disputed END AS disputed,
+         CASE WHEN s.invoice_id IS NULL THEN h.doc_hash ELSE s.doc_hash END AS doc_hash,
+         CASE WHEN s.invoice_id IS NULL THEN h.issued_at ELSE s.issued_at END AS issued_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.settled_at ELSE s.settled_at END AS settled_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.tags ELSE s.tags END AS tags,
+         CASE WHEN s.invoice_id IS NULL THEN h.kind ELSE s.kind END AS kind,
+         CASE WHEN s.invoice_id IS NULL THEN h.total ELSE s.total END AS total,
+         CASE WHEN s.invoice_id IS NULL THEN h.lines ELSE s.lines END AS lines,
+         CASE WHEN s.invoice_id IS NULL THEN h.metadata ELSE s.metadata END AS metadata,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
+    LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
+    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+  ) v`
+
 	// Reads the version of one Invoice that is in effect: the typed snapshot of both tiers,
 	// the version number it holds, and the transaction and remark that
 	// produced it.
@@ -353,6 +472,20 @@ RETURNING version;`
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');`
 
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row invoices_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	probeInvoiceAppliedSQL = `SELECT h.status, h.effective_from
+  FROM invoices_history h
+ WHERE h.invoice_id = $1 AND h.version = $2
+   FOR UPDATE;`
+
 	// Writes the shared tier of one approved version into invoices.
 	// The values are copied from the history row inside the database, so the
 	// current row holds exactly what was approved; invoices_apply_version then
@@ -364,6 +497,7 @@ RETURNING version;`
 SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (invoice_id) DO UPDATE SET
        org_id = EXCLUDED.org_id,
        amount = EXCLUDED.amount,
@@ -399,6 +533,7 @@ SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.dis
 SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
    AND (h.seller_gst IS NOT NULL OR h.buyer_name IS NOT NULL)
     ON CONFLICT (invoice_id) DO UPDATE SET
        seller_gst = EXCLUDED.seller_gst,
@@ -481,6 +616,139 @@ SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;`
+
+	// One page of Invoice objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	listInvoicesWithOpenSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.invoice_id) h.*
+    FROM invoices_history h
+    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
+   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT invoice_id FROM invoices
+  UNION
+  SELECT invoice_id FROM pending
+)
+SELECT v.invoice_id,
+       v.seller_gst,
+       v.buyer_name,
+       v.org_id,
+       v.amount,
+       v.currency,
+       v.line_count,
+       v.note,
+       v.disputed,
+       v.doc_hash,
+       v.issued_at,
+       v.settled_at,
+       v.tags,
+       v.kind,
+       v.total,
+       v.lines,
+       v.metadata,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.invoice_id AS invoice_id,
+         CASE WHEN s.invoice_id IS NULL THEN h.seller_gst ELSE p.seller_gst END AS seller_gst,
+         CASE WHEN s.invoice_id IS NULL THEN h.buyer_name ELSE p.buyer_name END AS buyer_name,
+         CASE WHEN s.invoice_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         (CASE WHEN s.invoice_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         (CASE WHEN s.invoice_id IS NULL THEN h.currency ELSE s.currency END)::text AS currency,
+         CASE WHEN s.invoice_id IS NULL THEN h.line_count ELSE s.line_count END AS line_count,
+         CASE WHEN s.invoice_id IS NULL THEN h.note ELSE s.note END AS note,
+         CASE WHEN s.invoice_id IS NULL THEN h.disputed ELSE s.disputed END AS disputed,
+         CASE WHEN s.invoice_id IS NULL THEN h.doc_hash ELSE s.doc_hash END AS doc_hash,
+         CASE WHEN s.invoice_id IS NULL THEN h.issued_at ELSE s.issued_at END AS issued_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.settled_at ELSE s.settled_at END AS settled_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.tags ELSE s.tags END AS tags,
+         CASE WHEN s.invoice_id IS NULL THEN h.kind ELSE s.kind END AS kind,
+         CASE WHEN s.invoice_id IS NULL THEN h.total ELSE s.total END AS total,
+         CASE WHEN s.invoice_id IS NULL THEN h.lines ELSE s.lines END AS lines,
+         CASE WHEN s.invoice_id IS NULL THEN h.metadata ELSE s.metadata END AS metadata,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
+    LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
+    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+  ) v
+ ORDER BY v.invoice_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Invoice objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	countInvoicesWithOpenSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.invoice_id) h.*
+    FROM invoices_history h
+    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
+   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT invoice_id FROM invoices
+  UNION
+  SELECT invoice_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.invoice_id AS invoice_id,
+         CASE WHEN s.invoice_id IS NULL THEN h.seller_gst ELSE p.seller_gst END AS seller_gst,
+         CASE WHEN s.invoice_id IS NULL THEN h.buyer_name ELSE p.buyer_name END AS buyer_name,
+         CASE WHEN s.invoice_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         (CASE WHEN s.invoice_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         (CASE WHEN s.invoice_id IS NULL THEN h.currency ELSE s.currency END)::text AS currency,
+         CASE WHEN s.invoice_id IS NULL THEN h.line_count ELSE s.line_count END AS line_count,
+         CASE WHEN s.invoice_id IS NULL THEN h.note ELSE s.note END AS note,
+         CASE WHEN s.invoice_id IS NULL THEN h.disputed ELSE s.disputed END AS disputed,
+         CASE WHEN s.invoice_id IS NULL THEN h.doc_hash ELSE s.doc_hash END AS doc_hash,
+         CASE WHEN s.invoice_id IS NULL THEN h.issued_at ELSE s.issued_at END AS issued_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.settled_at ELSE s.settled_at END AS settled_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.tags ELSE s.tags END AS tags,
+         CASE WHEN s.invoice_id IS NULL THEN h.kind ELSE s.kind END AS kind,
+         CASE WHEN s.invoice_id IS NULL THEN h.total ELSE s.total END AS total,
+         CASE WHEN s.invoice_id IS NULL THEN h.lines ELSE s.lines END AS lines,
+         CASE WHEN s.invoice_id IS NULL THEN h.metadata ELSE s.metadata END AS metadata,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
+    LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
+    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+  ) v;`
 )
 
 // InvoiceCurrent is the version of an Invoice that is in effect:
@@ -829,6 +1097,13 @@ type InvoiceFilter struct {
 	OrgId *string
 	// IssuedAt matches issued_at exactly.
 	IssuedAt *time.Time
+	// OpenStatus narrows on the status of the proposal ListWithOpen shows
+	// with an object — DRAFT, IN_APPROVAL, APPROVED or REJECTED. Empty
+	// shows every object; naming statuses leaves out the objects whose
+	// shown proposal is not one of them, and so also the ones that have no
+	// proposal at all. List and Count ignore it: they read the current
+	// tables, where no proposal is visible.
+	OpenStatus []sdm.ProposalStatus
 }
 
 // conditions appends this filter's WHERE clause to b and returns the values to
@@ -861,6 +1136,43 @@ func (f InvoiceFilter) conditions(b *strings.Builder) []any {
 	return args
 }
 
+// openConditions is conditions for ListWithOpen and CountWithOpen, whose
+// columns are computed in a subquery and selected from it as v: the values
+// are the ones shown, whichever table they came from, and the proposal's
+// status is narrowable here and nowhere else.
+func (f InvoiceFilter) openConditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, op string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, op, col, len(args))
+	}
+	if f.InvoiceId != nil {
+		add("v.invoice_id", "%s = $%d", *f.InvoiceId)
+	}
+	if f.SellerGst != nil {
+		add("v.seller_gst", "%s = $%d", *f.SellerGst)
+	}
+	if f.OrgId != nil {
+		add("v.org_id", "%s = $%d", *f.OrgId)
+	}
+	if f.IssuedAt != nil {
+		add("v.issued_at", "%s = $%d", *f.IssuedAt)
+	}
+	if len(f.OpenStatus) > 0 {
+		want := make([]string, len(f.OpenStatus))
+		for i, s := range f.OpenStatus {
+			want[i] = string(s)
+		}
+		add("v.open_status", "%s = ANY($%d)", want)
+	}
+	return args
+}
+
 // InvoiceOrderBy names a column List may sort by.
 type InvoiceOrderBy string
 
@@ -885,6 +1197,20 @@ func (o InvoiceOrderBy) column() string {
 		return "s.issued_at"
 	}
 	return "s.invoice_id"
+}
+
+// openColumn is the same column inside ListWithOpen's subquery, where both
+// tiers and both sources are flattened under one alias.
+func (o InvoiceOrderBy) openColumn() string {
+	switch o {
+	case InvoiceOrderBySellerGst:
+		return "v.seller_gst"
+	case InvoiceOrderByOrgId:
+		return "v.org_id"
+	case InvoiceOrderByIssuedAt:
+		return "v.issued_at"
+	}
+	return "v.invoice_id"
 }
 
 // InvoiceOrder is how a List is sorted.
@@ -1004,6 +1330,227 @@ func (r *InvoiceRepo) Count(ctx context.Context, filter InvoiceFilter) (int64, e
 	var b strings.Builder
 	b.WriteString(invoiceCountSelectSQL)
 	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// InvoiceListed is one Invoice as ListWithOpen shows it: the values of
+// the version in effect, or of the proposal that is waiting where there is no
+// version in effect yet.
+//
+// Which of the two it is, is what the two version numbers say. Version is set
+// when a version is in effect and OpenVersion when a proposal is waiting;
+// both are set for an object with a pending change, and the values shown are
+// then the ones in effect rather than the proposed ones.
+type InvoiceListed struct {
+	// Invoice holds the values shown.
+	Invoice *Invoice
+	// Version is the version in effect, nil for an object that has none.
+	Version *int32
+	// OpenVersion is the proposal shown with the object: its open one, or the
+	// latest rejected one where the object never had a version in effect. Nil
+	// when there is neither.
+	OpenVersion *int32
+	// OpenStatus is that proposal's status, empty when there is no proposal.
+	OpenStatus sdm.ProposalStatus
+	// OpenActions is its decision trail, and OpenRemark the note it carries.
+	OpenActions []sdm.Action
+	OpenRemark  *string
+}
+
+// invoiceListedRow is one with-open row as it is scanned. Every column is
+// nullable: the values come from whichever side of the read has them, and both
+// sides are optional.
+type invoiceListedRow struct {
+	invoiceID   *string
+	sellerGst   *string
+	buyerName   *string
+	orgID       *string
+	amount      *string
+	currency    *string
+	lineCount   *int64
+	note        *string
+	disputed    *bool
+	docHash     []byte
+	issuedAt    *time.Time
+	settledAt   *time.Time
+	tags        []string
+	kind        *string
+	total       []byte
+	lines       []byte
+	metadata    []byte
+	version     *int32
+	openVersion *int32
+	openStatus  *string
+	openActions []byte
+	openRemark  *string
+}
+
+// dests returns the scan destinations of invoiceWithOpenSelectSQL's
+// columns, in order.
+func (r *invoiceListedRow) dests() []any {
+	return []any{
+		&r.invoiceID,
+		&r.sellerGst,
+		&r.buyerName,
+		&r.orgID,
+		&r.amount,
+		&r.currency,
+		&r.lineCount,
+		&r.note,
+		&r.disputed,
+		&r.docHash,
+		&r.issuedAt,
+		&r.settledAt,
+		&r.tags,
+		&r.kind,
+		&r.total,
+		&r.lines,
+		&r.metadata,
+		&r.version, &r.openVersion, &r.openStatus, &r.openActions, &r.openRemark,
+	}
+}
+
+// listed rebuilds the Invoice and its two version numbers.
+func (r *invoiceListedRow) listed() (*InvoiceListed, error) {
+	m := &Invoice{}
+	if r.invoiceID != nil {
+		m.InvoiceId = *r.invoiceID
+	}
+	if r.sellerGst != nil {
+		m.SellerGst = *r.sellerGst
+	}
+	if r.buyerName != nil {
+		m.BuyerName = *r.buyerName
+	}
+	if r.orgID != nil {
+		m.OrgId = *r.orgID
+	}
+	if r.amount != nil {
+		m.Amount = *r.amount
+	}
+	if r.currency != nil {
+		m.Currency = *r.currency
+	}
+	if r.lineCount != nil {
+		m.LineCount = *r.lineCount
+	}
+	m.Note = r.note
+	if r.disputed != nil {
+		m.Disputed = *r.disputed
+	}
+	m.DocHash = r.docHash
+	if r.issuedAt != nil {
+		m.IssuedAt = timestamppb.New(*r.issuedAt)
+	}
+	if r.settledAt != nil {
+		m.SettledAt = timestamppb.New(*r.settledAt)
+	}
+	m.Tags = r.tags
+	if r.kind != nil {
+		m.Kind = Invoice_Kind(Invoice_Kind_value[*r.kind])
+	}
+	if len(r.total) > 0 {
+		_m := &Money{}
+		if err := protojson.Unmarshal(r.total, _m); err != nil {
+			return nil, err
+		}
+		m.Total = _m
+	}
+	if len(r.lines) > 0 {
+		var _raw []json.RawMessage
+		if err := json.Unmarshal(r.lines, &_raw); err != nil {
+			return nil, err
+		}
+		_out := make([]*Money, 0, len(_raw))
+		for _, _r := range _raw {
+			_m := &Money{}
+			if err := protojson.Unmarshal(_r, _m); err != nil {
+				return nil, err
+			}
+			_out = append(_out, _m)
+		}
+		m.Lines = _out
+	}
+	m.Metadata = string(r.metadata)
+	actions, err := sdmTypedActions(r.openActions)
+	if err != nil {
+		return nil, err
+	}
+	status := sdm.ProposalStatus("")
+	if r.openStatus != nil {
+		status = sdm.ProposalStatus(*r.openStatus)
+	}
+	return &InvoiceListed{
+		Invoice:     m,
+		Version:     r.version,
+		OpenVersion: r.openVersion,
+		OpenStatus:  status,
+		OpenActions: actions,
+		OpenRemark:  r.openRemark,
+	}, nil
+}
+
+// ListWithOpen reads one page of Invoice objects whether or not they have a
+// version in effect — which List cannot do, because it reads the current
+// tables and an object whose first proposal is still open has no row
+// there yet.
+//
+// The values shown are the ones in effect where a version is, and the open
+// proposal's where none is; for an object that never had a version in effect
+// and has no open proposal, its latest rejected proposal's. The filter and
+// the order apply to the values as shown, so a page reads the same way
+// whichever table a given row's values came from.
+//
+// InvoiceFilter.OpenStatus narrows on the proposal's status, which is how a
+// caller decides what to show: leaving it empty shows everything, and naming
+// statuses hides the objects whose shown proposal is not one of them.
+func (r *InvoiceRepo) ListWithOpen(ctx context.Context, filter InvoiceFilter, order InvoiceOrder, page sdm.Page) ([]InvoiceListed, error) {
+	var b strings.Builder
+	b.WriteString(invoiceWithOpenSelectSQL)
+	args := filter.openConditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.openColumn())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InvoiceListed{}
+	for rows.Next() {
+		var raw invoiceListedRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		one, err := raw.listed()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *one)
+	}
+	return out, rows.Err()
+}
+
+// CountWithOpen is how many Invoice objects a ListWithOpen with the same
+// filter would return, ignoring the page.
+func (r *InvoiceRepo) CountWithOpen(ctx context.Context, filter InvoiceFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(invoiceCountWithOpenSelectSQL)
+	args := filter.openConditions(&b)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err
@@ -1183,6 +1730,45 @@ func (r *InvoiceRepo) Apply(ctx context.Context, invoiceId string, version int32
 // reads it from, and the one that clears it again so the rest of a
 // transaction the caller is driving does not inherit it.
 func (r *InvoiceRepo) applyTx(ctx context.Context, tx pgx.Tx, invoiceId string, version int32, o sdm.ProposeOptions) error {
+	var (
+		status   string
+		recorded *time.Time
+	)
+	switch err := tx.QueryRow(ctx, probeInvoiceAppliedSQL, invoiceId, version).Scan(&status, &recorded); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("%w: invoices_history %v version %d", sdm.ErrNoSuchVersion, invoiceId, version)
+	case err != nil:
+		return err
+	}
+	switch sdm.ProposalStatus(status) {
+	case sdm.StatusApproved:
+		// The ordinary path: promote it.
+	case sdm.StatusEffective, sdm.StatusSuperseded:
+		// Already applied once. An applier replaying the chain, or rebuilding
+		// its database from it, reaches every version again — so this is not an
+		// error. But it may not move the date the version took effect: that is
+		// recorded, and a replay that disagrees about it is a replay of
+		// something else.
+		if o.EffectiveDate != nil && !sdmTypedSameDate(recorded, o.EffectiveDate) {
+			return fmt.Errorf("%w: invoices_history %v version %d took effect on %s, this apply asks for %s",
+				sdm.ErrChainMismatch, invoiceId, version, sdmTypedDay(recorded), sdmTypedDay(o.EffectiveDate))
+		}
+		if sdm.ProposalStatus(status) == sdm.StatusSuperseded {
+			// Not the version in effect, and nothing may make it one again:
+			// writing it would hand the object back to a version it has moved
+			// past. A rebuild replays v1, v2, v3 in order and only the last of
+			// them writes a row.
+			return nil
+		}
+		// EFFECTIVE: write the current row again. It is the version in effect,
+		// so the row should hold it — which it will not after a current table
+		// was truncated and is being rebuilt from history. The write carries
+		// the recorded snapshot either way, so where the row is already there
+		// this changes nothing, and invoices_apply_version leaves the
+		// history row alone because the version is promoted already.
+	default:
+		return fmt.Errorf("%w: invoices_history %v version %d is %s", sdm.ErrNotApproved, invoiceId, version, status)
+	}
 	if o.EffectiveDate != nil {
 		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
 			return err
@@ -1630,6 +2216,86 @@ const (
   FROM mandates s
   LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id`
 
+	// mandateWithOpenSelectSQL is the same for ListWithOpen: one row per
+	// object, from the current tables or from the proposal waiting on it.
+	mandateWithOpenSelectSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.mandate_id) h.*
+    FROM mandates_history h
+    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
+   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT mandate_id FROM mandates
+  UNION
+  SELECT mandate_id FROM pending
+)
+SELECT v.mandate_id,
+       v.ledger_id,
+       v.status_note,
+       v.holder,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.mandate_id AS mandate_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.ledger_id ELSE s.ledger_id END AS ledger_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.status_note ELSE s.status_note END AS status_note,
+         CASE WHEN s.mandate_id IS NULL THEN h.holder ELSE p.holder END AS holder,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
+    LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
+    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+  ) v`
+
+	mandateCountWithOpenSelectSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.mandate_id) h.*
+    FROM mandates_history h
+    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
+   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT mandate_id FROM mandates
+  UNION
+  SELECT mandate_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.mandate_id AS mandate_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.ledger_id ELSE s.ledger_id END AS ledger_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.status_note ELSE s.status_note END AS status_note,
+         CASE WHEN s.mandate_id IS NULL THEN h.holder ELSE p.holder END AS holder,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
+    LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
+    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+  ) v`
+
 	// Reads the version of one Mandate that is in effect: the typed snapshot of both tiers,
 	// the version number it holds, and the transaction and remark that
 	// produced it.
@@ -1835,6 +2501,20 @@ RETURNING version;`
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');`
 
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row mandates_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	probeMandateAppliedSQL = `SELECT h.status, h.effective_from
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   FOR UPDATE;`
+
 	// Writes the shared tier of one approved version into mandates.
 	// The values are copied from the history row inside the database, so the
 	// current row holds exactly what was approved; mandates_apply_version then
@@ -1846,6 +2526,7 @@ RETURNING version;`
 SELECT h.mandate_id, h.ledger_id, h.status_note, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM mandates_history h
  WHERE h.mandate_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (mandate_id) DO UPDATE SET
        ledger_id = EXCLUDED.ledger_id,
        status_note = EXCLUDED.status_note,
@@ -1869,6 +2550,7 @@ SELECT h.mandate_id, h.ledger_id, h.status_note, h.version, h.tx_hashes[array_le
 SELECT h.mandate_id, h.holder, h.version
   FROM mandates_history h
  WHERE h.mandate_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
    AND (h.holder IS NOT NULL)
     ON CONFLICT (mandate_id) DO UPDATE SET
        holder = EXCLUDED.holder,
@@ -1924,6 +2606,100 @@ SELECT h.mandate_id, h.holder, h.version
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;`
+
+	// One page of Mandate objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	listMandatesWithOpenSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.mandate_id) h.*
+    FROM mandates_history h
+    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
+   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT mandate_id FROM mandates
+  UNION
+  SELECT mandate_id FROM pending
+)
+SELECT v.mandate_id,
+       v.ledger_id,
+       v.status_note,
+       v.holder,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.mandate_id AS mandate_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.ledger_id ELSE s.ledger_id END AS ledger_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.status_note ELSE s.status_note END AS status_note,
+         CASE WHEN s.mandate_id IS NULL THEN h.holder ELSE p.holder END AS holder,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
+    LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
+    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+  ) v
+ ORDER BY v.mandate_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Mandate objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	countMandatesWithOpenSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.mandate_id) h.*
+    FROM mandates_history h
+    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
+   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT mandate_id FROM mandates
+  UNION
+  SELECT mandate_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.mandate_id AS mandate_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.ledger_id ELSE s.ledger_id END AS ledger_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.status_note ELSE s.status_note END AS status_note,
+         CASE WHEN s.mandate_id IS NULL THEN h.holder ELSE p.holder END AS holder,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
+    LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
+    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+  ) v;`
 )
 
 // MandateCurrent is the version of a Mandate that is in effect:
@@ -2118,6 +2894,13 @@ type MandateFilter struct {
 	MandateId *string
 	// LedgerId matches ledger_id exactly.
 	LedgerId *string
+	// OpenStatus narrows on the status of the proposal ListWithOpen shows
+	// with an object — DRAFT, IN_APPROVAL, APPROVED or REJECTED. Empty
+	// shows every object; naming statuses leaves out the objects whose
+	// shown proposal is not one of them, and so also the ones that have no
+	// proposal at all. List and Count ignore it: they read the current
+	// tables, where no proposal is visible.
+	OpenStatus []sdm.ProposalStatus
 }
 
 // conditions appends this filter's WHERE clause to b and returns the values to
@@ -2144,6 +2927,37 @@ func (f MandateFilter) conditions(b *strings.Builder) []any {
 	return args
 }
 
+// openConditions is conditions for ListWithOpen and CountWithOpen, whose
+// columns are computed in a subquery and selected from it as v: the values
+// are the ones shown, whichever table they came from, and the proposal's
+// status is narrowable here and nowhere else.
+func (f MandateFilter) openConditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, op string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, op, col, len(args))
+	}
+	if f.MandateId != nil {
+		add("v.mandate_id", "%s = $%d", *f.MandateId)
+	}
+	if f.LedgerId != nil {
+		add("v.ledger_id", "%s = $%d", *f.LedgerId)
+	}
+	if len(f.OpenStatus) > 0 {
+		want := make([]string, len(f.OpenStatus))
+		for i, s := range f.OpenStatus {
+			want[i] = string(s)
+		}
+		add("v.open_status", "%s = ANY($%d)", want)
+	}
+	return args
+}
+
 // MandateOrderBy names a column List may sort by.
 type MandateOrderBy string
 
@@ -2162,6 +2976,16 @@ func (o MandateOrderBy) column() string {
 		return "s.ledger_id"
 	}
 	return "s.mandate_id"
+}
+
+// openColumn is the same column inside ListWithOpen's subquery, where both
+// tiers and both sources are flattened under one alias.
+func (o MandateOrderBy) openColumn() string {
+	switch o {
+	case MandateOrderByLedgerId:
+		return "v.ledger_id"
+	}
+	return "v.mandate_id"
 }
 
 // MandateOrder is how a List is sorted.
@@ -2281,6 +3105,152 @@ func (r *MandateRepo) Count(ctx context.Context, filter MandateFilter) (int64, e
 	var b strings.Builder
 	b.WriteString(mandateCountSelectSQL)
 	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// MandateListed is one Mandate as ListWithOpen shows it: the values of
+// the version in effect, or of the proposal that is waiting where there is no
+// version in effect yet.
+//
+// Which of the two it is, is what the two version numbers say. Version is set
+// when a version is in effect and OpenVersion when a proposal is waiting;
+// both are set for an object with a pending change, and the values shown are
+// then the ones in effect rather than the proposed ones.
+type MandateListed struct {
+	// Mandate holds the values shown.
+	Mandate *Mandate
+	// Version is the version in effect, nil for an object that has none.
+	Version *int32
+	// OpenVersion is the proposal shown with the object: its open one, or the
+	// latest rejected one where the object never had a version in effect. Nil
+	// when there is neither.
+	OpenVersion *int32
+	// OpenStatus is that proposal's status, empty when there is no proposal.
+	OpenStatus sdm.ProposalStatus
+	// OpenActions is its decision trail, and OpenRemark the note it carries.
+	OpenActions []sdm.Action
+	OpenRemark  *string
+}
+
+// mandateListedRow is one with-open row as it is scanned. Every column is
+// nullable: the values come from whichever side of the read has them, and both
+// sides are optional.
+type mandateListedRow struct {
+	mandateID   *string
+	ledgerID    *string
+	statusNote  *string
+	holder      *string
+	version     *int32
+	openVersion *int32
+	openStatus  *string
+	openActions []byte
+	openRemark  *string
+}
+
+// dests returns the scan destinations of mandateWithOpenSelectSQL's
+// columns, in order.
+func (r *mandateListedRow) dests() []any {
+	return []any{
+		&r.mandateID,
+		&r.ledgerID,
+		&r.statusNote,
+		&r.holder,
+		&r.version, &r.openVersion, &r.openStatus, &r.openActions, &r.openRemark,
+	}
+}
+
+// listed rebuilds the Mandate and its two version numbers.
+func (r *mandateListedRow) listed() (*MandateListed, error) {
+	m := &Mandate{}
+	if r.mandateID != nil {
+		m.MandateId = *r.mandateID
+	}
+	if r.ledgerID != nil {
+		m.LedgerId = *r.ledgerID
+	}
+	if r.statusNote != nil {
+		m.StatusNote = *r.statusNote
+	}
+	m.Holder = r.holder
+	actions, err := sdmTypedActions(r.openActions)
+	if err != nil {
+		return nil, err
+	}
+	status := sdm.ProposalStatus("")
+	if r.openStatus != nil {
+		status = sdm.ProposalStatus(*r.openStatus)
+	}
+	return &MandateListed{
+		Mandate:     m,
+		Version:     r.version,
+		OpenVersion: r.openVersion,
+		OpenStatus:  status,
+		OpenActions: actions,
+		OpenRemark:  r.openRemark,
+	}, nil
+}
+
+// ListWithOpen reads one page of Mandate objects whether or not they have a
+// version in effect — which List cannot do, because it reads the current
+// tables and an object whose first proposal is still open has no row
+// there yet.
+//
+// The values shown are the ones in effect where a version is, and the open
+// proposal's where none is; for an object that never had a version in effect
+// and has no open proposal, its latest rejected proposal's. The filter and
+// the order apply to the values as shown, so a page reads the same way
+// whichever table a given row's values came from.
+//
+// MandateFilter.OpenStatus narrows on the proposal's status, which is how a
+// caller decides what to show: leaving it empty shows everything, and naming
+// statuses hides the objects whose shown proposal is not one of them.
+func (r *MandateRepo) ListWithOpen(ctx context.Context, filter MandateFilter, order MandateOrder, page sdm.Page) ([]MandateListed, error) {
+	var b strings.Builder
+	b.WriteString(mandateWithOpenSelectSQL)
+	args := filter.openConditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.openColumn())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MandateListed{}
+	for rows.Next() {
+		var raw mandateListedRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		one, err := raw.listed()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *one)
+	}
+	return out, rows.Err()
+}
+
+// CountWithOpen is how many Mandate objects a ListWithOpen with the same
+// filter would return, ignoring the page.
+func (r *MandateRepo) CountWithOpen(ctx context.Context, filter MandateFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(mandateCountWithOpenSelectSQL)
+	args := filter.openConditions(&b)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err
@@ -2427,6 +3397,45 @@ func (r *MandateRepo) Apply(ctx context.Context, mandateId string, version int32
 // reads it from, and the one that clears it again so the rest of a
 // transaction the caller is driving does not inherit it.
 func (r *MandateRepo) applyTx(ctx context.Context, tx pgx.Tx, mandateId string, version int32, o sdm.ProposeOptions) error {
+	var (
+		status   string
+		recorded *time.Time
+	)
+	switch err := tx.QueryRow(ctx, probeMandateAppliedSQL, mandateId, version).Scan(&status, &recorded); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("%w: mandates_history %v version %d", sdm.ErrNoSuchVersion, mandateId, version)
+	case err != nil:
+		return err
+	}
+	switch sdm.ProposalStatus(status) {
+	case sdm.StatusApproved:
+		// The ordinary path: promote it.
+	case sdm.StatusEffective, sdm.StatusSuperseded:
+		// Already applied once. An applier replaying the chain, or rebuilding
+		// its database from it, reaches every version again — so this is not an
+		// error. But it may not move the date the version took effect: that is
+		// recorded, and a replay that disagrees about it is a replay of
+		// something else.
+		if o.EffectiveDate != nil && !sdmTypedSameDate(recorded, o.EffectiveDate) {
+			return fmt.Errorf("%w: mandates_history %v version %d took effect on %s, this apply asks for %s",
+				sdm.ErrChainMismatch, mandateId, version, sdmTypedDay(recorded), sdmTypedDay(o.EffectiveDate))
+		}
+		if sdm.ProposalStatus(status) == sdm.StatusSuperseded {
+			// Not the version in effect, and nothing may make it one again:
+			// writing it would hand the object back to a version it has moved
+			// past. A rebuild replays v1, v2, v3 in order and only the last of
+			// them writes a row.
+			return nil
+		}
+		// EFFECTIVE: write the current row again. It is the version in effect,
+		// so the row should hold it — which it will not after a current table
+		// was truncated and is being rebuilt from history. The write carries
+		// the recorded snapshot either way, so where the row is already there
+		// this changes nothing, and mandates_apply_version leaves the
+		// history row alone because the version is promoted already.
+	default:
+		return fmt.Errorf("%w: mandates_history %v version %d is %s", sdm.ErrNotApproved, mandateId, version, status)
+	}
 	if o.EffectiveDate != nil {
 		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
 			return err

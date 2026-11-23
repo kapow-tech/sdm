@@ -62,6 +62,24 @@ func sdmTypedEffectiveDate(ctx context.Context, tx pgx.Tx, d *time.Time) error {
 	return err
 }
 
+// sdmTypedSameDate reports whether two optional dates are the same day. The
+// recorded one comes back from a DATE column and the given one from
+// sdm.WithEffectiveDate, so they are compared as dates and not as instants.
+func sdmTypedSameDate(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return sdmTypedDay(a) == sdmTypedDay(b)
+}
+
+// sdmTypedDay renders an optional date for a comparison or a message.
+func sdmTypedDay(t *time.Time) string {
+	if t == nil {
+		return "(none)"
+	}
+	return t.UTC().Format("2006-01-02")
+}
+
 // The SQLSTATEs the generated triggers raise. They are sdm's own, in a class
 // Postgres leaves to applications, so each condition arrives as itself rather
 // than as a message to match on.

@@ -97,18 +97,34 @@ type Querier interface {
 	// How many Invoice objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountInvoices(ctx context.Context) (int64, error)
+	// How many Invoice objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	CountInvoicesWithOpen(ctx context.Context) (int64, error)
 	// How many Ledger objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountLedgers(ctx context.Context) (int64, error)
 	// How many Mandate objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountMandates(ctx context.Context) (int64, error)
+	// How many Mandate objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	CountMandatesWithOpen(ctx context.Context) (int64, error)
 	// How many Organisation objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountOrganisations(ctx context.Context) (int64, error)
+	// How many Organisation objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	CountOrganisationsWithOpen(ctx context.Context) (int64, error)
 	// How many Reminder objects exist. Repo.Count narrows it with the
 	// same conditions List would apply, so a page and its total agree.
 	CountReminders(ctx context.Context) (int64, error)
+	// How many Reminder objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	CountRemindersWithOpen(ctx context.Context) (int64, error)
 	// Deletes one Device. Gone is gone: an unversioned entity keeps no history,
 	// so nothing here can be read back afterwards.
 	DeleteDevice(ctx context.Context, deviceID string) (int64, error)
@@ -292,6 +308,18 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list and the join are
 	// the same, so what a page returns does not depend on how it was narrowed.
 	ListInvoices(ctx context.Context, arg ListInvoicesParams) ([]ListInvoicesRow, error)
+	// One page of Invoice objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	ListInvoicesWithOpen(ctx context.Context, arg ListInvoicesWithOpenParams) ([]ListInvoicesWithOpenRow, error)
 	// One page of the Ledger rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
 	// ORDER BY its filter and order ask for; the column list and the join are
@@ -306,6 +334,18 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list and the join are
 	// the same, so what a page returns does not depend on how it was narrowed.
 	ListMandates(ctx context.Context, arg ListMandatesParams) ([]ListMandatesRow, error)
+	// One page of Mandate objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	ListMandatesWithOpen(ctx context.Context, arg ListMandatesWithOpenParams) ([]ListMandatesWithOpenRow, error)
 	// Every version of one Organisation, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
 	// took effect. Nothing is ever deleted from this table.
@@ -315,6 +355,18 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list and the join are
 	// the same, so what a page returns does not depend on how it was narrowed.
 	ListOrganisations(ctx context.Context, arg ListOrganisationsParams) ([]ListOrganisationsRow, error)
+	// One page of Organisation objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	ListOrganisationsWithOpen(ctx context.Context, arg ListOrganisationsWithOpenParams) ([]ListOrganisationsWithOpenRow, error)
 	// Every version of one Reminder, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
 	// took effect. Nothing is ever deleted from this table.
@@ -324,6 +376,18 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list and the join are
 	// the same, so what a page returns does not depend on how it was narrowed.
 	ListReminders(ctx context.Context, arg ListRemindersParams) ([]Reminder, error)
+	// One page of Reminder objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	ListRemindersWithOpen(ctx context.Context, arg ListRemindersWithOpenParams) ([]ListRemindersWithOpenRow, error)
 	// Takes a row lock on the newest version of one Invoice and returns
 	// its number. Propose runs this before it allocates the next version, so
 	// two proposals cannot read the same highest version and compute the same
@@ -396,6 +460,16 @@ type Querier interface {
 	// propose a version holds none of its private values and comparing those
 	// would call every change it receives different.
 	MatchReminderCurrent(ctx context.Context, arg MatchReminderCurrentParams) (MatchReminderCurrentRow, error)
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row invoices_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	ProbeInvoiceApplied(ctx context.Context, arg ProbeInvoiceAppliedParams) (ProbeInvoiceAppliedRow, error)
 	// What this organisation already holds for one version of an
 	// Invoice, taking a row lock on it: the status it is in, whether the
 	// transaction being recorded is already in its trail, and whether its shared
@@ -404,6 +478,16 @@ type Querier interface {
 	// there is nothing to do; and values that differ mean the two organisations
 	// are not looking at the same proposal.
 	ProbeInvoiceChainVersion(ctx context.Context, arg ProbeInvoiceChainVersionParams) (ProbeInvoiceChainVersionRow, error)
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row mandates_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	ProbeMandateApplied(ctx context.Context, arg ProbeMandateAppliedParams) (ProbeMandateAppliedRow, error)
 	// What this organisation already holds for one version of a
 	// Mandate, taking a row lock on it: the status it is in, whether the
 	// transaction being recorded is already in its trail, and whether its shared
@@ -412,6 +496,16 @@ type Querier interface {
 	// there is nothing to do; and values that differ mean the two organisations
 	// are not looking at the same proposal.
 	ProbeMandateChainVersion(ctx context.Context, arg ProbeMandateChainVersionParams) (ProbeMandateChainVersionRow, error)
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row organisations_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	ProbeOrganisationApplied(ctx context.Context, arg ProbeOrganisationAppliedParams) (ProbeOrganisationAppliedRow, error)
 	// What this organisation already holds for one version of an
 	// Organisation, taking a row lock on it: the status it is in, whether the
 	// transaction being recorded is already in its trail, and whether its shared
@@ -420,6 +514,16 @@ type Querier interface {
 	// there is nothing to do; and values that differ mean the two organisations
 	// are not looking at the same proposal.
 	ProbeOrganisationChainVersion(ctx context.Context, arg ProbeOrganisationChainVersionParams) (ProbeOrganisationChainVersionRow, error)
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row reminders_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	ProbeReminderApplied(ctx context.Context, arg ProbeReminderAppliedParams) (ProbeReminderAppliedRow, error)
 	// What this organisation already holds for one version of a
 	// Reminder, taking a row lock on it: the status it is in, whether the
 	// transaction being recorded is already in its trail, and whether its shared

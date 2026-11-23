@@ -120,6 +120,32 @@ versioned-to-unversioned key is the interesting one: a Mandate naming a Ledger
 that does not exist is *proposable*, because the history table carries no
 foreign key, and the violation arrives when it is applied.
 
+**`rebuild_test.go`** — recovery. A current table is truncated and the applier
+replays every version it has: the superseded ones are no-ops that write
+nothing, the effective one puts the object back from its frozen snapshot, and
+the history table comes out byte for byte as it was. Then the refusals — a
+replay naming a different effective date than the recorded one reports
+`sdm.ErrChainMismatch` with both dates — and recovery from nothing: a version
+whose first event is already `APPROVED` or `REJECTED`, a replay by the
+organisation that proposed it and can no longer supply its own private values,
+and the private row restored from a backup afterwards with a plain upsert.
+
+**`twoorg_test.go`** — two organisations in two Postgres databases with the
+same generated schema, fed the same chain events. Afterwards every history
+column except the private tier and the provenance is compared row for row
+through Postgres's own row rendering, so a column added later is compared
+without anyone remembering to add it to the test. B holds no private row and
+no pii in history; A's draft never appears in B; the two agree on version
+numbers, statuses, periods, transaction trails and decision trails, and
+disagree only where they should — `source` is `USER` in A and `CHAIN` in B.
+
+**`withopen_test.go`** — `ListWithOpen` over one organisation holding one of
+each case: applied and settled, applied with a change under review, never
+applied and under review, never applied and rejected, still a draft, and a
+change another organisation proposed that this one holds no pii for. Then the
+status filter that decides what a screen shows, paging and ordering over the
+mix, and `CountWithOpen` agreeing with the page.
+
 **`read_test.go`** — the read surface and the constraints. The three entity
 kinds and what distinguishes them, a field-by-field round trip proving each
 type recovers the value it was given, `List` narrowed on a column of either

@@ -227,6 +227,21 @@ UPDATE organisations_history
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
 
+-- name: ProbeOrganisationApplied :one
+-- What one version's status and effective date are, under a row lock.
+-- Apply asks this before it writes anything, because what it should do
+-- depends on the answer: promote an APPROVED version, rewrite the current
+-- row of one that is already EFFECTIVE — which is how a rebuild restores a
+-- truncated current table — and do nothing at all for a SUPERSEDED one,
+-- which is not the version in effect and must not become it again.
+--
+-- The lock is the same row organisations_apply_version takes, so the decision
+-- and the write it leads to cannot be separated by another applier.
+SELECT h.status, h.effective_from
+  FROM organisations_history h
+ WHERE h.org_id = $1 AND h.version = $2
+   FOR UPDATE;
+
 -- name: ApplyOrganisation :execrows
 -- Writes the shared tier of one approved version into organisations.
 -- The values are copied from the history row inside the database, so the
@@ -239,6 +254,7 @@ INSERT INTO organisations (
 SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM organisations_history h
  WHERE h.org_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (org_id) DO UPDATE SET
        name = EXCLUDED.name,
        country = EXCLUDED.country,
@@ -299,6 +315,100 @@ SELECT h.org_id,
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;
+
+-- name: ListOrganisationsWithOpen :many
+-- One page of Organisation objects, in effect or not: the values of the
+-- version in effect where there is one, and of the object's open proposal —
+-- or its latest rejected one, for an object that never had a version in
+-- effect — where there is not. One row per object either way, carrying both
+-- version numbers and the proposal's status, actions and remark.
+--
+-- Repo.ListWithOpen builds on this statement, appending the conditions and
+-- the ORDER BY its filter and order ask for. The filter narrows the values
+-- as shown, whichever table they came from, and can select on the
+-- proposal's status — that is how a caller hides drafts or shows only what
+-- is under review.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT v.org_id,
+       v.name,
+       v.country,
+       v.active,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v
+ ORDER BY v.org_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountOrganisationsWithOpen :one
+-- How many Organisation objects a ListWithOpen with the same filter would
+-- return. It counts through the same subquery, so a page and its total
+-- cannot disagree about which objects exist.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v;
 
 /*
    ─────────────────────────────── Invoice (shared+private) ───────────────────────────────
@@ -612,6 +722,21 @@ UPDATE invoices_history
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
 
+-- name: ProbeInvoiceApplied :one
+-- What one version's status and effective date are, under a row lock.
+-- Apply asks this before it writes anything, because what it should do
+-- depends on the answer: promote an APPROVED version, rewrite the current
+-- row of one that is already EFFECTIVE — which is how a rebuild restores a
+-- truncated current table — and do nothing at all for a SUPERSEDED one,
+-- which is not the version in effect and must not become it again.
+--
+-- The lock is the same row invoices_apply_version takes, so the decision
+-- and the write it leads to cannot be separated by another applier.
+SELECT h.status, h.effective_from
+  FROM invoices_history h
+ WHERE h.invoice_id = $1 AND h.version = $2
+   FOR UPDATE;
+
 -- name: ApplyInvoice :execrows
 -- Writes the shared tier of one approved version into invoices.
 -- The values are copied from the history row inside the database, so the
@@ -624,6 +749,7 @@ INSERT INTO invoices (
 SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (invoice_id) DO UPDATE SET
        org_id = EXCLUDED.org_id,
        amount = EXCLUDED.amount,
@@ -660,6 +786,7 @@ INSERT INTO invoices_private (
 SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
   FROM invoices_history h
  WHERE h.invoice_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
    AND (h.seller_gst IS NOT NULL OR h.buyer_name IS NOT NULL)
     ON CONFLICT (invoice_id) DO UPDATE SET
        seller_gst = EXCLUDED.seller_gst,
@@ -744,6 +871,141 @@ SELECT h.invoice_id,
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;
+
+-- name: ListInvoicesWithOpen :many
+-- One page of Invoice objects, in effect or not: the values of the
+-- version in effect where there is one, and of the object's open proposal —
+-- or its latest rejected one, for an object that never had a version in
+-- effect — where there is not. One row per object either way, carrying both
+-- version numbers and the proposal's status, actions and remark.
+--
+-- Repo.ListWithOpen builds on this statement, appending the conditions and
+-- the ORDER BY its filter and order ask for. The filter narrows the values
+-- as shown, whichever table they came from, and can select on the
+-- proposal's status — that is how a caller hides drafts or shows only what
+-- is under review.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.invoice_id) h.*
+    FROM invoices_history h
+    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
+   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT invoice_id FROM invoices
+  UNION
+  SELECT invoice_id FROM pending
+)
+SELECT v.invoice_id,
+       v.seller_gst,
+       v.buyer_name,
+       v.org_id,
+       v.amount,
+       v.currency,
+       v.line_count,
+       v.note,
+       v.disputed,
+       v.doc_hash,
+       v.issued_at,
+       v.settled_at,
+       v.tags,
+       v.kind,
+       v.total,
+       v.lines,
+       v.metadata,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.invoice_id AS invoice_id,
+         CASE WHEN s.invoice_id IS NULL THEN h.seller_gst ELSE p.seller_gst END AS seller_gst,
+         CASE WHEN s.invoice_id IS NULL THEN h.buyer_name ELSE p.buyer_name END AS buyer_name,
+         CASE WHEN s.invoice_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         (CASE WHEN s.invoice_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         (CASE WHEN s.invoice_id IS NULL THEN h.currency ELSE s.currency END)::text AS currency,
+         CASE WHEN s.invoice_id IS NULL THEN h.line_count ELSE s.line_count END AS line_count,
+         CASE WHEN s.invoice_id IS NULL THEN h.note ELSE s.note END AS note,
+         CASE WHEN s.invoice_id IS NULL THEN h.disputed ELSE s.disputed END AS disputed,
+         CASE WHEN s.invoice_id IS NULL THEN h.doc_hash ELSE s.doc_hash END AS doc_hash,
+         CASE WHEN s.invoice_id IS NULL THEN h.issued_at ELSE s.issued_at END AS issued_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.settled_at ELSE s.settled_at END AS settled_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.tags ELSE s.tags END AS tags,
+         CASE WHEN s.invoice_id IS NULL THEN h.kind ELSE s.kind END AS kind,
+         CASE WHEN s.invoice_id IS NULL THEN h.total ELSE s.total END AS total,
+         CASE WHEN s.invoice_id IS NULL THEN h.lines ELSE s.lines END AS lines,
+         CASE WHEN s.invoice_id IS NULL THEN h.metadata ELSE s.metadata END AS metadata,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
+    LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
+    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+  ) v
+ ORDER BY v.invoice_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountInvoicesWithOpen :one
+-- How many Invoice objects a ListWithOpen with the same filter would
+-- return. It counts through the same subquery, so a page and its total
+-- cannot disagree about which objects exist.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.invoice_id) h.*
+    FROM invoices_history h
+    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
+   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT invoice_id FROM invoices
+  UNION
+  SELECT invoice_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.invoice_id AS invoice_id,
+         CASE WHEN s.invoice_id IS NULL THEN h.seller_gst ELSE p.seller_gst END AS seller_gst,
+         CASE WHEN s.invoice_id IS NULL THEN h.buyer_name ELSE p.buyer_name END AS buyer_name,
+         CASE WHEN s.invoice_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         (CASE WHEN s.invoice_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         (CASE WHEN s.invoice_id IS NULL THEN h.currency ELSE s.currency END)::text AS currency,
+         CASE WHEN s.invoice_id IS NULL THEN h.line_count ELSE s.line_count END AS line_count,
+         CASE WHEN s.invoice_id IS NULL THEN h.note ELSE s.note END AS note,
+         CASE WHEN s.invoice_id IS NULL THEN h.disputed ELSE s.disputed END AS disputed,
+         CASE WHEN s.invoice_id IS NULL THEN h.doc_hash ELSE s.doc_hash END AS doc_hash,
+         CASE WHEN s.invoice_id IS NULL THEN h.issued_at ELSE s.issued_at END AS issued_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.settled_at ELSE s.settled_at END AS settled_at,
+         CASE WHEN s.invoice_id IS NULL THEN h.tags ELSE s.tags END AS tags,
+         CASE WHEN s.invoice_id IS NULL THEN h.kind ELSE s.kind END AS kind,
+         CASE WHEN s.invoice_id IS NULL THEN h.total ELSE s.total END AS total,
+         CASE WHEN s.invoice_id IS NULL THEN h.lines ELSE s.lines END AS lines,
+         CASE WHEN s.invoice_id IS NULL THEN h.metadata ELSE s.metadata END AS metadata,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
+    LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
+    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+  ) v;
 
 /*
    ─────────────────────────────── Reminder (local) ───────────────────────────────
@@ -975,6 +1237,21 @@ UPDATE reminders_history
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
 
+-- name: ProbeReminderApplied :one
+-- What one version's status and effective date are, under a row lock.
+-- Apply asks this before it writes anything, because what it should do
+-- depends on the answer: promote an APPROVED version, rewrite the current
+-- row of one that is already EFFECTIVE — which is how a rebuild restores a
+-- truncated current table — and do nothing at all for a SUPERSEDED one,
+-- which is not the version in effect and must not become it again.
+--
+-- The lock is the same row reminders_apply_version takes, so the decision
+-- and the write it leads to cannot be separated by another applier.
+SELECT h.status, h.effective_from
+  FROM reminders_history h
+ WHERE h.reminder_id = $1 AND h.version = $2
+   FOR UPDATE;
+
 -- name: ApplyReminder :execrows
 -- Writes the shared tier of one approved version into reminders.
 -- The values are copied from the history row inside the database, so the
@@ -987,6 +1264,7 @@ INSERT INTO reminders (
 SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (reminder_id) DO UPDATE SET
        invoice_id = EXCLUDED.invoice_id,
        body = EXCLUDED.body,
@@ -1053,6 +1331,106 @@ SELECT h.reminder_id,
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;
+
+-- name: ListRemindersWithOpen :many
+-- One page of Reminder objects, in effect or not: the values of the
+-- version in effect where there is one, and of the object's open proposal —
+-- or its latest rejected one, for an object that never had a version in
+-- effect — where there is not. One row per object either way, carrying both
+-- version numbers and the proposal's status, actions and remark.
+--
+-- Repo.ListWithOpen builds on this statement, appending the conditions and
+-- the ORDER BY its filter and order ask for. The filter narrows the values
+-- as shown, whichever table they came from, and can select on the
+-- proposal's status — that is how a caller hides drafts or shows only what
+-- is under review.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.reminder_id) h.*
+    FROM reminders_history h
+    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
+   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT reminder_id FROM reminders
+  UNION
+  SELECT reminder_id FROM pending
+)
+SELECT v.reminder_id,
+       v.invoice_id,
+       v.body,
+       v.priority,
+       v.due_at,
+       v.payload,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.reminder_id AS reminder_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.body ELSE s.body END AS body,
+         CASE WHEN s.reminder_id IS NULL THEN h.priority ELSE s.priority END AS priority,
+         CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
+         CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
+    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+  ) v
+ ORDER BY v.reminder_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRemindersWithOpen :one
+-- How many Reminder objects a ListWithOpen with the same filter would
+-- return. It counts through the same subquery, so a page and its total
+-- cannot disagree about which objects exist.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.reminder_id) h.*
+    FROM reminders_history h
+    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
+   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT reminder_id FROM reminders
+  UNION
+  SELECT reminder_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.reminder_id AS reminder_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.body ELSE s.body END AS body,
+         CASE WHEN s.reminder_id IS NULL THEN h.priority ELSE s.priority END AS priority,
+         CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
+         CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
+    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+  ) v;
 
 /*
    ─────────────────────────────── Ledger (shared+private) ───────────────────────────────
@@ -1497,6 +1875,21 @@ UPDATE mandates_history
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
 
+-- name: ProbeMandateApplied :one
+-- What one version's status and effective date are, under a row lock.
+-- Apply asks this before it writes anything, because what it should do
+-- depends on the answer: promote an APPROVED version, rewrite the current
+-- row of one that is already EFFECTIVE — which is how a rebuild restores a
+-- truncated current table — and do nothing at all for a SUPERSEDED one,
+-- which is not the version in effect and must not become it again.
+--
+-- The lock is the same row mandates_apply_version takes, so the decision
+-- and the write it leads to cannot be separated by another applier.
+SELECT h.status, h.effective_from
+  FROM mandates_history h
+ WHERE h.mandate_id = $1 AND h.version = $2
+   FOR UPDATE;
+
 -- name: ApplyMandate :execrows
 -- Writes the shared tier of one approved version into mandates.
 -- The values are copied from the history row inside the database, so the
@@ -1509,6 +1902,7 @@ INSERT INTO mandates (
 SELECT h.mandate_id, h.ledger_id, h.status_note, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM mandates_history h
  WHERE h.mandate_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (mandate_id) DO UPDATE SET
        ledger_id = EXCLUDED.ledger_id,
        status_note = EXCLUDED.status_note,
@@ -1533,6 +1927,7 @@ INSERT INTO mandates_private (
 SELECT h.mandate_id, h.holder, h.version
   FROM mandates_history h
  WHERE h.mandate_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
    AND (h.holder IS NOT NULL)
     ON CONFLICT (mandate_id) DO UPDATE SET
        holder = EXCLUDED.holder,
@@ -1590,4 +1985,100 @@ SELECT h.mandate_id,
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;
+
+-- name: ListMandatesWithOpen :many
+-- One page of Mandate objects, in effect or not: the values of the
+-- version in effect where there is one, and of the object's open proposal —
+-- or its latest rejected one, for an object that never had a version in
+-- effect — where there is not. One row per object either way, carrying both
+-- version numbers and the proposal's status, actions and remark.
+--
+-- Repo.ListWithOpen builds on this statement, appending the conditions and
+-- the ORDER BY its filter and order ask for. The filter narrows the values
+-- as shown, whichever table they came from, and can select on the
+-- proposal's status — that is how a caller hides drafts or shows only what
+-- is under review.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.mandate_id) h.*
+    FROM mandates_history h
+    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
+   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT mandate_id FROM mandates
+  UNION
+  SELECT mandate_id FROM pending
+)
+SELECT v.mandate_id,
+       v.ledger_id,
+       v.status_note,
+       v.holder,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.mandate_id AS mandate_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.ledger_id ELSE s.ledger_id END AS ledger_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.status_note ELSE s.status_note END AS status_note,
+         CASE WHEN s.mandate_id IS NULL THEN h.holder ELSE p.holder END AS holder,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
+    LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
+    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+  ) v
+ ORDER BY v.mandate_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountMandatesWithOpen :one
+-- How many Mandate objects a ListWithOpen with the same filter would
+-- return. It counts through the same subquery, so a page and its total
+-- cannot disagree about which objects exist.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.mandate_id) h.*
+    FROM mandates_history h
+    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
+   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT mandate_id FROM mandates
+  UNION
+  SELECT mandate_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.mandate_id AS mandate_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.ledger_id ELSE s.ledger_id END AS ledger_id,
+         CASE WHEN s.mandate_id IS NULL THEN h.status_note ELSE s.status_note END AS status_note,
+         CASE WHEN s.mandate_id IS NULL THEN h.holder ELSE p.holder END AS holder,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
+    LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
+    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+  ) v;
 

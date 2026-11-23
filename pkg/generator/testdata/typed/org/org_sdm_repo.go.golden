@@ -40,6 +40,84 @@ const (
 	organisationCountSelectSQL = `SELECT COUNT(*)
   FROM organisations s`
 
+	// organisationWithOpenSelectSQL is the same for ListWithOpen: one row per
+	// object, from the current tables or from the proposal waiting on it.
+	organisationWithOpenSelectSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT v.org_id,
+       v.name,
+       v.country,
+       v.active,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v`
+
+	organisationCountWithOpenSelectSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v`
+
 	// Reads the version of one Organisation that is in effect: its typed values,
 	// the version number it holds, and the transaction and remark that
 	// produced it.
@@ -238,6 +316,20 @@ RETURNING version;`
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');`
 
+	// What one version's status and effective date are, under a row lock.
+	// Apply asks this before it writes anything, because what it should do
+	// depends on the answer: promote an APPROVED version, rewrite the current
+	// row of one that is already EFFECTIVE — which is how a rebuild restores a
+	// truncated current table — and do nothing at all for a SUPERSEDED one,
+	// which is not the version in effect and must not become it again.
+	//
+	// The lock is the same row organisations_apply_version takes, so the decision
+	// and the write it leads to cannot be separated by another applier.
+	probeOrganisationAppliedSQL = `SELECT h.status, h.effective_from
+  FROM organisations_history h
+ WHERE h.org_id = $1 AND h.version = $2
+   FOR UPDATE;`
+
 	// Writes the shared tier of one approved version into organisations.
 	// The values are copied from the history row inside the database, so the
 	// current row holds exactly what was approved; organisations_apply_version then
@@ -249,6 +341,7 @@ RETURNING version;`
 SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM organisations_history h
  WHERE h.org_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (org_id) DO UPDATE SET
        name = EXCLUDED.name,
        country = EXCLUDED.country,
@@ -307,6 +400,98 @@ SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hashes[array_lengt
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;`
+
+	// One page of Organisation objects, in effect or not: the values of the
+	// version in effect where there is one, and of the object's open proposal —
+	// or its latest rejected one, for an object that never had a version in
+	// effect — where there is not. One row per object either way, carrying both
+	// version numbers and the proposal's status, actions and remark.
+	//
+	// Repo.ListWithOpen builds on this statement, appending the conditions and
+	// the ORDER BY its filter and order ask for. The filter narrows the values
+	// as shown, whichever table they came from, and can select on the
+	// proposal's status — that is how a caller hides drafts or shows only what
+	// is under review.
+	listOrganisationsWithOpenSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT v.org_id,
+       v.name,
+       v.country,
+       v.active,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v
+ ORDER BY v.org_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Organisation objects a ListWithOpen with the same filter would
+	// return. It counts through the same subquery, so a page and its total
+	// cannot disagree about which objects exist.
+	countOrganisationsWithOpenSQL = `WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v;`
 )
 
 // OrganisationCurrent is the version of an Organisation that is in effect:
@@ -504,6 +689,13 @@ type OrganisationFilter struct {
 	OrgId *string
 	// Name matches name exactly.
 	Name *string
+	// OpenStatus narrows on the status of the proposal ListWithOpen shows
+	// with an object — DRAFT, IN_APPROVAL, APPROVED or REJECTED. Empty
+	// shows every object; naming statuses leaves out the objects whose
+	// shown proposal is not one of them, and so also the ones that have no
+	// proposal at all. List and Count ignore it: they read the current
+	// table, where no proposal is visible.
+	OpenStatus []sdm.ProposalStatus
 }
 
 // conditions appends this filter's WHERE clause to b and returns the values to
@@ -530,6 +722,37 @@ func (f OrganisationFilter) conditions(b *strings.Builder) []any {
 	return args
 }
 
+// openConditions is conditions for ListWithOpen and CountWithOpen, whose
+// columns are computed in a subquery and selected from it as v: the values
+// are the ones shown, whichever table they came from, and the proposal's
+// status is narrowable here and nowhere else.
+func (f OrganisationFilter) openConditions(b *strings.Builder) []any {
+	var args []any
+	add := func(col string, op string, v any) {
+		if len(args) == 0 {
+			b.WriteString("\n WHERE ")
+		} else {
+			b.WriteString("\n   AND ")
+		}
+		args = append(args, v)
+		fmt.Fprintf(b, op, col, len(args))
+	}
+	if f.OrgId != nil {
+		add("v.org_id", "%s = $%d", *f.OrgId)
+	}
+	if f.Name != nil {
+		add("v.name", "%s = $%d", *f.Name)
+	}
+	if len(f.OpenStatus) > 0 {
+		want := make([]string, len(f.OpenStatus))
+		for i, s := range f.OpenStatus {
+			want[i] = string(s)
+		}
+		add("v.open_status", "%s = ANY($%d)", want)
+	}
+	return args
+}
+
 // OrganisationOrderBy names a column List may sort by.
 type OrganisationOrderBy string
 
@@ -548,6 +771,16 @@ func (o OrganisationOrderBy) column() string {
 		return "s.name"
 	}
 	return "s.org_id"
+}
+
+// openColumn is the same column inside ListWithOpen's subquery, where both
+// tiers and both sources are flattened under one alias.
+func (o OrganisationOrderBy) openColumn() string {
+	switch o {
+	case OrganisationOrderByName:
+		return "v.name"
+	}
+	return "v.org_id"
 }
 
 // OrganisationOrder is how a List is sorted.
@@ -667,6 +900,154 @@ func (r *OrganisationRepo) Count(ctx context.Context, filter OrganisationFilter)
 	var b strings.Builder
 	b.WriteString(organisationCountSelectSQL)
 	args := filter.conditions(&b)
+	var total int64
+	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// OrganisationListed is one Organisation as ListWithOpen shows it: the values of
+// the version in effect, or of the proposal that is waiting where there is no
+// version in effect yet.
+//
+// Which of the two it is, is what the two version numbers say. Version is set
+// when a version is in effect and OpenVersion when a proposal is waiting;
+// both are set for an object with a pending change, and the values shown are
+// then the ones in effect rather than the proposed ones.
+type OrganisationListed struct {
+	// Organisation holds the values shown.
+	Organisation *Organisation
+	// Version is the version in effect, nil for an object that has none.
+	Version *int32
+	// OpenVersion is the proposal shown with the object: its open one, or the
+	// latest rejected one where the object never had a version in effect. Nil
+	// when there is neither.
+	OpenVersion *int32
+	// OpenStatus is that proposal's status, empty when there is no proposal.
+	OpenStatus sdm.ProposalStatus
+	// OpenActions is its decision trail, and OpenRemark the note it carries.
+	OpenActions []sdm.Action
+	OpenRemark  *string
+}
+
+// organisationListedRow is one with-open row as it is scanned. Every column is
+// nullable: the values come from whichever side of the read has them, and both
+// sides are optional.
+type organisationListedRow struct {
+	orgID       *string
+	name        *string
+	country     *string
+	active      *bool
+	version     *int32
+	openVersion *int32
+	openStatus  *string
+	openActions []byte
+	openRemark  *string
+}
+
+// dests returns the scan destinations of organisationWithOpenSelectSQL's
+// columns, in order.
+func (r *organisationListedRow) dests() []any {
+	return []any{
+		&r.orgID,
+		&r.name,
+		&r.country,
+		&r.active,
+		&r.version, &r.openVersion, &r.openStatus, &r.openActions, &r.openRemark,
+	}
+}
+
+// listed rebuilds the Organisation and its two version numbers.
+func (r *organisationListedRow) listed() (*OrganisationListed, error) {
+	m := &Organisation{}
+	if r.orgID != nil {
+		m.OrgId = *r.orgID
+	}
+	if r.name != nil {
+		m.Name = *r.name
+	}
+	if r.country != nil {
+		m.Country = *r.country
+	}
+	if r.active != nil {
+		m.Active = *r.active
+	}
+	actions, err := sdmTypedActions(r.openActions)
+	if err != nil {
+		return nil, err
+	}
+	status := sdm.ProposalStatus("")
+	if r.openStatus != nil {
+		status = sdm.ProposalStatus(*r.openStatus)
+	}
+	return &OrganisationListed{
+		Organisation: m,
+		Version:      r.version,
+		OpenVersion:  r.openVersion,
+		OpenStatus:   status,
+		OpenActions:  actions,
+		OpenRemark:   r.openRemark,
+	}, nil
+}
+
+// ListWithOpen reads one page of Organisation objects whether or not they have a
+// version in effect — which List cannot do, because it reads the current
+// table and an object whose first proposal is still open has no row
+// there yet.
+//
+// The values shown are the ones in effect where a version is, and the open
+// proposal's where none is; for an object that never had a version in effect
+// and has no open proposal, its latest rejected proposal's. The filter and
+// the order apply to the values as shown, so a page reads the same way
+// whichever table a given row's values came from.
+//
+// OrganisationFilter.OpenStatus narrows on the proposal's status, which is how a
+// caller decides what to show: leaving it empty shows everything, and naming
+// statuses hides the objects whose shown proposal is not one of them.
+func (r *OrganisationRepo) ListWithOpen(ctx context.Context, filter OrganisationFilter, order OrganisationOrder, page sdm.Page) ([]OrganisationListed, error) {
+	var b strings.Builder
+	b.WriteString(organisationWithOpenSelectSQL)
+	args := filter.openConditions(&b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.openColumn())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	}
+	rows, err := r.db.Query(ctx, b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []OrganisationListed{}
+	for rows.Next() {
+		var raw organisationListedRow
+		if err := rows.Scan(raw.dests()...); err != nil {
+			return nil, err
+		}
+		one, err := raw.listed()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *one)
+	}
+	return out, rows.Err()
+}
+
+// CountWithOpen is how many Organisation objects a ListWithOpen with the same
+// filter would return, ignoring the page.
+func (r *OrganisationRepo) CountWithOpen(ctx context.Context, filter OrganisationFilter) (int64, error) {
+	var b strings.Builder
+	b.WriteString(organisationCountWithOpenSelectSQL)
+	args := filter.openConditions(&b)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err
@@ -813,6 +1194,45 @@ func (r *OrganisationRepo) Apply(ctx context.Context, orgId string, version int3
 // reads it from, and the one that clears it again so the rest of a
 // transaction the caller is driving does not inherit it.
 func (r *OrganisationRepo) applyTx(ctx context.Context, tx pgx.Tx, orgId string, version int32, o sdm.ProposeOptions) error {
+	var (
+		status   string
+		recorded *time.Time
+	)
+	switch err := tx.QueryRow(ctx, probeOrganisationAppliedSQL, orgId, version).Scan(&status, &recorded); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("%w: organisations_history %v version %d", sdm.ErrNoSuchVersion, orgId, version)
+	case err != nil:
+		return err
+	}
+	switch sdm.ProposalStatus(status) {
+	case sdm.StatusApproved:
+		// The ordinary path: promote it.
+	case sdm.StatusEffective, sdm.StatusSuperseded:
+		// Already applied once. An applier replaying the chain, or rebuilding
+		// its database from it, reaches every version again — so this is not an
+		// error. But it may not move the date the version took effect: that is
+		// recorded, and a replay that disagrees about it is a replay of
+		// something else.
+		if o.EffectiveDate != nil && !sdmTypedSameDate(recorded, o.EffectiveDate) {
+			return fmt.Errorf("%w: organisations_history %v version %d took effect on %s, this apply asks for %s",
+				sdm.ErrChainMismatch, orgId, version, sdmTypedDay(recorded), sdmTypedDay(o.EffectiveDate))
+		}
+		if sdm.ProposalStatus(status) == sdm.StatusSuperseded {
+			// Not the version in effect, and nothing may make it one again:
+			// writing it would hand the object back to a version it has moved
+			// past. A rebuild replays v1, v2, v3 in order and only the last of
+			// them writes a row.
+			return nil
+		}
+		// EFFECTIVE: write the current row again. It is the version in effect,
+		// so the row should hold it — which it will not after a current table
+		// was truncated and is being rebuilt from history. The write carries
+		// the recorded snapshot either way, so where the row is already there
+		// this changes nothing, and organisations_apply_version leaves the
+		// history row alone because the version is promoted already.
+	default:
+		return fmt.Errorf("%w: organisations_history %v version %d is %s", sdm.ErrNotApproved, orgId, version, status)
+	}
 	if o.EffectiveDate != nil {
 		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
 			return err

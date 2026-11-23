@@ -328,7 +328,7 @@ Measured in a consumer with 20k invoices (240k chain rows):
 | list page, sorted or filtered on a shared field | 2–7 s | ~1–3 ms |
 | lookup by an indexed field | 4–5 s | ~1 ms |
 | storage for the shared data | 104 MB | 7.6 MB |
-| statements per write | ~30 | 4 |
+| statements per write | ~30 | 4, or 5 for an apply |
 
 `chain` is the default and is untouched: a project that does not set the key
 gets exactly what it got before. The two are mutually exclusive, and
@@ -588,6 +588,29 @@ decisions. `RecordFromChain` records; `Apply` is what makes the version the one
 in effect. Pass `sdm.ApplyIfApproved()` to do both in the transaction that
 recorded the step, or use `RecordFromChainTx` and `ApplyTx` to drive your own.
 
+#### Applying twice
+
+`Apply` can be called again for a version it has already put into effect, which
+is what makes replaying a chain — or rebuilding a database from one — a
+straight loop rather than a loop with a "have I done this already" query in it.
+It reads the version's status under a row lock first and then:
+
+| The version is | `Apply` |
+|---|---|
+| `APPROVED` | puts it into effect, as ever |
+| `EFFECTIVE` | writes the current row(s) again, from the recorded snapshot. Nothing changes where the row is already there; where a current table was truncated, this is what puts the object back |
+| `SUPERSEDED` | does nothing and reports no error. It is not the version in effect, and nothing may hand the object back to a version it has moved past |
+| anything else | `sdm.ErrNotApproved`, naming the status |
+| not there | `sdm.ErrNoSuchVersion` |
+
+So an applier rebuilding an object replays `v1`, `v2`, `v3` in order and only
+the last of them writes a row, while the history table is left exactly as it
+was. The one thing a replay may not do is move the date: `sdm.WithEffectiveDate`
+on a version that is already `EFFECTIVE` or `SUPERSEDED` must name the date it
+took effect on, or it reports `sdm.ErrChainMismatch` with both dates in the
+message. A replay that disagrees about when something happened is a replay of
+something else.
+
 ### Repo API
 
 Per entity, where `<pk>` is the primary key's Go type:
@@ -598,6 +621,10 @@ Get(ctx, id <pk>) (*XCurrent, error)
 GetWithOpen(ctx, id <pk>) (*XCurrent, *XVersion, error)
 List(ctx, XFilter, XOrder, sdm.Page) ([]XCurrent, error)
 Count(ctx, XFilter) (int64, error)
+
+// reads — in effect or not, one row per object
+ListWithOpen(ctx, XFilter, XOrder, sdm.Page) ([]XListed, error)
+CountWithOpen(ctx, XFilter) (int64, error)
 
 // writes — this organisation's own draft
 Propose(ctx, m *X, baseVersion int32, status sdm.ProposalStatus,
@@ -636,6 +663,41 @@ in Go.
 sortable one, both closed sets the generator derives from the annotations. That
 is what keeps `List` honest: a narrowed, sorted page is an index scan, and the
 statement it builds can never name a column outside the set.
+
+#### Listing what is not in effect yet
+
+`List` reads the current tables, so an object whose first proposal is still
+being decided on is not in it: there is no current row yet. That is right for
+"what is in effect" and wrong for most screens, so `ListWithOpen` and
+`CountWithOpen` answer the other question — one row per object, whether or not
+it has a version in effect:
+
+```go
+type XListed struct {
+	X           *X                  // the values shown
+	Version     *int32              // the version in effect, nil if none is
+	OpenVersion *int32              // the proposal shown with it, nil if none
+	OpenStatus  sdm.ProposalStatus  // "" when there is no proposal
+	OpenActions []sdm.Action
+	OpenRemark  *string
+}
+```
+
+The values are the ones in effect where a version is, and the open proposal's
+(`DRAFT`, `IN_APPROVAL` or `APPROVED` — at most one) where none is. An object
+that never had a version in effect and has no open proposal is shown with its
+latest `REJECTED` one, so a rejection is not invisible. Private columns come
+from the private table where a version is in effect and from the history row
+otherwise, `NULL` either way where this organisation holds none.
+
+The filter and the order apply to the values **as shown**, whichever table a
+given row's came from, so a page reads the same way throughout.
+`XFilter.OpenStatus` narrows on the proposal's status, and that is the whole of
+how a caller decides what to show: leaving it empty shows everything, naming
+statuses hides the objects whose shown proposal is not one of them (including
+the ones with no proposal at all). Nothing is hidden by default — `List` and
+`Count` ignore the field, because no proposal is visible from the current
+tables.
 
 `Propose` takes `baseVersion` — the version the proposer read, or `0` for a new
 object — and either `sdm.StatusDraft` or `sdm.StatusInApproval`. Options cover
@@ -2022,6 +2084,16 @@ is no chain table, no view and no `audit_pii_*` — and these take its place:
   allows one open proposal per object, and owns `EFFECTIVE` and `SUPERSEDED`.
   Which transitions are legal, who may make them and how many approvals a
   change needs are not sdm's to know.
+- **Private values lost with a database do not come back from the chain**. The
+  events carry the shared tier, so an organisation that replays them records
+  its own old versions with `NULL` pii and applies them without writing a
+  private row. Restoring the values from a backup afterwards is an upsert into
+  `<name>s_private` on its own — no proposal, no version, and the frozen
+  snapshot in the history table stays as it is, because what it records is
+  true: this organisation did not hold the private data when it recorded that
+  version. There is deliberately no generated method for it: nothing in sdm
+  can check the values against anything, since `NULL` in history is precisely
+  why they are being restored.
 - **A version's private values live wherever they were proposed**. The history
   table of an organisation that did not propose a version holds `NULL` in its
   pii columns, and nothing reconstructs them later: there is no back-fill, and

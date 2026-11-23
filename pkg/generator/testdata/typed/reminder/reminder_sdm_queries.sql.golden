@@ -241,6 +241,21 @@ UPDATE reminders_history
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
 
+-- name: ProbeReminderApplied :one
+-- What one version's status and effective date are, under a row lock.
+-- Apply asks this before it writes anything, because what it should do
+-- depends on the answer: promote an APPROVED version, rewrite the current
+-- row of one that is already EFFECTIVE — which is how a rebuild restores a
+-- truncated current table — and do nothing at all for a SUPERSEDED one,
+-- which is not the version in effect and must not become it again.
+--
+-- The lock is the same row reminders_apply_version takes, so the decision
+-- and the write it leads to cannot be separated by another applier.
+SELECT h.status, h.effective_from
+  FROM reminders_history h
+ WHERE h.reminder_id = $1 AND h.version = $2
+   FOR UPDATE;
+
 -- name: ApplyReminder :execrows
 -- Writes the shared tier of one approved version into reminders.
 -- The values are copied from the history row inside the database, so the
@@ -253,6 +268,7 @@ INSERT INTO reminders (
 SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (reminder_id) DO UPDATE SET
        invoice_id = EXCLUDED.invoice_id,
        body = EXCLUDED.body,
@@ -319,4 +335,104 @@ SELECT h.reminder_id,
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;
+
+-- name: ListRemindersWithOpen :many
+-- One page of Reminder objects, in effect or not: the values of the
+-- version in effect where there is one, and of the object's open proposal —
+-- or its latest rejected one, for an object that never had a version in
+-- effect — where there is not. One row per object either way, carrying both
+-- version numbers and the proposal's status, actions and remark.
+--
+-- Repo.ListWithOpen builds on this statement, appending the conditions and
+-- the ORDER BY its filter and order ask for. The filter narrows the values
+-- as shown, whichever table they came from, and can select on the
+-- proposal's status — that is how a caller hides drafts or shows only what
+-- is under review.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.reminder_id) h.*
+    FROM reminders_history h
+    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
+   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT reminder_id FROM reminders
+  UNION
+  SELECT reminder_id FROM pending
+)
+SELECT v.reminder_id,
+       v.invoice_id,
+       v.body,
+       v.priority,
+       v.due_at,
+       v.payload,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.reminder_id AS reminder_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.body ELSE s.body END AS body,
+         CASE WHEN s.reminder_id IS NULL THEN h.priority ELSE s.priority END AS priority,
+         CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
+         CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
+    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+  ) v
+ ORDER BY v.reminder_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRemindersWithOpen :one
+-- How many Reminder objects a ListWithOpen with the same filter would
+-- return. It counts through the same subquery, so a page and its total
+-- cannot disagree about which objects exist.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.reminder_id) h.*
+    FROM reminders_history h
+    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
+   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT reminder_id FROM reminders
+  UNION
+  SELECT reminder_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.reminder_id AS reminder_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.body ELSE s.body END AS body,
+         CASE WHEN s.reminder_id IS NULL THEN h.priority ELSE s.priority END AS priority,
+         CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
+         CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
+    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+  ) v;
 

@@ -227,6 +227,21 @@ UPDATE organisations_history
    AND version = $2
    AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
 
+-- name: ProbeOrganisationApplied :one
+-- What one version's status and effective date are, under a row lock.
+-- Apply asks this before it writes anything, because what it should do
+-- depends on the answer: promote an APPROVED version, rewrite the current
+-- row of one that is already EFFECTIVE — which is how a rebuild restores a
+-- truncated current table — and do nothing at all for a SUPERSEDED one,
+-- which is not the version in effect and must not become it again.
+--
+-- The lock is the same row organisations_apply_version takes, so the decision
+-- and the write it leads to cannot be separated by another applier.
+SELECT h.status, h.effective_from
+  FROM organisations_history h
+ WHERE h.org_id = $1 AND h.version = $2
+   FOR UPDATE;
+
 -- name: ApplyOrganisation :execrows
 -- Writes the shared tier of one approved version into organisations.
 -- The values are copied from the history row inside the database, so the
@@ -239,6 +254,7 @@ INSERT INTO organisations (
 SELECT h.org_id, h.name, h.country, h.active, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
   FROM organisations_history h
  WHERE h.org_id = $1 AND h.version = $2
+   AND h.status IN ('APPROVED', 'EFFECTIVE')
     ON CONFLICT (org_id) DO UPDATE SET
        name = EXCLUDED.name,
        country = EXCLUDED.country,
@@ -299,6 +315,100 @@ SELECT h.org_id,
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;
+
+-- name: ListOrganisationsWithOpen :many
+-- One page of Organisation objects, in effect or not: the values of the
+-- version in effect where there is one, and of the object's open proposal —
+-- or its latest rejected one, for an object that never had a version in
+-- effect — where there is not. One row per object either way, carrying both
+-- version numbers and the proposal's status, actions and remark.
+--
+-- Repo.ListWithOpen builds on this statement, appending the conditions and
+-- the ORDER BY its filter and order ask for. The filter narrows the values
+-- as shown, whichever table they came from, and can select on the
+-- proposal's status — that is how a caller hides drafts or shows only what
+-- is under review.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT v.org_id,
+       v.name,
+       v.country,
+       v.active,
+       v.version,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v
+ ORDER BY v.org_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountOrganisationsWithOpen :one
+-- How many Organisation objects a ListWithOpen with the same filter would
+-- return. It counts through the same subquery, so a page and its total
+-- cannot disagree about which objects exist.
+WITH pending AS (
+  -- The proposal to show with an object: the open one, or the latest
+  -- rejected one for an object that never had a version in effect. The
+  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
+  -- is one; a rejected row is only a candidate while there is no current
+  -- row, because a rejection after a version took effect changed nothing.
+  SELECT DISTINCT ON (h.org_id) h.*
+    FROM organisations_history h
+    LEFT JOIN organisations c ON c.org_id = h.org_id
+   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
+      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
+   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+),
+objects AS (
+  SELECT org_id FROM organisations
+  UNION
+  SELECT org_id FROM pending
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         s.version AS version,
+         h.version AS open_version,
+         h.status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM objects k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN pending h ON h.org_id = k.org_id
+  ) v;
 
 /*
    ─────────────────────────────── Ledger (shared+private) ───────────────────────────────

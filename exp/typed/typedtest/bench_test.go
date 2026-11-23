@@ -197,10 +197,10 @@ func TestReadBudget(t *testing.T) {
 }
 
 // TestApplyStatementBudget counts the statements one Apply sends. Five is the
-// budget: begin, the write to each current table, commit — and for this entity
-// that is four, because the snapshot is copied inside the database rather than
-// sent back down, and the promotion happens in a trigger rather than in
-// further round trips.
+// budget: begin, the probe that decides what applying this version means, the
+// write to each current table, commit — five for this entity, because the
+// snapshot is copied inside the database rather than sent back down and the
+// promotion happens in a trigger rather than in further round trips.
 func TestApplyStatementBudget(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
@@ -225,9 +225,19 @@ func TestApplyStatementBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := queries.Load()
-	t.Logf("Apply sent %d statements (begin, %s, %s, commit)", sent, "invoices", "invoices_private")
+	t.Logf("Apply sent %d statements (begin, probe, %s, %s, commit)", sent, "invoices", "invoices_private")
 	if sent > 5 {
 		t.Errorf("Apply sent %d statements, want at most 5", sent)
+	}
+
+	// A replay of a version that is already in effect sends no more than the
+	// same five, and one that is superseded stops after the probe.
+	queries.Store(0)
+	if err := repo.Apply(ctx, m.InvoiceId, v); err != nil {
+		t.Fatal(err)
+	}
+	if replayed := queries.Load(); replayed > 5 {
+		t.Errorf("replaying an applied version sent %d statements, want at most 5", replayed)
 	}
 }
 

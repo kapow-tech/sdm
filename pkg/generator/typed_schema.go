@@ -361,7 +361,7 @@ func typedGuardFunction(msg *protogen.Message, n typedNames, pk *protogen.Field)
 // tables: the second write finds N already EFFECTIVE and takes the shortcut
 // below instead.
 //
-// That shortcut is not a way past the checks. A write naming a version that is
+// The shortcut is not a way past the checks. A write naming a version that is
 // already EFFECTIVE has to carry that version's values — the columns of the
 // table being written, compared against the history snapshot — or it raises
 // SD005. So the private row of the apply that is in progress passes, and a
@@ -416,9 +416,20 @@ func typedApplyFunction(msg *protogen.Message, n typedNames) SchemaObject {
 	w.P("          USING ERRCODE = '", typedErrcodeMismatch, "';")
 	w.P("      END IF;")
 	if n.Kind.hasPrivate() {
-		privTuple := typedTriggerTuple(typedTierFields(msg, true))
+		pii := typedTierFields(msg, true)
+		privTuple := typedTriggerTuple(pii)
+		var allNull []string
+		for _, f := range pii {
+			allNull = append(allNull, "h."+string(f.Desc.Name())+" IS NULL")
+		}
 		w.P("    ELSE")
-		w.P("      IF (", privTuple("NEW"), ")")
+		w.P("      -- The history row is the authority on this version's private values")
+		w.P("      -- only where it holds them. All-NULL means this organisation did not")
+		w.P("      -- hold them when the version was recorded, so it has no opinion about")
+		w.P("      -- what the private row should contain and a row restored from a backup")
+		w.P("      -- is allowed in.")
+		w.P("      IF NOT (", strings.Join(allNull, " AND "), ")")
+		w.P("         AND (", privTuple("NEW"), ")")
 		w.P("         IS DISTINCT FROM")
 		w.P("         (", privTuple("h"), ") THEN")
 		w.P("        RAISE EXCEPTION 'sdm: ", n.Private, " % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.", n.PKCol, ", NEW.version")

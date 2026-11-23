@@ -54,15 +54,18 @@ type typedQueries struct {
 	Match          typedQuery
 	// The chain path: probe what this organisation already holds for a
 	// version, then either write it or record the step on it.
-	Probe        typedQuery
-	RecordChain  typedQuery
-	AdvanceChain typedQuery
-	DiscardDraft typedQuery
-	SetStatus    typedQuery
-	Apply        typedQuery
-	ApplyPriv    *typedQuery // nil unless the entity has a private tier
-	History      typedQuery
-	AsOf         typedQuery
+	Probe         typedQuery
+	RecordChain   typedQuery
+	AdvanceChain  typedQuery
+	DiscardDraft  typedQuery
+	SetStatus     typedQuery
+	Applied       typedQuery
+	Apply         typedQuery
+	ApplyPriv     *typedQuery // nil unless the entity has a private tier
+	History       typedQuery
+	AsOf          typedQuery
+	WithOpenList  typedQuery
+	WithOpenCount typedQuery
 	// The direct write path of an unversioned entity. One statement per
 	// current table per verb: the private ones are nil unless the entity has
 	// a private tier.
@@ -99,11 +102,11 @@ func (q typedQueries) All() []typedQuery {
 	out := []typedQuery{q.Get, q.List, q.Count, q.WithOpen, q.GetVersion,
 		q.CurrentVersion, q.Insert, q.Lock, q.Match,
 		q.Probe, q.RecordChain, q.AdvanceChain, q.DiscardDraft,
-		q.SetStatus, q.Apply}
+		q.SetStatus, q.Applied, q.Apply}
 	if q.ApplyPriv != nil {
 		out = append(out, *q.ApplyPriv)
 	}
-	return append(out, q.History, q.AsOf)
+	return append(out, q.History, q.AsOf, q.WithOpenList, q.WithOpenCount)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -684,6 +687,31 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 	// The snapshot is copied inside the database rather than sent back down,
 	// so the current row cannot disagree with the version it claims to hold,
 	// and applying is one statement per current table.
+	// ── Applied ───────────────────────────────────────────────────────────
+	{
+		w := &sqlWriter{}
+		w.P("SELECT h.status, h.effective_from")
+		w.P("  FROM ", n.History, " h")
+		w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
+		w.P("   FOR UPDATE;")
+		q.Applied = typedQuery{
+			Name: "Probe" + n.Model + "Applied",
+			Kind: "one",
+			Doc: []string{
+				"What one version's status and effective date are, under a row lock.",
+				"Apply asks this before it writes anything, because what it should do",
+				"depends on the answer: promote an APPROVED version, rewrite the current",
+				"row of one that is already EFFECTIVE — which is how a rebuild restores a",
+				"truncated current table — and do nothing at all for a SUPERSEDED one,",
+				"which is not the version in effect and must not become it again.",
+				"",
+				"The lock is the same row " + n.ApplyFn() + " takes, so the decision",
+				"and the write it leads to cannot be separated by another applier.",
+			},
+			SQL: w.String(),
+		}
+	}
+
 	q.Apply = typedApplyQuery(msg, n, false)
 	if n.Kind.hasPrivate() {
 		p := typedApplyQuery(msg, n, true)
@@ -708,6 +736,8 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			SQL: w.String(),
 		}
 	}
+
+	buildTypedWithOpenQueries(msg, n, &q)
 
 	// ── AsOf ──────────────────────────────────────────────────────────────
 	// Periods are half-open — [effective_from, effective_to) — because
@@ -798,6 +828,7 @@ func typedApplyQuery(msg *protogen.Message, n typedNames, private bool) typedQue
 	w.P("SELECT ", strings.Join(sel, ", "))
 	w.P("  FROM ", n.History, " h")
 	w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
+	w.P("   AND h.status IN ('APPROVED', 'EFFECTIVE')")
 	if held != "" {
 		w.P("   AND (", held, ")")
 	}
