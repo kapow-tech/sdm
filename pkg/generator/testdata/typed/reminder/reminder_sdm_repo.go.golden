@@ -43,27 +43,62 @@ const (
 	reminderCountSelectSQL = `SELECT COUNT(*)
   FROM reminders s`
 
-	// reminderWithOpenSelectSQL is the same for ListWithOpen: one row per
-	// object, from the current tables or from the proposal waiting on it.
-	reminderWithOpenSelectSQL = `WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.reminder_id) h.*
-    FROM reminders_history h
-    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
-   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT reminder_id FROM reminders
-  UNION
-  SELECT reminder_id FROM pending
+	// The pieces ListWithOpen and CountWithOpen assemble. Each read's
+	// conditions land inside it, and the limit that cuts it to the rows a
+	// page could contain lands between its ORDER BY and the UNION — so the
+	// statement is built from parts rather than appended to.
+	reminderWithOpenCurrentSQL = `WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+`
+	reminderWithOpenCurrentPendingSQL = `WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+    JOIN (
+      SELECT DISTINCT reminder_id FROM reminders_history
+       WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+    ) hp ON hp.reminder_id = s.reminder_id
+   WHERE true
+`
+	reminderWithOpenPendingHeadSQL = `  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+`
+	reminderWithOpenPendingMidSQL = `       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = o.reminder_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+`
+	reminderWithOpenPendingTailSQL = `  )
 )
-SELECT v.reminder_id,
+`
+	reminderWithOpenBodySQL = `SELECT v.reminder_id,
        v.invoice_id,
        v.body,
        v.priority,
@@ -86,30 +121,20 @@ SELECT v.reminder_id,
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
-  ) v`
-
-	reminderCountWithOpenSelectSQL = `WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.reminder_id) h.*
-    FROM reminders_history h
-    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
-   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT reminder_id FROM reminders
-  UNION
-  SELECT reminder_id FROM pending
-)
-SELECT COUNT(*)
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
+	reminderCountWithOpenBodySQL = `SELECT COUNT(*)
   FROM (
   SELECT k.reminder_id AS reminder_id,
          CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
@@ -122,10 +147,19 @@ SELECT COUNT(*)
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
-  ) v`
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
 
 	// Reads the version of one Reminder that is in effect: its typed values,
 	// the version number it holds, and the transaction and remark that
@@ -436,28 +470,42 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
 	// effect — where there is not. One row per object either way, carrying both
 	// version numbers and the proposal's status, actions and remark.
 	//
-	// Repo.ListWithOpen builds on this statement, appending the conditions and
-	// the ORDER BY its filter and order ask for. The filter narrows the values
-	// as shown, whichever table they came from, and can select on the
-	// proposal's status — that is how a caller hides drafts or shows only what
-	// is under review.
-	listRemindersWithOpenSQL = `WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.reminder_id) h.*
-    FROM reminders_history h
-    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
-   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT reminder_id FROM reminders
-  UNION
-  SELECT reminder_id FROM pending
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement: it puts its filter's conditions inside both of the reads the
+	// candidates are made of, and, where the page has a limit to cut at, an
+	// ORDER BY and a LIMIT on each of them — so a first page is two short
+	// indexed reads merged instead of one sort over every object.
+	listRemindersWithOpenSQL = `WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = o.reminder_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT v.reminder_id,
        v.invoice_id,
@@ -482,33 +530,55 @@ SELECT v.reminder_id,
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
- ORDER BY v.reminder_id
+ WHERE true
+   ORDER BY v.reminder_id
  LIMIT $1 OFFSET $2;`
 
 	// How many Reminder objects a ListWithOpen with the same filter would
 	// return. It counts through the same subquery, so a page and its total
 	// cannot disagree about which objects exist.
-	countRemindersWithOpenSQL = `WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.reminder_id) h.*
-    FROM reminders_history h
-    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
-   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT reminder_id FROM reminders
-  UNION
-  SELECT reminder_id FROM pending
+	countRemindersWithOpenSQL = `WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = o.reminder_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT COUNT(*)
   FROM (
@@ -523,10 +593,19 @@ SELECT COUNT(*)
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
-  ) v;`
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;`
 )
 
 // ReminderCurrent is the version of a Reminder that is in effect:
@@ -781,36 +860,58 @@ func (f ReminderFilter) conditions(b *strings.Builder) []any {
 	return args
 }
 
-// openConditions is conditions for ListWithOpen and CountWithOpen, whose
-// columns are computed in a subquery and selected from it as v: the values
-// are the ones shown, whichever table they came from, and the proposal's
-// status is narrowable here and nowhere else.
-func (f ReminderFilter) openConditions(b *strings.Builder) []any {
-	var args []any
-	add := func(col string, op string, v any) {
-		if len(args) == 0 {
-			b.WriteString("\n WHERE ")
-		} else {
-			b.WriteString("\n   AND ")
-		}
+// The four places a with-open read applies this filter, as the column
+// names each one uses. They are functions rather than a prefix because the
+// current side reads a private column from the private table and a shared
+// one from the shared table, where the other three have everything under
+// one alias.
+func reminderCurrentColumn(col string) string {
+	return "s." + col
+}
+
+func reminderHistoryColumn(col string) string { return "h." + col }
+
+func reminderPendingColumn(col string) string { return "o." + col }
+
+// withOpenConditions appends this filter's value conditions to b, naming
+// each column the way qual does, and returns args with the values to bind
+// appended. Every WHERE it extends was opened with `WHERE true`, so a
+// condition is always an AND and the pieces can be assembled in any
+// combination.
+//
+// The same filter is written into four reads, so the values are bound four
+// times over; args carries the running list, which is what keeps the
+// placeholder numbers in step across the pieces.
+func (f ReminderFilter) withOpenConditions(b *strings.Builder, args []any, qual func(string) string) []any {
+	add := func(col string, v any) {
 		args = append(args, v)
-		fmt.Fprintf(b, op, col, len(args))
+		fmt.Fprintf(b, "     AND %s = $%d\n", qual(col), len(args))
 	}
 	if f.ReminderId != nil {
-		add("v.reminder_id", "%s = $%d", *f.ReminderId)
+		add("reminder_id", *f.ReminderId)
 	}
 	if f.InvoiceId != nil {
-		add("v.invoice_id", "%s = $%d", *f.InvoiceId)
+		add("invoice_id", *f.InvoiceId)
 	}
 	if f.DueAt != nil {
-		add("v.due_at", "%s = $%d", *f.DueAt)
+		add("due_at", *f.DueAt)
 	}
+	return args
+}
+
+// openConditions is withOpenConditions over the page itself, where the
+// values are the ones shown whichever table they came from, plus the one
+// condition that can only be applied here: the status of the proposal
+// shown with the object.
+func (f ReminderFilter) openConditions(b *strings.Builder, args []any) []any {
+	args = f.withOpenConditions(b, args, func(col string) string { return "v." + col })
 	if len(f.OpenStatus) > 0 {
 		want := make([]string, len(f.OpenStatus))
 		for i, s := range f.OpenStatus {
 			want[i] = string(s)
 		}
-		add("v.open_status", "%s = ANY($%d)", want)
+		args = append(args, want)
+		fmt.Fprintf(b, "     AND v.open_status = ANY($%d)\n", len(args))
 	}
 	return args
 }
@@ -848,6 +949,19 @@ func (o ReminderOrderBy) openColumn() string {
 		return "v.due_at"
 	}
 	return "v.reminder_id"
+}
+
+// pendingColumn is the same column of the history row a with-open read
+// picked for an object that has never had a version in effect. Ordering
+// that side of the read by it is ordering it by the values it will show.
+func (o ReminderOrderBy) pendingColumn() string {
+	switch o {
+	case ReminderOrderByInvoiceId:
+		return "o.invoice_id"
+	case ReminderOrderByDueAt:
+		return "o.due_at"
+	}
+	return "o.reminder_id"
 }
 
 // ReminderOrder is how a List is sorted.
@@ -1015,7 +1129,7 @@ type reminderListedRow struct {
 	openRemark  *string
 }
 
-// dests returns the scan destinations of reminderWithOpenSelectSQL's
+// dests returns the scan destinations of reminderWithOpenBodySQL's
 // columns, in order.
 func (r *reminderListedRow) dests() []any {
 	return []any{
@@ -1067,6 +1181,66 @@ func (r *reminderListedRow) listed() (*ReminderListed, error) {
 	}, nil
 }
 
+// reminderWithOpenCandidates writes the two reads a with-open reader takes
+// its objects from and returns the values to bind. side is how many rows each
+// read may return; 0 leaves both uncut, which is what a read without a limit
+// and a read narrowing on the shown proposal's status both need.
+func reminderWithOpenCandidates(b *strings.Builder, filter ReminderFilter, order ReminderOrder, side int32) []any {
+	var args []any
+	// A read that narrows on the shown proposal's status is answered only by
+	// objects that have a proposal, so the current side is joined against
+	// them rather than read whole. It cannot be cut to a page, though: the
+	// status is not on the current row, so which of these objects the filter
+	// keeps is not known until the pending rows are joined on.
+	if len(filter.OpenStatus) > 0 {
+		b.WriteString(reminderWithOpenCurrentPendingSQL)
+	} else {
+		b.WriteString(reminderWithOpenCurrentSQL)
+	}
+	args = filter.withOpenConditions(b, args, reminderCurrentColumn)
+	if side > 0 {
+		reminderWithOpenCut(b, order, order.By.column(), "s.reminder_id")
+		args = append(args, side)
+		fmt.Fprintf(b, " LIMIT $%d\n", len(args))
+	}
+
+	b.WriteString(reminderWithOpenPendingHeadSQL)
+	// On the history rows, where an index answers it. This can pick a
+	// different row than the unfiltered read would — a rejected proposal
+	// matching the filter where the open one does not — which is why the
+	// same conditions are applied again below, to the row it picked.
+	args = filter.withOpenConditions(b, args, reminderHistoryColumn)
+	b.WriteString(reminderWithOpenPendingMidSQL)
+	args = filter.withOpenConditions(b, args, reminderPendingColumn)
+	if side > 0 {
+		reminderWithOpenCut(b, order, order.By.pendingColumn(), "o.reminder_id")
+		args = append(args, side)
+		fmt.Fprintf(b, " LIMIT $%d\n", len(args))
+	}
+	b.WriteString(reminderWithOpenPendingTailSQL)
+	return args
+}
+
+// reminderWithOpenCut writes one side's ORDER BY. The primary key breaks a
+// tie, in the same direction, so that the two sides and the merge over them
+// agree on the order completely: without it, rows with equal sort keys could
+// be cut from one side and kept by the merge, and a full page would come back
+// short.
+func reminderWithOpenCut(b *strings.Builder, order ReminderOrder, col, pk string) {
+	dir := ""
+	if order.Desc {
+		dir = " DESC"
+	}
+	b.WriteString("   ORDER BY ")
+	b.WriteString(col)
+	b.WriteString(dir)
+	if col != pk {
+		b.WriteString(", ")
+		b.WriteString(pk)
+		b.WriteString(dir)
+	}
+}
+
 // ListWithOpen reads one page of Reminder objects whether or not they have a
 // version in effect — which List cannot do, because it reads the current
 // table and an object whose first proposal is still open has no row
@@ -1081,15 +1255,23 @@ func (r *reminderListedRow) listed() (*ReminderListed, error) {
 // ReminderFilter.OpenStatus narrows on the proposal's status, which is how a
 // caller decides what to show: leaving it empty shows everything, and naming
 // statuses hides the objects whose shown proposal is not one of them.
+//
+// A page with a limit that does not narrow on the status is read as two
+// indexed, ordered, limited reads merged — the objects in effect and the
+// objects that have never been — so its cost follows the size of the page and
+// not the size of the table.
 func (r *ReminderRepo) ListWithOpen(ctx context.Context, filter ReminderFilter, order ReminderOrder, page sdm.Page) ([]ReminderListed, error) {
 	var b strings.Builder
-	b.WriteString(reminderWithOpenSelectSQL)
-	args := filter.openConditions(&b)
-	b.WriteString("\n ORDER BY ")
-	b.WriteString(order.By.openColumn())
-	if order.Desc {
-		b.WriteString(" DESC")
+	// Each side has to carry the rows this page skips as well as the ones it
+	// shows: the merge cannot know which are which until it has both.
+	side := int32(0)
+	if page.Limit > 0 {
+		side = page.Limit + page.Offset
 	}
+	args := reminderWithOpenCandidates(&b, filter, order, side)
+	b.WriteString(reminderWithOpenBodySQL)
+	args = filter.openConditions(&b, args)
+	reminderWithOpenCut(&b, order, order.By.openColumn(), "v.reminder_id")
 	if page.Limit > 0 {
 		args = append(args, page.Limit)
 		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
@@ -1120,10 +1302,14 @@ func (r *ReminderRepo) ListWithOpen(ctx context.Context, filter ReminderFilter, 
 
 // CountWithOpen is how many Reminder objects a ListWithOpen with the same
 // filter would return, ignoring the page.
+//
+// It cuts neither side — a count is over all of them — but the filter still
+// narrows both, so counting a narrowed set costs what reading it costs.
 func (r *ReminderRepo) CountWithOpen(ctx context.Context, filter ReminderFilter) (int64, error) {
 	var b strings.Builder
-	b.WriteString(reminderCountWithOpenSelectSQL)
-	args := filter.openConditions(&b)
+	args := reminderWithOpenCandidates(&b, filter, ReminderOrder{}, 0)
+	b.WriteString(reminderCountWithOpenBodySQL)
+	args = filter.openConditions(&b, args)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err

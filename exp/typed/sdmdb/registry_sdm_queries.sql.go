@@ -428,23 +428,38 @@ func (q *Queries) CountInvoices(ctx context.Context) (int64, error) {
 }
 
 const countInvoicesWithOpen = `-- name: CountInvoicesWithOpen :one
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.invoice_id) h.invoice_id, h.version, h.base_version, h.seller_gst, h.buyer_name, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes
-    FROM invoices_history h
-    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
-   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT invoice_id FROM invoices
-  UNION
-  SELECT invoice_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current tables, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.invoice_id AS invoice_id
+    FROM invoices s
+    LEFT JOIN invoices_private p ON p.invoice_id = s.invoice_id
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.invoice_id AS invoice_id
+    FROM (
+      SELECT DISTINCT ON (h.invoice_id) h.invoice_id, h.seller_gst, h.org_id, h.issued_at
+        FROM invoices_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM invoices c
+       WHERE c.invoice_id = o.invoice_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT COUNT(*)
   FROM (
@@ -470,11 +485,19 @@ SELECT COUNT(*)
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
     LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
-    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+    LEFT JOIN LATERAL (
+      SELECT h.invoice_id, h.version, h.base_version, h.seller_gst, h.buyer_name, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes FROM invoices_history h
+       WHERE h.invoice_id = k.invoice_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.invoice_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
+ WHERE true
 `
 
 // How many Invoice objects a ListWithOpen with the same filter would
@@ -518,23 +541,38 @@ func (q *Queries) CountMandates(ctx context.Context) (int64, error) {
 }
 
 const countMandatesWithOpen = `-- name: CountMandatesWithOpen :one
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.mandate_id) h.mandate_id, h.version, h.base_version, h.ledger_id, h.status_note, h.holder, h.status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark
-    FROM mandates_history h
-    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
-   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT mandate_id FROM mandates
-  UNION
-  SELECT mandate_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current tables, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.mandate_id AS mandate_id
+    FROM mandates s
+    LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.mandate_id AS mandate_id
+    FROM (
+      SELECT DISTINCT ON (h.mandate_id) h.mandate_id, h.ledger_id
+        FROM mandates_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM mandates c
+       WHERE c.mandate_id = o.mandate_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT COUNT(*)
   FROM (
@@ -547,11 +585,19 @@ SELECT COUNT(*)
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
     LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
-    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+    LEFT JOIN LATERAL (
+      SELECT h.mandate_id, h.version, h.base_version, h.ledger_id, h.status_note, h.holder, h.status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM mandates_history h
+       WHERE h.mandate_id = k.mandate_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.mandate_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
+ WHERE true
 `
 
 // How many Mandate objects a ListWithOpen with the same filter would
@@ -579,23 +625,37 @@ func (q *Queries) CountOrganisations(ctx context.Context) (int64, error) {
 }
 
 const countOrganisationsWithOpen = `-- name: CountOrganisationsWithOpen :one
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.org_id) h.org_id, h.version, h.base_version, h.name, h.country, h.active, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes
-    FROM organisations_history h
-    LEFT JOIN organisations c ON c.org_id = h.org_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
-   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT org_id FROM organisations
-  UNION
-  SELECT org_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.org_id AS org_id
+    FROM organisations s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.name
+        FROM organisations_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM organisations c
+       WHERE c.org_id = o.org_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT COUNT(*)
   FROM (
@@ -608,10 +668,18 @@ SELECT COUNT(*)
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN organisations s ON s.org_id = k.org_id
-    LEFT JOIN pending h ON h.org_id = k.org_id
+    LEFT JOIN LATERAL (
+      SELECT h.org_id, h.version, h.base_version, h.name, h.country, h.active, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
+ WHERE true
 `
 
 // How many Organisation objects a ListWithOpen with the same filter would
@@ -639,23 +707,37 @@ func (q *Queries) CountReminders(ctx context.Context) (int64, error) {
 }
 
 const countRemindersWithOpen = `-- name: CountRemindersWithOpen :one
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.version, h.base_version, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes
-    FROM reminders_history h
-    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
-   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT reminder_id FROM reminders
-  UNION
-  SELECT reminder_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = o.reminder_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT COUNT(*)
   FROM (
@@ -670,10 +752,18 @@ SELECT COUNT(*)
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+    LEFT JOIN LATERAL (
+      SELECT h.reminder_id, h.version, h.base_version, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
+ WHERE true
 `
 
 // How many Reminder objects a ListWithOpen with the same filter would
@@ -2886,23 +2976,38 @@ func (q *Queries) ListInvoices(ctx context.Context, arg ListInvoicesParams) ([]L
 }
 
 const listInvoicesWithOpen = `-- name: ListInvoicesWithOpen :many
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.invoice_id) h.invoice_id, h.version, h.base_version, h.seller_gst, h.buyer_name, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes
-    FROM invoices_history h
-    LEFT JOIN invoices c ON c.invoice_id = h.invoice_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.invoice_id IS NULL)
-   ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT invoice_id FROM invoices
-  UNION
-  SELECT invoice_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current tables, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.invoice_id AS invoice_id
+    FROM invoices s
+    LEFT JOIN invoices_private p ON p.invoice_id = s.invoice_id
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.invoice_id AS invoice_id
+    FROM (
+      SELECT DISTINCT ON (h.invoice_id) h.invoice_id, h.seller_gst, h.org_id, h.issued_at
+        FROM invoices_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.invoice_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM invoices c
+       WHERE c.invoice_id = o.invoice_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT v.invoice_id,
        v.seller_gst,
@@ -2949,12 +3054,20 @@ SELECT v.invoice_id,
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN invoices s ON s.invoice_id = k.invoice_id
     LEFT JOIN invoices_private p ON p.invoice_id = k.invoice_id
-    LEFT JOIN pending h ON h.invoice_id = k.invoice_id
+    LEFT JOIN LATERAL (
+      SELECT h.invoice_id, h.version, h.base_version, h.seller_gst, h.buyer_name, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes FROM invoices_history h
+       WHERE h.invoice_id = k.invoice_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.invoice_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
- ORDER BY v.invoice_id
+ WHERE true
+   ORDER BY v.invoice_id
  LIMIT $1 OFFSET $2
 `
 
@@ -2982,8 +3095,8 @@ type ListInvoicesWithOpenRow struct {
 	Lines       interface{} `json:"lines"`
 	Metadata    interface{} `json:"metadata"`
 	Version     pgtype.Int4 `json:"version"`
-	OpenVersion pgtype.Int4 `json:"open_version"`
-	OpenStatus  pgtype.Text `json:"open_status"`
+	OpenVersion int32       `json:"open_version"`
+	OpenStatus  string      `json:"open_status"`
 	OpenActions []byte      `json:"open_actions"`
 	OpenRemark  pgtype.Text `json:"open_remark"`
 }
@@ -2994,11 +3107,11 @@ type ListInvoicesWithOpenRow struct {
 // effect — where there is not. One row per object either way, carrying both
 // version numbers and the proposal's status, actions and remark.
 //
-// Repo.ListWithOpen builds on this statement, appending the conditions and
-// the ORDER BY its filter and order ask for. The filter narrows the values
-// as shown, whichever table they came from, and can select on the
-// proposal's status — that is how a caller hides drafts or shows only what
-// is under review.
+// Repo.ListWithOpen builds on these pieces rather than sending this exact
+// statement: it puts its filter's conditions inside both of the reads the
+// candidates are made of, and, where the page has a limit to cut at, an
+// ORDER BY and a LIMIT on each of them — so a first page is two short
+// indexed reads merged instead of one sort over every object.
 func (q *Queries) ListInvoicesWithOpen(ctx context.Context, arg ListInvoicesWithOpenParams) ([]ListInvoicesWithOpenRow, error) {
 	rows, err := q.db.Query(ctx, listInvoicesWithOpen, arg.Limit, arg.Offset)
 	if err != nil {
@@ -3233,23 +3346,38 @@ func (q *Queries) ListMandates(ctx context.Context, arg ListMandatesParams) ([]L
 }
 
 const listMandatesWithOpen = `-- name: ListMandatesWithOpen :many
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.mandate_id) h.mandate_id, h.version, h.base_version, h.ledger_id, h.status_note, h.holder, h.status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark
-    FROM mandates_history h
-    LEFT JOIN mandates c ON c.mandate_id = h.mandate_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.mandate_id IS NULL)
-   ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT mandate_id FROM mandates
-  UNION
-  SELECT mandate_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current tables, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.mandate_id AS mandate_id
+    FROM mandates s
+    LEFT JOIN mandates_private p ON p.mandate_id = s.mandate_id
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.mandate_id AS mandate_id
+    FROM (
+      SELECT DISTINCT ON (h.mandate_id) h.mandate_id, h.ledger_id
+        FROM mandates_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.mandate_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM mandates c
+       WHERE c.mandate_id = o.mandate_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT v.mandate_id,
        v.ledger_id,
@@ -3270,12 +3398,20 @@ SELECT v.mandate_id,
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN mandates s ON s.mandate_id = k.mandate_id
     LEFT JOIN mandates_private p ON p.mandate_id = k.mandate_id
-    LEFT JOIN pending h ON h.mandate_id = k.mandate_id
+    LEFT JOIN LATERAL (
+      SELECT h.mandate_id, h.version, h.base_version, h.ledger_id, h.status_note, h.holder, h.status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM mandates_history h
+       WHERE h.mandate_id = k.mandate_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.mandate_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
- ORDER BY v.mandate_id
+ WHERE true
+   ORDER BY v.mandate_id
  LIMIT $1 OFFSET $2
 `
 
@@ -3290,8 +3426,8 @@ type ListMandatesWithOpenRow struct {
 	StatusNote  interface{} `json:"status_note"`
 	Holder      interface{} `json:"holder"`
 	Version     pgtype.Int4 `json:"version"`
-	OpenVersion pgtype.Int4 `json:"open_version"`
-	OpenStatus  pgtype.Text `json:"open_status"`
+	OpenVersion int32       `json:"open_version"`
+	OpenStatus  string      `json:"open_status"`
 	OpenActions []byte      `json:"open_actions"`
 	OpenRemark  pgtype.Text `json:"open_remark"`
 }
@@ -3302,11 +3438,11 @@ type ListMandatesWithOpenRow struct {
 // effect — where there is not. One row per object either way, carrying both
 // version numbers and the proposal's status, actions and remark.
 //
-// Repo.ListWithOpen builds on this statement, appending the conditions and
-// the ORDER BY its filter and order ask for. The filter narrows the values
-// as shown, whichever table they came from, and can select on the
-// proposal's status — that is how a caller hides drafts or shows only what
-// is under review.
+// Repo.ListWithOpen builds on these pieces rather than sending this exact
+// statement: it puts its filter's conditions inside both of the reads the
+// candidates are made of, and, where the page has a limit to cut at, an
+// ORDER BY and a LIMIT on each of them — so a first page is two short
+// indexed reads merged instead of one sort over every object.
 func (q *Queries) ListMandatesWithOpen(ctx context.Context, arg ListMandatesWithOpenParams) ([]ListMandatesWithOpenRow, error) {
 	rows, err := q.db.Query(ctx, listMandatesWithOpen, arg.Limit, arg.Offset)
 	if err != nil {
@@ -3479,23 +3615,37 @@ func (q *Queries) ListOrganisations(ctx context.Context, arg ListOrganisationsPa
 }
 
 const listOrganisationsWithOpen = `-- name: ListOrganisationsWithOpen :many
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.org_id) h.org_id, h.version, h.base_version, h.name, h.country, h.active, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes
-    FROM organisations_history h
-    LEFT JOIN organisations c ON c.org_id = h.org_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.org_id IS NULL)
-   ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT org_id FROM organisations
-  UNION
-  SELECT org_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.org_id AS org_id
+    FROM organisations s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.name
+        FROM organisations_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.org_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM organisations c
+       WHERE c.org_id = o.org_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT v.org_id,
        v.name,
@@ -3516,11 +3666,19 @@ SELECT v.org_id,
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN organisations s ON s.org_id = k.org_id
-    LEFT JOIN pending h ON h.org_id = k.org_id
+    LEFT JOIN LATERAL (
+      SELECT h.org_id, h.version, h.base_version, h.name, h.country, h.active, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
- ORDER BY v.org_id
+ WHERE true
+   ORDER BY v.org_id
  LIMIT $1 OFFSET $2
 `
 
@@ -3535,8 +3693,8 @@ type ListOrganisationsWithOpenRow struct {
 	Country     string      `json:"country"`
 	Active      interface{} `json:"active"`
 	Version     pgtype.Int4 `json:"version"`
-	OpenVersion pgtype.Int4 `json:"open_version"`
-	OpenStatus  pgtype.Text `json:"open_status"`
+	OpenVersion int32       `json:"open_version"`
+	OpenStatus  string      `json:"open_status"`
 	OpenActions []byte      `json:"open_actions"`
 	OpenRemark  pgtype.Text `json:"open_remark"`
 }
@@ -3547,11 +3705,11 @@ type ListOrganisationsWithOpenRow struct {
 // effect — where there is not. One row per object either way, carrying both
 // version numbers and the proposal's status, actions and remark.
 //
-// Repo.ListWithOpen builds on this statement, appending the conditions and
-// the ORDER BY its filter and order ask for. The filter narrows the values
-// as shown, whichever table they came from, and can select on the
-// proposal's status — that is how a caller hides drafts or shows only what
-// is under review.
+// Repo.ListWithOpen builds on these pieces rather than sending this exact
+// statement: it puts its filter's conditions inside both of the reads the
+// candidates are made of, and, where the page has a limit to cut at, an
+// ORDER BY and a LIMIT on each of them — so a first page is two short
+// indexed reads merged instead of one sort over every object.
 func (q *Queries) ListOrganisationsWithOpen(ctx context.Context, arg ListOrganisationsWithOpenParams) ([]ListOrganisationsWithOpenRow, error) {
 	rows, err := q.db.Query(ctx, listOrganisationsWithOpen, arg.Limit, arg.Offset)
 	if err != nil {
@@ -3724,23 +3882,37 @@ func (q *Queries) ListReminders(ctx context.Context, arg ListRemindersParams) ([
 }
 
 const listRemindersWithOpen = `-- name: ListRemindersWithOpen :many
-WITH pending AS (
-  -- The proposal to show with an object: the open one, or the latest
-  -- rejected one for an object that never had a version in effect. The
-  -- ORDER BY puts the open row first, so DISTINCT ON takes it when there
-  -- is one; a rejected row is only a candidate while there is no current
-  -- row, because a rejection after a version took effect changed nothing.
-  SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.version, h.base_version, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes
-    FROM reminders_history h
-    LEFT JOIN reminders c ON c.reminder_id = h.reminder_id
-   WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED')
-      OR (h.status = 'REJECTED' AND c.reminder_id IS NULL)
-   ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-),
-objects AS (
-  SELECT reminder_id FROM reminders
-  UNION
-  SELECT reminder_id FROM pending
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the indexed columns of the current table, so this side of
+  -- the union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects that have never had a version in effect: the proposal
+  -- waiting on each, or the last one rejected on it. The filter is
+  -- applied twice — once on the history rows, where an index can answer
+  -- it, and once on the row this picked, which is the one whose values
+  -- are shown.
+  (
+  SELECT o.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
+    ) o
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = o.reminder_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
 )
 SELECT v.reminder_id,
        v.invoice_id,
@@ -3765,11 +3937,19 @@ SELECT v.reminder_id,
          h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
-    FROM objects k
+    FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN pending h ON h.reminder_id = k.reminder_id
+    LEFT JOIN LATERAL (
+      SELECT h.reminder_id, h.version, h.base_version, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.status, h.effective_from, h.effective_to, h.source, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark, h.tx_hashes FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
+         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
- ORDER BY v.reminder_id
+ WHERE true
+   ORDER BY v.reminder_id
  LIMIT $1 OFFSET $2
 `
 
@@ -3786,8 +3966,8 @@ type ListRemindersWithOpenRow struct {
 	DueAt       interface{} `json:"due_at"`
 	Payload     interface{} `json:"payload"`
 	Version     pgtype.Int4 `json:"version"`
-	OpenVersion pgtype.Int4 `json:"open_version"`
-	OpenStatus  pgtype.Text `json:"open_status"`
+	OpenVersion int32       `json:"open_version"`
+	OpenStatus  string      `json:"open_status"`
 	OpenActions []byte      `json:"open_actions"`
 	OpenRemark  pgtype.Text `json:"open_remark"`
 }
@@ -3798,11 +3978,11 @@ type ListRemindersWithOpenRow struct {
 // effect — where there is not. One row per object either way, carrying both
 // version numbers and the proposal's status, actions and remark.
 //
-// Repo.ListWithOpen builds on this statement, appending the conditions and
-// the ORDER BY its filter and order ask for. The filter narrows the values
-// as shown, whichever table they came from, and can select on the
-// proposal's status — that is how a caller hides drafts or shows only what
-// is under review.
+// Repo.ListWithOpen builds on these pieces rather than sending this exact
+// statement: it puts its filter's conditions inside both of the reads the
+// candidates are made of, and, where the page has a limit to cut at, an
+// ORDER BY and a LIMIT on each of them — so a first page is two short
+// indexed reads merged instead of one sort over every object.
 func (q *Queries) ListRemindersWithOpen(ctx context.Context, arg ListRemindersWithOpenParams) ([]ListRemindersWithOpenRow, error) {
 	rows, err := q.db.Query(ctx, listRemindersWithOpen, arg.Limit, arg.Offset)
 	if err != nil {

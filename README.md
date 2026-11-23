@@ -325,7 +325,8 @@ Measured in a consumer with 20k invoices (240k chain rows):
 
 | | `chain` | `typed-versioned` |
 |---|---|---|
-| list page, sorted or filtered on a shared field | 2–7 s | ~1–3 ms |
+| list page, sorted or filtered on a shared field | 2–7 s | ~1–4 ms |
+| the same page including the work in progress (`ListWithOpen`) | — | ~2 ms filtered, ~13 ms for a first page sorted |
 | lookup by an indexed field | 4–5 s | ~1 ms |
 | storage for the shared data | 104 MB | 7.6 MB |
 | statements per write | ~30 | 4, or 5 for an apply |
@@ -438,8 +439,14 @@ stages belong, since what they mean is the application's business.
 `(sdm.primary_key)`, `(sdm.unique)`, `(sdm.query_index)`, `(sdm.references)`
 and `(sdm.json)` all apply, to real columns. `(sdm.unique)` is a `UNIQUE`
 constraint, `(sdm.query_index)` an index, and `(sdm.references)` a foreign key
-to the referenced entity's primary key — all on the current table the column is
-on. The history table carries **none** of the three: it holds many versions of
+to the referenced entity's primary key **and** an index on it — all on the
+current table the column is on. The index under a foreign key is sdm's
+addition: Postgres does not create one, and `XFilter` offers the column, so
+without it narrowing a page on a foreign key would be the scan the filter
+promises not to be. `(sdm.query_index)` on a column that already carries
+`(sdm.references)` is redundant and yields one index, not two.
+
+The history table carries none of the constraints: it holds many versions of
 one object, so a `UNIQUE` on it would refuse the second version that keeps a
 value, and a proposal naming something that does not exist has to be storable
 so that it can be rejected. Only `NOT NULL`, the column types and the
@@ -509,13 +516,23 @@ after the fact. The current row's `tx_hash` is the last entry of the version in
 effect, the transaction that finished it. An `sdm.Action` may carry its own
 `TxHash`, which is what says which step each entry belongs to.
 
-Plus two indexes on the history table: `<name>s_history_one_open`, a partial
-unique index on the primary key where the status is one of the open ones, which
-is what allows **one open proposal per object**; and
-`<name>s_history_effective_idx` for the as-of read. The one-open index is named
-after neither its columns nor its predicate, so widening it to
-`(<pk>, field_group)` later is a plain `CREATE`/`DROP INDEX` rather than a
-rename every caller has to learn about.
+Plus four kinds of index on the history table:
+
+| Index | What it is for |
+|---|---|
+| `<name>s_history_one_open` | A partial unique index on the primary key where the status is one of the open ones. This is what allows **one open proposal per object**. |
+| `<name>s_history_effective_idx` | `(<pk>, effective_from DESC)` where the status is `EFFECTIVE` or `SUPERSEDED` — the as-of read. |
+| `<name>s_history_pending_idx` | `(<pk>, (status = 'REJECTED'), version DESC)` where the status is one a proposal can be waiting in. Its column list is the order `ListWithOpen` picks a proposal in, so the pick is a scan of this index rather than a sort. |
+| `<name>s_history_<col>_idx` | One per filterable column, on the same partial set. This is the history side of a `ListWithOpen` filter: the same narrowing the current table's own index answers, over the objects that have no current row. |
+
+The last two are partial on `DRAFT`, `IN_APPROVAL`, `APPROVED` and `REJECTED`
+— the statuses a proposal can be waiting in — so a with-open read never looks
+at an `EFFECTIVE` or `SUPERSEDED` row, and those are all but a handful of the
+table.
+
+The one-open index is named after neither its columns nor its predicate, so
+widening it to `(<pk>, field_group)` later is a plain `CREATE`/`DROP INDEX`
+rather than a rename every caller has to learn about.
 
 ### Who owns which status
 
@@ -698,6 +715,37 @@ statuses hides the objects whose shown proposal is not one of them (including
 the ones with no proposal at all). Nothing is hidden by default — `List` and
 `Count` ignore the field, because no proposal is visible from the current
 tables.
+
+##### What a with-open page costs
+
+The read has two sources, and the shape it is assembled in is what keeps it
+off the rows a page cannot contain. The candidates are a `UNION ALL` of two
+narrowed reads rather than of two whole tables: the filter is pushed into
+both, the current side narrowing on the current table's own indexed columns
+and the pending side on the same columns of the history row. Both sides look
+only at the statuses a proposal can be waiting in, which
+`<name>s_history_pending_idx` is partial on, so neither touches an
+`EFFECTIVE` or `SUPERSEDED` row. And where the page has a limit, each side is
+ordered and cut to the rows the page could contain before the two are merged,
+each with the primary key breaking a tie so that the two cuts and the merge
+over them agree completely.
+
+So a with-open page costs a page of value lookups — much like `List` — plus
+one primary-key lookup for every proposal waiting anywhere in the table. That
+last part is the cost that cannot be indexed away: a proposal's own row does
+not say whether its object has a version in effect, and asking that in bulk
+means reading the current table whole. The cost follows the size of the page
+and the amount of work in progress, not the number of objects. Over 20k
+invoices with 350 proposals waiting, a filtered lookup is ~2 ms and a first
+page sorted by an indexed column ~13 ms; before the filter was pushed into
+both sources the same two reads were ~140 ms and ~200 ms.
+
+Two cases are read in one pass over both sources instead, which is the same
+statement with the cuts left out: a page with no limit, because there is
+nothing to cut to, and a read narrowing on `OpenStatus`, because the current
+side cannot see a proposal's status without the join the cuts exist to avoid.
+Such a read still narrows both sides — on the filter's value columns, and on
+the objects that have a proposal at all — so it is not the scan it was.
 
 `Propose` takes `baseVersion` — the version the proposer read, or `0` for a new
 object — and either `sdm.StatusDraft` or `sdm.StatusInApproval`. Options cover

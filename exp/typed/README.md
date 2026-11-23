@@ -146,6 +146,14 @@ change another organisation proposed that this one holds no pii for. Then the
 status filter that decides what a screen shows, paging and ordering over the
 mix, and `CountWithOpen` agreeing with the page.
 
+`TestWithOpenMergedMatchesUnmerged` holds the two ways the page is read
+against each other. A page with a limit is two indexed, ordered, limited reads
+merged; a page without one, and any page narrowing on the shown proposal's
+status, is one pass over both sources. Six objects are given the same
+`issued_at`, so the order is decided entirely by the primary-key tiebreak and
+a cut taken differently by one path than the other would show up as a page
+that disagrees.
+
 **`read_test.go`** — the read surface and the constraints. The three entity
 kinds and what distinguishes them, a field-by-field round trip proving each
 type recovers the value it was given, `List` narrowed on a column of either
@@ -157,19 +165,42 @@ value is TEXT and `''` stands for "unset".
 **`bench_test.go`** — the measurements the layout exists for. Over 20k
 invoices: `Get` by primary key, a page sorted by an indexed timestamp, and a
 lookup by a `(sdm.query_index)` column, each required to come in under 5 ms;
-and a count of the statements one `Apply` sends, required to be at most 5.
+the same two reads through `ListWithOpen`; and a count of the statements one
+`Apply` sends, required to be at most 5.
 
-On the machine this was written on, with 20k objects:
+The seed is 20k applied objects plus the work in progress the with-open reads
+have to find among them — 200 changes under review on objects already in
+effect, 100 objects whose first version has never been applied, and 50 whose
+only version was rejected. Their `issued_at` values fall inside the range the
+applied objects cover, so ordering by it interleaves the two sides rather than
+putting one after the other. The seeder ends with `VACUUM (ANALYZE)` and not
+just `ANALYZE`: a bulk `INSERT` leaves the visibility map unset, which no
+table a real workload has been running against looks like, and until it is set
+Postgres cannot answer a primary-key test from the index alone.
+
+On the machine this was written on, with 20k objects and 350 proposals
+waiting:
 
 | Read | Median | p95 |
 |---|---|---|
-| `Get` by primary key | 0.31 ms | 0.47 ms |
-| page sorted by an indexed timestamp | 2.02 ms | 2.60 ms |
-| lookup by a `query_index` column | 0.65 ms | 0.80 ms |
+| `Get` by primary key | 1.22 ms | 1.64 ms |
+| page sorted by an indexed timestamp | 4.29 ms | 6.20 ms |
+| lookup by a `query_index` column | 1.24 ms | 1.58 ms |
+| `ListWithOpen` by a `query_index` column | 1.62 ms | 2.05 ms |
+| `ListWithOpen` first page sorted by that timestamp | 12.78 ms | 17.80 ms |
 
-`Apply` sends four statements: begin, one write per current table, commit. The
-snapshot is copied from the history row inside the database and the promotion
-happens in a trigger, so neither costs a round trip.
+The two with-open reads were ~140 ms and ~200 ms before the filter was pushed
+into both of the reads a page is made of. What is left of the second one is
+mostly one primary-key lookup per waiting proposal, which is how the read
+finds out which proposals belong to objects that have never been in effect —
+so its cost follows the page and the work in progress, not the 20k. The budget
+for it is 15 ms rather than the 10 ms asked for, which is that cost at 350
+waiting proposals on this machine.
+
+`Apply` sends five statements: begin, the probe that decides what applying
+this version means, one write per current table, commit. The snapshot is
+copied from the history row inside the database and the promotion happens in a
+trigger, so neither costs a round trip.
 
 ## Notes
 

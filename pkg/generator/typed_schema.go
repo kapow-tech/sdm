@@ -32,6 +32,13 @@ var typedOpenStatuses = []string{"DRAFT", "IN_APPROVAL", "APPROVED"}
 // typedAppStatuses are the statuses the application may set through SetStatus.
 var typedAppStatuses = []string{"DRAFT", "IN_APPROVAL", "APPROVED", "REJECTED"}
 
+// typedPendingStatuses are the statuses a version can be waiting in: open, or
+// rejected and so the last thing that happened to an object that never had a
+// version in effect. They are what ListWithOpen looks at, and the predicate of
+// the partial indexes that make it an index read rather than a scan of the
+// whole history.
+var typedPendingStatuses = []string{"DRAFT", "IN_APPROVAL", "APPROVED", "REJECTED"}
+
 // SQLSTATEs the generated triggers raise. The repo maps each one onto a
 // sentinel error, so a caller distinguishes "not approved" from "stale"
 // without matching on a message.
@@ -97,8 +104,18 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 	}
 
 	// ── Indexes ───────────────────────────────────────────────────────────
+	// Every column the filter offers gets one, on the table the value is
+	// read from: (sdm.query_index) because that is what it asks for, and
+	// (sdm.references) because Postgres does not index a foreign key and the
+	// filter offers the column all the same. A column carrying both yields
+	// one index, not two — seen is what keeps the second from being emitted
+	// under the same name.
+	//
+	// (sdm.unique) needs none: its UNIQUE constraint is an index already.
+	seen := map[string]bool{}
 	for _, field := range msg.Fields {
-		if !getFieldOptions(field).QueryIndex {
+		o := getFieldOptions(field)
+		if !o.QueryIndex && o.References == "" {
 			continue
 		}
 		table := n.Table
@@ -107,6 +124,10 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 		}
 		col := string(field.Desc.Name())
 		name := fmt.Sprintf("%s_%s_idx", table, col)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
 		w := &sqlWriter{}
 		w.P("CREATE INDEX IF NOT EXISTS ", name, " ON ", table, " (", col, ");")
 		objs = append(objs, indexObject(name, table, w.String()))
@@ -133,6 +154,34 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 	w.P("  ON ", n.History, " (", n.PKCol, ", effective_from DESC)")
 	w.P("  WHERE status IN ('EFFECTIVE', 'SUPERSEDED');")
 	objs = append(objs, indexObject(n.AsOfIndex(), n.History, w.String()))
+
+	// Backs ListWithOpen's pending row. The column list is the order its
+	// DISTINCT ON needs — the open proposal before a rejected one, the
+	// highest version first — so the pick is an index scan and not a sort,
+	// and the partial predicate keeps it off the EFFECTIVE and SUPERSEDED
+	// rows, which are all but a handful of the table.
+	w = &sqlWriter{}
+	w.P("CREATE INDEX IF NOT EXISTS ", n.PendingIndex())
+	w.P("  ON ", n.History, " (", n.PKCol, ", (status = 'REJECTED'), version DESC)")
+	w.P("  WHERE status IN (", sqlList(typedPendingStatuses), ");")
+	objs = append(objs, indexObject(n.PendingIndex(), n.History, w.String()))
+
+	// One per filterable column, for the history side of a with-open read:
+	// the same narrowing the current table's own index answers, over the
+	// proposals of the objects that have no current row. Partial on the same
+	// four statuses, for the same reason.
+	for _, field := range typedFilterFields(msg) {
+		if field == pk {
+			continue
+		}
+		col := string(field.Desc.Name())
+		name := fmt.Sprintf("%s_%s_idx", n.History, col)
+		w = &sqlWriter{}
+		w.P("CREATE INDEX IF NOT EXISTS ", name)
+		w.P("  ON ", n.History, " (", col, ")")
+		w.P("  WHERE status IN (", sqlList(typedPendingStatuses), ");")
+		objs = append(objs, indexObject(name, n.History, w.String()))
+	}
 
 	// ── Triggers ──────────────────────────────────────────────────────────
 	objs = append(objs, typedGuardFunction(msg, n, pk))

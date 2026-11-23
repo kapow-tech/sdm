@@ -401,3 +401,17 @@ func goStringLit(s string) string {
 	}
 	return fmt.Sprintf("%q", s)
 }
+
+// typedPrivateFilterColumns names the filterable columns a two-tier entity
+// keeps in its private table, as Go string literals: the ones a with-open
+// read has to look for under p rather than s. Empty for an entity with no
+// private tier, and for one whose private columns are none of them indexed.
+func typedPrivateFilterColumns(msg *protogen.Message, n typedNames) []string {
+	var out []string
+	for _, f := range typedFilterFields(msg) {
+		if typedIsPrivateField(n.Kind, f) {
+			out = append(out, `"`+string(f.Desc.Name())+`"`)
+		}
+	}
+	return out
+}

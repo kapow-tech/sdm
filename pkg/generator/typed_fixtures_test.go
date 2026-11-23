@@ -110,7 +110,7 @@ message Invoice {
 // the other way round from Ledger's.
 message Mandate {
   string mandate_id  = 1 [(sdm.primary_key) = true];
-  string ledger_id   = 2 [(sdm.references) = "Ledger.ledger_id", (sdm.query_index) = true];
+  string ledger_id   = 2 [(sdm.references) = "Ledger.ledger_id"];
   string status_note = 3;
   optional string holder = 4 [(sdm.pii) = true];
 }

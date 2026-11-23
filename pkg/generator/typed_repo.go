@@ -146,11 +146,7 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("  ", lower, "CountSelectSQL = ", goStringLit(typedCountSelect(n)))
 	g.P()
 	if n.Versioned {
-		g.P("  // ", lower, "WithOpenSelectSQL is the same for ListWithOpen: one row per")
-		g.P("  // object, from the current tables or from the proposal waiting on it.")
-		g.P("  ", lower, "WithOpenSelectSQL = ", goStringLit(typedWithOpenSelect(msg, n)))
-		g.P()
-		g.P("  ", lower, "CountWithOpenSelectSQL = ", goStringLit(typedWithOpenCountSelect(msg, n)))
+		generateTypedWithOpenSQL(g, msg, n)
 		g.P()
 	}
 	for _, s := range q.All() {
@@ -717,6 +713,7 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 // condition builder List and Count share.
 func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typedNames) {
 	model := n.Model
+	lower := lowerFirst(model)
 	pk := typedPKField(msg)
 	fields := typedFilterFields(msg)
 
@@ -771,29 +768,59 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 	g.P()
 
 	if n.Versioned {
-		g.P("// openConditions is conditions for ListWithOpen and CountWithOpen, whose")
-		g.P("// columns are computed in a subquery and selected from it as v: the values")
-		g.P("// are the ones shown, whichever table they came from, and the proposal's")
-		g.P("// status is narrowable here and nowhere else.")
-		g.P("func (f ", model, "Filter) openConditions(b *strings.Builder) []any {")
-		g.P("  var args []any")
-		g.P("  add := func(col string, op string, v any) {")
-		g.P("    if len(args) == 0 {")
-		g.P("      b.WriteString(\"\\n WHERE \")")
-		g.P("    } else {")
-		g.P("      b.WriteString(\"\\n   AND \")")
-		g.P("    }")
-		g.P("    args = append(args, v)")
-		g.P("    fmt.Fprintf(b, op, col, len(args))")
-		g.P("  }")
-		for _, fl := range fields {
-			set, bind := typedFilterBind(fl, "f")
-			g.P("  if ", set, " { add(\"v.", fl.Desc.Name(), "\", \"%s = $%d\", ", bind, ") }")
+		g.P("// The four places a with-open read applies this filter, as the column")
+		g.P("// names each one uses. They are functions rather than a prefix because the")
+		g.P("// current side reads a private column from the private table and a shared")
+		g.P("// one from the shared table, where the other three have everything under")
+		g.P("// one alias.")
+		g.P("func ", lower, "CurrentColumn(col string) string {")
+		if priv := typedPrivateFilterColumns(msg, n); len(priv) > 0 {
+			g.P("  switch col {")
+			g.P("  case ", strings.Join(priv, ", "), ":")
+			g.P("    return \"p.\" + col")
+			g.P("  }")
 		}
+		g.P("  return \"s.\" + col")
+		g.P("}")
+		g.P()
+		g.P("func ", lower, "HistoryColumn(col string) string { return \"h.\" + col }")
+		g.P()
+		g.P("func ", lower, "PendingColumn(col string) string { return \"o.\" + col }")
+		g.P()
+		g.P("// withOpenConditions appends this filter's value conditions to b, naming")
+		g.P("// each column the way qual does, and returns args with the values to bind")
+		g.P("// appended. Every WHERE it extends was opened with `WHERE true`, so a")
+		g.P("// condition is always an AND and the pieces can be assembled in any")
+		g.P("// combination.")
+		g.P("//")
+		g.P("// The same filter is written into four reads, so the values are bound four")
+		g.P("// times over; args carries the running list, which is what keeps the")
+		g.P("// placeholder numbers in step across the pieces.")
+		g.P("func (f ", model, "Filter) withOpenConditions(b *strings.Builder, args []any, qual func(string) string) []any {")
+		if len(fields) > 0 {
+			g.P("  add := func(col string, v any) {")
+			g.P("    args = append(args, v)")
+			g.P("    fmt.Fprintf(b, \"     AND %s = $%d\\n\", qual(col), len(args))")
+			g.P("  }")
+			for _, fl := range fields {
+				set, bind := typedFilterBind(fl, "f")
+				g.P("  if ", set, " { add(\"", fl.Desc.Name(), "\", ", bind, ") }")
+			}
+		}
+		g.P("  return args")
+		g.P("}")
+		g.P()
+		g.P("// openConditions is withOpenConditions over the page itself, where the")
+		g.P("// values are the ones shown whichever table they came from, plus the one")
+		g.P("// condition that can only be applied here: the status of the proposal")
+		g.P("// shown with the object.")
+		g.P("func (f ", model, "Filter) openConditions(b *strings.Builder, args []any) []any {")
+		g.P("  args = f.withOpenConditions(b, args, func(col string) string { return \"v.\" + col })")
 		g.P("  if len(f.OpenStatus) > 0 {")
 		g.P("    want := make([]string, len(f.OpenStatus))")
 		g.P("    for i, s := range f.OpenStatus { want[i] = string(s) }")
-		g.P("    add(\"v.open_status\", \"%s = ANY($%d)\", want)")
+		g.P("    args = append(args, want)")
+		g.P("    fmt.Fprintf(b, \"     AND v.open_status = ANY($%d)\\n\", len(args))")
 		g.P("  }")
 		g.P("  return args")
 		g.P("}")
@@ -843,6 +870,22 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 		}
 		g.P("  }")
 		g.P("  return \"v.", n.PKCol, "\"")
+		g.P("}")
+		g.P()
+		g.P("// pendingColumn is the same column of the history row a with-open read")
+		g.P("// picked for an object that has never had a version in effect. Ordering")
+		g.P("// that side of the read by it is ordering it by the values it will show.")
+		g.P("func (o ", model, "OrderBy) pendingColumn() string {")
+		g.P("  switch o {")
+		for _, f := range fields {
+			if f == pk {
+				continue
+			}
+			g.P("  case ", typedOrderConstName(n, f), ":")
+			g.P("    return \"o.", f.Desc.Name(), "\"")
+		}
+		g.P("  }")
+		g.P("  return \"o.", n.PKCol, "\"")
 		g.P("}")
 		g.P()
 	}

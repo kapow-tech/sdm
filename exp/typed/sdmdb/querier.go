@@ -314,11 +314,11 @@ type Querier interface {
 	// effect — where there is not. One row per object either way, carrying both
 	// version numbers and the proposal's status, actions and remark.
 	//
-	// Repo.ListWithOpen builds on this statement, appending the conditions and
-	// the ORDER BY its filter and order ask for. The filter narrows the values
-	// as shown, whichever table they came from, and can select on the
-	// proposal's status — that is how a caller hides drafts or shows only what
-	// is under review.
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement: it puts its filter's conditions inside both of the reads the
+	// candidates are made of, and, where the page has a limit to cut at, an
+	// ORDER BY and a LIMIT on each of them — so a first page is two short
+	// indexed reads merged instead of one sort over every object.
 	ListInvoicesWithOpen(ctx context.Context, arg ListInvoicesWithOpenParams) ([]ListInvoicesWithOpenRow, error)
 	// One page of the Ledger rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
@@ -340,11 +340,11 @@ type Querier interface {
 	// effect — where there is not. One row per object either way, carrying both
 	// version numbers and the proposal's status, actions and remark.
 	//
-	// Repo.ListWithOpen builds on this statement, appending the conditions and
-	// the ORDER BY its filter and order ask for. The filter narrows the values
-	// as shown, whichever table they came from, and can select on the
-	// proposal's status — that is how a caller hides drafts or shows only what
-	// is under review.
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement: it puts its filter's conditions inside both of the reads the
+	// candidates are made of, and, where the page has a limit to cut at, an
+	// ORDER BY and a LIMIT on each of them — so a first page is two short
+	// indexed reads merged instead of one sort over every object.
 	ListMandatesWithOpen(ctx context.Context, arg ListMandatesWithOpenParams) ([]ListMandatesWithOpenRow, error)
 	// Every version of one Organisation, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
@@ -361,11 +361,11 @@ type Querier interface {
 	// effect — where there is not. One row per object either way, carrying both
 	// version numbers and the proposal's status, actions and remark.
 	//
-	// Repo.ListWithOpen builds on this statement, appending the conditions and
-	// the ORDER BY its filter and order ask for. The filter narrows the values
-	// as shown, whichever table they came from, and can select on the
-	// proposal's status — that is how a caller hides drafts or shows only what
-	// is under review.
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement: it puts its filter's conditions inside both of the reads the
+	// candidates are made of, and, where the page has a limit to cut at, an
+	// ORDER BY and a LIMIT on each of them — so a first page is two short
+	// indexed reads merged instead of one sort over every object.
 	ListOrganisationsWithOpen(ctx context.Context, arg ListOrganisationsWithOpenParams) ([]ListOrganisationsWithOpenRow, error)
 	// Every version of one Reminder, oldest first: the proposals that
 	// were rejected and the drafts that were abandoned as well as the ones that
@@ -382,11 +382,11 @@ type Querier interface {
 	// effect — where there is not. One row per object either way, carrying both
 	// version numbers and the proposal's status, actions and remark.
 	//
-	// Repo.ListWithOpen builds on this statement, appending the conditions and
-	// the ORDER BY its filter and order ask for. The filter narrows the values
-	// as shown, whichever table they came from, and can select on the
-	// proposal's status — that is how a caller hides drafts or shows only what
-	// is under review.
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement: it puts its filter's conditions inside both of the reads the
+	// candidates are made of, and, where the page has a limit to cut at, an
+	// ORDER BY and a LIMIT on each of them — so a first page is two short
+	// indexed reads merged instead of one sort over every object.
 	ListRemindersWithOpen(ctx context.Context, arg ListRemindersWithOpenParams) ([]ListRemindersWithOpenRow, error)
 	// Takes a row lock on the newest version of one Invoice and returns
 	// its number. Propose runs this before it allocates the next version, so

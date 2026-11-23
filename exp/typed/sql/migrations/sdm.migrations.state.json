@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "last_number": 5,
+  "last_number": 6,
   "protos": [
     {
       "name": "registry",
@@ -134,6 +134,20 @@
           "table": "organisations_history",
           "create": "CREATE INDEX IF NOT EXISTS organisations_history_effective_idx\n  ON organisations_history (org_id, effective_from DESC)\n  WHERE status IN ('EFFECTIVE', 'SUPERSEDED');",
           "drop": "DROP INDEX IF EXISTS organisations_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_pending_idx",
+          "table": "organisations_history",
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_pending_idx\n  ON organisations_history (org_id, (status = 'REJECTED'), version DESC)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS organisations_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_name_idx",
+          "table": "organisations_history",
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_name_idx\n  ON organisations_history (name)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS organisations_history_name_idx;"
         },
         {
           "kind": "function",
@@ -435,6 +449,34 @@
           "drop": "DROP INDEX IF EXISTS invoices_history_effective_idx;"
         },
         {
+          "kind": "index",
+          "name": "invoices_history_pending_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_pending_idx\n  ON invoices_history (invoice_id, (status = 'REJECTED'), version DESC)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_seller_gst_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_seller_gst_idx\n  ON invoices_history (seller_gst)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_seller_gst_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_org_id_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_org_id_idx\n  ON invoices_history (org_id)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_org_id_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_issued_at_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_issued_at_idx\n  ON invoices_history (issued_at)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_issued_at_idx;"
+        },
+        {
           "kind": "function",
           "name": "invoices_history_guard",
           "create": "CREATE OR REPLACE FUNCTION invoices_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.status IN ('EFFECTIVE', 'SUPERSEDED') THEN\n      RAISE EXCEPTION 'sdm: invoices_history.status % is set by the database when a version is applied, not by the application', NEW.status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- invoices_apply_version sets sdm.promoting for the duration of the\n  -- promotion it performs; nothing else may move a row into either of\n  -- the two statuses the database owns.\n  IF NEW.status IS DISTINCT FROM OLD.status\n     AND NEW.status IN ('EFFECTIVE', 'SUPERSEDED')\n     AND COALESCE(current_setting('sdm.promoting', true), '') <> '1' THEN\n    RAISE EXCEPTION 'sdm: invoices_history.status % is set by the database when a version is applied, not by the application', NEW.status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one,\n  -- so the trail of how a version was approved cannot be edited after\n  -- the fact.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: invoices_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- A draft is editable; once it is in approval or beyond, the values\n  -- under review are what everyone approved or rejected.\n  IF OLD.status <> 'DRAFT'\n     AND (NEW.invoice_id, NEW.version, NEW.base_version, NEW.seller_gst, NEW.buyer_name, NEW.org_id, NEW.amount, NEW.currency, NEW.line_count, NEW.note, NEW.disputed, NEW.doc_hash, NEW.issued_at, NEW.settled_at, NEW.tags, NEW.kind, NEW.total, NEW.lines, NEW.metadata)\n         IS DISTINCT FROM\n         (OLD.invoice_id, OLD.version, OLD.base_version, OLD.seller_gst, OLD.buyer_name, OLD.org_id, OLD.amount, OLD.currency, OLD.line_count, OLD.note, OLD.disputed, OLD.doc_hash, OLD.issued_at, OLD.settled_at, OLD.tags, OLD.kind, OLD.total, OLD.lines, OLD.metadata) THEN\n    RAISE EXCEPTION 'sdm: the snapshot of invoices_history % version % cannot change once it leaves DRAFT', OLD.invoice_id, OLD.version\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
@@ -625,6 +667,27 @@
           "table": "reminders_history",
           "create": "CREATE INDEX IF NOT EXISTS reminders_history_effective_idx\n  ON reminders_history (reminder_id, effective_from DESC)\n  WHERE status IN ('EFFECTIVE', 'SUPERSEDED');",
           "drop": "DROP INDEX IF EXISTS reminders_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_pending_idx",
+          "table": "reminders_history",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_pending_idx\n  ON reminders_history (reminder_id, (status = 'REJECTED'), version DESC)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS reminders_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_invoice_id_idx",
+          "table": "reminders_history",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_invoice_id_idx\n  ON reminders_history (invoice_id)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS reminders_history_invoice_id_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_due_at_idx",
+          "table": "reminders_history",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_due_at_idx\n  ON reminders_history (due_at)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS reminders_history_due_at_idx;"
         },
         {
           "kind": "function",
@@ -927,6 +990,20 @@
           "table": "mandates_history",
           "create": "CREATE INDEX IF NOT EXISTS mandates_history_effective_idx\n  ON mandates_history (mandate_id, effective_from DESC)\n  WHERE status IN ('EFFECTIVE', 'SUPERSEDED');",
           "drop": "DROP INDEX IF EXISTS mandates_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_pending_idx",
+          "table": "mandates_history",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_pending_idx\n  ON mandates_history (mandate_id, (status = 'REJECTED'), version DESC)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS mandates_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_ledger_id_idx",
+          "table": "mandates_history",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_ledger_id_idx\n  ON mandates_history (ledger_id)\n  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS mandates_history_ledger_id_idx;"
         },
         {
           "kind": "function",

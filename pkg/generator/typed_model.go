@@ -136,6 +136,12 @@ func (n typedNames) OpenIndex() string { return n.History + "_one_open" }
 // AsOfIndex backs AsOf: the as-of-date lookup over the closed version periods.
 func (n typedNames) AsOfIndex() string { return n.History + "_effective_idx" }
 
+// PendingIndex backs ListWithOpen's pending row: the one proposal shown with
+// an object. Partial on the four statuses a proposal can be waiting in, so the
+// read never touches the EFFECTIVE and SUPERSEDED rows — which are almost all
+// of the table, and none of them a candidate.
+func (n typedNames) PendingIndex() string { return n.History + "_pending_idx" }
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Field partitions
 // ─────────────────────────────────────────────────────────────────────────────

@@ -254,3 +254,99 @@ func listedLines(rows []registry.InvoiceListed) string {
 	}
 	return out
 }
+
+// TestWithOpenMergedMatchesUnmerged checks the two ways ListWithOpen reads a
+// page against each other.
+//
+// A page with a limit is read as two indexed, ordered, limited reads merged; a
+// page without one, and any page narrowing on the shown proposal's status, is
+// read in one pass over both sources. They are the same statement assembled
+// differently, and they have to answer the same — including which rows a page
+// holds when several share a sort key, which is what the primary-key tiebreak
+// on each side is for.
+func TestWithOpenMergedMatchesUnmerged(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	org := newOrg(t)
+	base := uniqueID("inv")
+
+	// Six objects, one of each case, and every one with the same issued_at —
+	// so the order is decided entirely by the tiebreak and a merge that cut a
+	// side differently from the other path would show it.
+	for i := 1; i <= 6; i++ {
+		m := sampleInvoice(fmt.Sprintf("%s-%d", base, i), org)
+		m.LineCount = int64(i)
+		switch i {
+		case 1:
+			applyNew(t, ctx, repo, m)
+		case 2:
+			v := applyNew(t, ctx, repo, m)
+			next := proto.Clone(m).(*registry.Invoice)
+			next.LineCount = 20
+			if _, err := repo.Propose(ctx, next, v, sdm.StatusInApproval); err != nil {
+				t.Fatal(err)
+			}
+		case 3, 4:
+			if _, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval); err != nil {
+				t.Fatal(err)
+			}
+		case 5:
+			v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.SetStatus(ctx, m.InvoiceId, v, sdm.StatusRejected, sdm.Action{}); err != nil {
+				t.Fatal(err)
+			}
+		case 6:
+			if _, err := repo.Propose(ctx, m, 0, sdm.StatusDraft); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	mine := registry.InvoiceFilter{OrgId: &org}
+	underReview := registry.InvoiceFilter{OrgId: &org,
+		OpenStatus: []sdm.ProposalStatus{sdm.StatusInApproval}}
+	for _, tc := range []struct {
+		name   string
+		filter registry.InvoiceFilter
+		order  registry.InvoiceOrder
+	}{
+		{"by primary key", mine, registry.InvoiceOrder{By: registry.InvoiceOrderByInvoiceId}},
+		{"by primary key, descending", mine, registry.InvoiceOrder{By: registry.InvoiceOrderByInvoiceId, Desc: true}},
+		{"by a column every row shares", mine, registry.InvoiceOrder{By: registry.InvoiceOrderByIssuedAt}},
+		{"by a column every row shares, descending", mine, registry.InvoiceOrder{By: registry.InvoiceOrderByIssuedAt, Desc: true}},
+		{"narrowed to what is under review", underReview, registry.InvoiceOrder{By: registry.InvoiceOrderByIssuedAt}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// One pass over both sources: no limit to cut either side to.
+			all, err := repo.ListWithOpen(ctx, tc.filter, tc.order, sdm.Page{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The same read as a merge of two limited ones, a page at a time.
+			var merged []registry.InvoiceListed
+			for off := int32(0); off < int32(len(all)); off += 2 {
+				page, err := repo.ListWithOpen(ctx, tc.filter, tc.order, sdm.Page{Limit: 2, Offset: off})
+				if err != nil {
+					t.Fatal(err)
+				}
+				merged = append(merged, page...)
+			}
+			if listedLines(merged) != listedLines(all) {
+				t.Errorf("the merged read and the single pass disagree:\n merged %s\n  whole %s",
+					listedLines(merged), listedLines(all))
+			}
+			// And in one page, which is the shape a screen asks for.
+			one, err := repo.ListWithOpen(ctx, tc.filter, tc.order, sdm.Page{Limit: int32(len(all))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if listedLines(one) != listedLines(all) {
+				t.Errorf("one limited page and the single pass disagree:\n limited %s\n   whole %s",
+					listedLines(one), listedLines(all))
+			}
+		})
+	}
+}
