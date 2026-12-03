@@ -307,6 +307,10 @@ func hexes(hashes [][]byte) string {
 	return "[" + strings.Join(parts, " ") + "]"
 }
 
+// errNoRows is pgx's "no such row", named here so a test can say what it
+// means rather than reaching into the driver.
+var errNoRows = pgx.ErrNoRows
+
 // containsCode reports whether err is a Postgres error with this SQLSTATE.
 // The tests that write behind the repo's back check the code rather than the
 // sentinel, because nothing translated the error for them.

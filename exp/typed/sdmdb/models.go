@@ -170,3 +170,61 @@ type RemindersHistory struct {
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
 }
+
+type Request struct {
+	RequestID     string         `json:"request_id"`
+	OrgID         string         `json:"org_id"`
+	InstrumentRef string         `json:"instrument_ref"`
+	Amount        pgtype.Numeric `json:"amount"`
+	BuyerContact  pgtype.Text    `json:"buyer_contact"`
+	Status        string         `json:"status"`
+	Version       int32          `json:"version"`
+}
+
+type Requestdocumentss struct {
+	RequestID    string   `json:"request_id"`
+	DocumentRefs []string `json:"document_refs"`
+	SubmittedBy  string   `json:"submitted_by"`
+	State        string   `json:"state"`
+	Version      int32    `json:"version"`
+}
+
+type RequestdocumentssHistory struct {
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	DocumentRefs  []string           `json:"document_refs"`
+	SubmittedBy   string             `json:"submitted_by"`
+	State         string             `json:"state"`
+	VersionStatus string             `json:"version_status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
+type RequestsHistory struct {
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	OrgID         string             `json:"org_id"`
+	InstrumentRef string             `json:"instrument_ref"`
+	Amount        pgtype.Numeric     `json:"amount"`
+	BuyerContact  pgtype.Text        `json:"buyer_contact"`
+	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}

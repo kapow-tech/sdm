@@ -55,6 +55,7 @@ emits a different set of tables for each:
 | `Organisation` | shared fields only, **no `(sdm.app_status)`** | `organisations` + `organisations_history`; `(sdm.sql_type)` with a `(sdm.check)`, and `(sdm.unique)`. Its `ApplyStep` is the one that takes `sdm.StepOutcome` directly, because there is no status enum for the markers to be on |
 | `Invoice` | pii + shared, with a status | `invoices` + `invoices_history`; a foreign key, two type overrides, a field group, an optional scalar and timestamp, bytes, an enum, a repeated scalar, a nested message, repeated messages, an `(sdm.json)` string — plus an approval-stage enum that is declared and never stored, and a field literally called `status` carrying `(sdm.app_status)`, which is the point of the name `version_status` |
 | `Reminder` | local (`(sdm.local) = true`) | `reminders` + `reminders_history`, one current table however the fields are annotated, nothing on chain, an optional `int32` and an optional `(sdm.json)` string |
+| `Request` + `RequestDocuments` | a parent and a child | Where the markers belong: `ISSUED` is marked `(sdm.effective)` because that is where the instrument's data is agreed, not where its business flow ends, and `DOCS_REJECTED` after issuance is an ordinary status with no marker. The child is keyed by the parent's id and carries a foreign key to it, so it cannot take effect until the parent has |
 | `Mandate` | versioned, with a differently marked status | `mandates` + `mandates_history`; its `State` enum has one value marked `(sdm.effective)` that is *not* the last declared and two marked `(sdm.rejected)`, so nothing can be inferring an outcome from the order |
 
 ## What the tests assert
@@ -154,6 +155,20 @@ merged; a page without one, and any page narrowing on `OpenDraft`, is one pass
 over both sources. Five objects are given the same `issued_at`, so the order is
 decided entirely by the primary-key tiebreak and a cut taken differently by one
 path than the other would show up as a page that disagrees.
+
+**`parentchild_test.go`** — the worked example from the root README, run end
+to end: created, approved twice, issued, documents submitted, more asked for,
+documents resubmitted as a version of their own, documents refused with an
+unmarked status, redeemable, settled. One version of the request for its whole
+life and eight decisions on it — the flow after issuance produced no versions,
+because none of it changed what the instrument is.
+
+Two refusals around it. Documents proposed while the request is still a draft
+are *proposable* and the step that would submit them is refused by the foreign
+key, because the row it points at is written by the step that issues the
+request. And a request refused before issuance leaves no current row, so
+nothing can hang off it — while still being returned by `Get` and `List`,
+labelled `REJECTED`.
 
 **`read_test.go`** — the read surface and the constraints. The three entity
 kinds and what distinguishes them, a field-by-field round trip proving each

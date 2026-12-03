@@ -147,3 +147,64 @@ message Mandate {
   optional string holder = 4 [(sdm.pii) = true];
   State  state       = 5 [(sdm.app_status) = true];
 }
+
+// Request and RequestDocuments are a parent and a child, and between them they
+// are where the markers belong.
+//
+// Request's workflow runs from CREATED to ISSUED, and ISSUED is where the
+// marker is: the point at which the instrument's data is agreed and the thing
+// exists for everybody. Everything after that — documents submitted, more
+// documents asked for, documents refused, settlement — is a status-only step
+// on the version in effect, carrying no marker at all. So the request's data is
+// frozen from issuance and never needs an exception, and a child row may point
+// at it.
+//
+// The documents are the part that keeps changing, so they are their own entity
+// with their own versions, keyed by the request's id. A second submission is
+// v2, and v1 is superseded.
+message Request {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    CREATED = 1;
+    BUYER_APPROVED = 2;
+    ISSUER_MAKER_APPROVED = 3;
+    // The data is agreed here. From this point the instrument exists for
+    // everyone and children can reference it.
+    ISSUED = 4 [(sdm.effective) = true];
+    // The only way the workflow can end without the request taking effect.
+    ISSUER_REJECTED = 5 [(sdm.rejected) = true];
+    // Everything below is a step on the version in effect. DOCS_REJECTED is a
+    // refusal and carries no marker: the request is still issued, and what was
+    // refused was a submission, not the request.
+    DOCS_SUBMITTED = 6;
+    MODIFICATION_REQUESTED = 7;
+    DOCS_REJECTED = 8;
+    REDEEMABLE = 9;
+    SETTLED = 10;
+  }
+
+  string request_id      = 1 [(sdm.primary_key) = true];
+  string org_id          = 2 [(sdm.references) = "Organisation.org_id"];
+  string instrument_ref  = 3 [(sdm.unique) = true];
+  string amount          = 4 [(sdm.sql_type) = "numeric(78,0)"];
+  optional string buyer_contact = 5 [(sdm.pii) = true];
+  Status status          = 6 [(sdm.app_status) = true];
+}
+
+// RequestDocuments is keyed by the request's id and carries a foreign key to
+// it, so it cannot exist until the request does — which is to say until the
+// request's version has taken effect, because that is what writes the row the
+// key points at.
+message RequestDocuments {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    UPLOADED = 1;
+    SUBMITTED = 2 [(sdm.effective) = true];
+    WITHDRAWN = 3 [(sdm.rejected) = true];
+  }
+
+  string request_id = 1 [(sdm.primary_key) = true, (sdm.references) = "Request.request_id"];
+  repeated string document_refs = 2;
+  string submitted_by = 3;
+  State  state = 4 [(sdm.app_status) = true];
+}

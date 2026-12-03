@@ -3081,3 +3081,1346 @@ SELECT COUNT(*)
  WHERE true
 ;
 
+/*
+   ─────────────────────────────── Request (shared+private) ───────────────────────────────
+*/
+
+-- name: GetRequest :one
+-- Reads the version of one Request that is in effect: the typed values of both tiers,
+-- which version they are, and the label EFFECTIVE, which is what a row of
+-- this table always is.
+SELECT s.request_id,
+       s.org_id,
+       s.instrument_ref,
+       s.amount::text AS amount,
+       s.buyer_contact,
+       s.status,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requests s
+ WHERE s.request_id = $1;
+
+-- name: GetRequestRejected :one
+-- The last version rejected on a Request that has nothing in
+-- effect and nothing under way — the one row Get falls back to, so that an
+-- object whose only version was refused is an answer rather than a
+-- missing row.
+--
+-- Both NOT EXISTS clauses matter. With a current row the object is what
+-- took effect and a refusal on top of it is history; with a draft it is
+-- still being decided on, and a refused earlier version is not what the
+-- object is either.
+SELECT h.request_id,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version,
+       'REJECTED'::text AS version_status
+  FROM requests_history h
+ WHERE h.request_id = $1
+   AND h.version_status = 'REJECTED'
+   AND NOT EXISTS (
+     SELECT 1 FROM requests c WHERE c.request_id = h.request_id)
+   AND NOT EXISTS (
+     SELECT 1 FROM requests_history d
+      WHERE d.request_id = h.request_id AND d.version_status = 'DRAFT')
+ ORDER BY h.version DESC
+ LIMIT 1;
+
+-- name: ListRequests :many
+-- One page of the Request rows in effect, ordered by primary key.
+-- Repo.List builds on this statement, appending the conditions and the
+-- ORDER BY its filter and order ask for; the column list is the same, so
+-- what a page returns does not depend on how it was narrowed.
+SELECT s.request_id,
+       s.org_id,
+       s.instrument_ref,
+       s.amount::text AS amount,
+       s.buyer_contact,
+       s.status,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requests s
+ ORDER BY s.request_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRequests :one
+-- How many Request objects have a version in effect. Repo.Count
+-- narrows it with the same conditions List would apply, so a page and its
+-- total agree.
+SELECT COUNT(*)
+  FROM requests s;
+
+-- name: ListRequestsIncludingRejected :many
+-- One page of Request objects as they stand: the version in effect
+-- where there is one, and the last version rejected on the object where the
+-- object never had one. version_status says which it is.
+--
+-- This is what List sends unless the filter asks it not to. An object whose
+-- only version was refused is a real answer to "what is there" — leaving it
+-- out would make it indistinguishable from an object that does not exist —
+-- and Filter.IncludeRejected = false is how a caller asks for only what took
+-- effect, which is then the plain single-table read.
+--
+-- Repo.List builds on these pieces rather than sending this exact statement:
+-- it puts its filter's conditions inside both of the reads the candidates are
+-- made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+-- on each of them.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requests_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT v.request_id,
+       v.org_id,
+       v.instrument_ref,
+       v.amount,
+       v.buyer_contact,
+       v.status,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRequestsIncludingRejected :one
+-- How many Request objects a List with the same filter would return.
+-- It counts through the same subquery, so a page and its total cannot
+-- disagree about which objects exist.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requests_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;
+
+-- name: GetRequestWithOpen :one
+-- The version in effect together with the pending row, if there is one:
+-- the draft going through its workflow, or the last version rejected on an
+-- object that never took effect.
+--
+-- Both sides are optional. An object whose first version is still being
+-- decided on has a pending row and no current row; one nobody is changing
+-- has a current row and nothing pending. A version rejected on top of one
+-- that is in effect is not pending — what the object is is the version in
+-- effect, and the refusal is in its history.
+SELECT s.request_id,
+       s.org_id,
+       s.instrument_ref,
+       s.amount::text AS amount,
+       s.buyer_contact,
+       s.status,
+       s.version,
+       'EFFECTIVE'::text AS version_status,
+       h.request_id AS open_request_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.org_id AS open_org_id,
+       h.instrument_ref AS open_instrument_ref,
+       h.amount::text AS open_amount,
+       h.buyer_contact AS open_buyer_contact,
+       h.status AS open_status,
+       h.version_status AS open_version_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requests s ON s.request_id = k.id
+  LEFT JOIN LATERAL (
+    SELECT h.* FROM requests_history h
+     WHERE h.request_id = k.id
+       AND h.version_status IN ('DRAFT', 'REJECTED')
+       AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+     ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+     LIMIT 1
+  ) h ON true;
+
+-- name: GetRequestVersion :one
+-- One named version of one Request, whatever its status.
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requests_history h
+ WHERE h.request_id = $1 AND h.version = $2;
+
+-- name: GetRequestCurrentVersion :one
+-- Which version of one Request is in effect, under a row lock. It is
+-- what a new draft is numbered after and what a finishing step checks a
+-- draft's base_version against, and the lock is what stops two steps
+-- deciding that at the same time. No row means the object has no version in
+-- effect yet.
+SELECT version FROM requests
+ WHERE request_id = $1
+   FOR UPDATE;
+
+-- name: LockRequestVersions :one
+-- Takes a row lock on the newest version of one Request and returns
+-- its number. ProposeVersion runs this before it allocates the next one, so
+-- two proposals cannot read the same highest version and compute the same
+-- successor. An object with no history yet locks nothing — there is no row
+-- to lock — and there requests_history_one_open is what serialises the writers:
+-- the one that loses sees an open draft.
+SELECT version FROM requests_history
+ WHERE request_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE;
+
+-- name: InsertRequestDraft :one
+-- Writes a proposal of this organisation's own into the history table: the
+-- full typed snapshot of both tiers, plus who proposed it and what it
+-- was based on. It is a DRAFT and nothing else — requests_history_guard refuses
+-- a version inserted in any other status — so nothing about the object in
+-- effect changes until a step says the workflow is over.
+INSERT INTO requests_history (
+  request_id, version, base_version, org_id, instrument_ref, amount, buyer_contact, status, effective_from, proposed_by, proposed_by_org, remark, version_status, source, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6::text::numeric(78,0), $7, $8, $9, $10, $11, $12, 'DRAFT', 'USER', NOW()
+)
+RETURNING version;
+
+-- name: AdoptRequestDraft :one
+-- Writes a version this organisation has no row for, from a chain step that
+-- names it. Another organisation proposed it, so the shared values are the
+-- ones the step carries and source is CHAIN.
+--
+-- The private tier is carried forward from the current row — this
+-- organisation's own values for the version in effect, which the new version
+-- is a change to. Where there is no current row, or this organisation holds
+-- no private values for the object, the outer join leaves them NULL, which
+-- is how a history row records not holding them.
+INSERT INTO requests_history (
+  request_id, version, base_version, buyer_contact, org_id, instrument_ref, amount, status, version_status, source, proposed_at
+)
+SELECT k.id, $2, $3, c.buyer_contact, $4, $5, $6::text::numeric(78,0), $7, 'DRAFT', 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requests c ON c.request_id = k.id
+RETURNING version;
+
+-- name: ProbeRequestVersion :one
+-- What this organisation holds for one version of a Request,
+-- under a row lock: where the version stands, what it was based on, when it
+-- took effect, and whether the transaction now being recorded is already in
+-- its trail.
+--
+-- That last column is what makes ApplyStep safe to call twice. A chain event
+-- can arrive again — a replayed stream, a retried handler — and the second
+-- call has to do nothing rather than append a second decision. The trail is
+-- where the hashes are, so the trail is what is asked.
+--
+-- No row at all means this organisation has never seen the version: another
+-- organisation proposed it, and AdoptRequestDraft is what writes it.
+SELECT h.version_status, h.base_version, h.effective_from,
+       EXISTS (
+         SELECT 1 FROM jsonb_array_elements(h.actions) a
+          WHERE decode(a->>'tx_hash', 'base64') = $3::bytea
+       ) AS replay
+  FROM requests_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   FOR UPDATE;
+
+-- name: UpdateRequestDraftPii :execrows
+-- Changes the private values of an open draft, and only of an open draft.
+-- The private tier is local to this organisation: it is on no chain event
+-- and no other organisation holds it, so correcting it is not a change
+-- anyone else has to agree to. Affects no rows when the version is not a
+-- DRAFT, which is what tells the caller to propose a new version instead.
+UPDATE requests_history
+   SET buyer_contact = $3
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: StepRequestDraft :execrows
+-- Records a step on a draft that carries no new values: the application's
+-- own status, the decision, and the transaction it was made in.
+UPDATE requests_history
+   SET status = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: StepRequestDraftData :execrows
+-- The same, for a step that carries shared values as well. A draft is the
+-- one place they can change: once a version has taken effect its data is
+-- what took effect, and requests_history_guard refuses to edit it.
+UPDATE requests_history
+   SET status = $3,
+       org_id = $4,
+       instrument_ref = $5,
+       amount = $6::text::numeric(78,0),
+       actions = actions || $7::jsonb,
+       tx_hashes = CASE WHEN $8::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $8::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: StepRequestEffective :execrows
+-- Records a step on the version in effect. Only the application's own
+-- status and the trail may change here: what the object is doing moves on
+-- without the object's data changing, and changing the data means proposing
+-- a new version.
+UPDATE requests_history
+   SET status = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'EFFECTIVE';
+
+-- name: PromoteRequestVersion :one
+-- Takes a draft into effect, and returns the date it takes effect from: the
+-- date the step named, else the date the proposal asked for, else today. The
+-- applier's own date wins so that replaying a chain writes the dates the
+-- events carry rather than the day the replay happens to run on, which is
+-- what lets two organisations that have seen the same events hold the same
+-- periods.
+--
+-- Returning the date is what the next statement needs: the version this one
+-- replaces is closed exactly where this one opens.
+UPDATE requests_history
+   SET version_status = 'EFFECTIVE',
+       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+RETURNING effective_from;
+
+-- name: SupersedeRequestVersion :execrows
+-- Retires the version that was in effect, closing its period where the new
+-- one opens. The periods are half-open, so a date is covered by exactly one
+-- version and AsOf has exactly one answer. Affects no rows for the first
+-- version of an object, which replaces nothing.
+UPDATE requests_history
+   SET version_status = 'SUPERSEDED', effective_to = $3
+ WHERE request_id = $1
+   AND version_status = 'EFFECTIVE'
+   AND version <> $2;
+
+-- name: RejectRequestVersion :execrows
+-- Ends a draft's workflow without it taking effect. The current row is not
+-- touched: nothing about the object in effect changes, because this version
+-- never was in effect. The version is kept — a change that was proposed and
+-- refused is part of the record — and the next proposal gets the next
+-- number.
+UPDATE requests_history
+   SET version_status = 'REJECTED'
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: UpsertRequestCurrent :execrows
+-- Writes the current row from the version in effect — every column of
+-- both tiers and the version number, copied from the history row inside the
+-- database. The conflict target is the primary key, so the first version of
+-- an object inserts and every later one updates.
+--
+-- This is the only write to requests sdm generates. It affects no rows
+-- unless the version it names is EFFECTIVE, and requests_check_version refuses
+-- any row that does not hold that version's own values, so the current table
+-- cannot drift from the history it is derived from.
+INSERT INTO requests (
+  request_id, org_id, instrument_ref, amount, buyer_contact, status, version
+)
+SELECT h.request_id, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version
+  FROM requests_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   AND h.version_status = 'EFFECTIVE'
+    ON CONFLICT (request_id) DO UPDATE SET
+       org_id = EXCLUDED.org_id,
+       instrument_ref = EXCLUDED.instrument_ref,
+       amount = EXCLUDED.amount,
+       buyer_contact = EXCLUDED.buyer_contact,
+       status = EXCLUDED.status,
+       version = EXCLUDED.version;
+
+-- name: DiscardRequestDraft :execrows
+-- Deletes an abandoned draft, and only a draft. A draft that is thrown away
+-- should not hold the version number it was given — the next proposal takes
+-- it instead, so the numbers this organisation allocates stay the ones the
+-- chain will carry. Every version whose workflow ended is kept.
+DELETE FROM requests_history
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: ListRequestHistory :many
+-- Every version of one Request, oldest first: the ones that were
+-- rejected as well as the ones that took effect. Nothing is ever deleted
+-- from this table except a draft nobody finished.
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requests_history h
+ WHERE h.request_id = $1
+ ORDER BY h.version;
+
+-- name: GetRequestAsOf :one
+-- The version of one Request that was in effect on a given date.
+-- Only a version that took effect has a period, so drafts and rejected
+-- versions are not candidates. The periods abut and do not overlap, so a
+-- date before the first version returns nothing and any later date returns
+-- exactly one row.
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requests_history h
+ WHERE h.request_id = $1
+   AND h.version_status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1;
+
+-- name: ListRequestsWithOpen :many
+-- One page of Request objects, in effect or not: the values of the
+-- version in effect where there is one, and of the pending row where there is
+-- not — the draft, or the last version rejected on the object. One row per
+-- object either way, carrying both version numbers, what the shown row is,
+-- and the pending row's status, decision trail and remark.
+--
+-- Repo.ListWithOpen builds on these pieces rather than sending this exact
+-- statement, the same way Repo.List does.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT v.request_id,
+       v.org_id,
+       v.instrument_ref,
+       v.amount,
+       v.buyer_contact,
+       v.status,
+       v.version,
+       v.version_status,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRequestsWithOpen :one
+-- How many Request objects a ListWithOpen with the same filter would
+-- return, ignoring the page.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;
+
+/*
+   ─────────────────────────────── RequestDocuments (shared) ───────────────────────────────
+*/
+
+-- name: GetRequestDocuments :one
+-- Reads the version of one RequestDocuments that is in effect: its typed values,
+-- which version they are, and the label EFFECTIVE, which is what a row of
+-- this table always is.
+SELECT s.request_id,
+       s.document_refs,
+       s.submitted_by,
+       s.state,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requestdocumentss s
+ WHERE s.request_id = $1;
+
+-- name: GetRequestDocumentsRejected :one
+-- The last version rejected on a RequestDocuments that has nothing in
+-- effect and nothing under way — the one row Get falls back to, so that an
+-- object whose only version was refused is an answer rather than a
+-- missing row.
+--
+-- Both NOT EXISTS clauses matter. With a current row the object is what
+-- took effect and a refusal on top of it is history; with a draft it is
+-- still being decided on, and a refused earlier version is not what the
+-- object is either.
+SELECT h.request_id,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version,
+       'REJECTED'::text AS version_status
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1
+   AND h.version_status = 'REJECTED'
+   AND NOT EXISTS (
+     SELECT 1 FROM requestdocumentss c WHERE c.request_id = h.request_id)
+   AND NOT EXISTS (
+     SELECT 1 FROM requestdocumentss_history d
+      WHERE d.request_id = h.request_id AND d.version_status = 'DRAFT')
+ ORDER BY h.version DESC
+ LIMIT 1;
+
+-- name: ListRequestDocumentss :many
+-- One page of the RequestDocuments rows in effect, ordered by primary key.
+-- Repo.List builds on this statement, appending the conditions and the
+-- ORDER BY its filter and order ask for; the column list is the same, so
+-- what a page returns does not depend on how it was narrowed.
+SELECT s.request_id,
+       s.document_refs,
+       s.submitted_by,
+       s.state,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requestdocumentss s
+ ORDER BY s.request_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRequestDocumentss :one
+-- How many RequestDocuments objects have a version in effect. Repo.Count
+-- narrows it with the same conditions List would apply, so a page and its
+-- total agree.
+SELECT COUNT(*)
+  FROM requestdocumentss s;
+
+-- name: ListRequestDocumentssIncludingRejected :many
+-- One page of RequestDocuments objects as they stand: the version in effect
+-- where there is one, and the last version rejected on the object where the
+-- object never had one. version_status says which it is.
+--
+-- This is what List sends unless the filter asks it not to. An object whose
+-- only version was refused is a real answer to "what is there" — leaving it
+-- out would make it indistinguishable from an object that does not exist —
+-- and Filter.IncludeRejected = false is how a caller asks for only what took
+-- effect, which is then the plain single-table read.
+--
+-- Repo.List builds on these pieces rather than sending this exact statement:
+-- it puts its filter's conditions inside both of the reads the candidates are
+-- made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+-- on each of them.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requestdocumentss_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT v.request_id,
+       v.document_refs,
+       v.submitted_by,
+       v.state,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRequestDocumentssIncludingRejected :one
+-- How many RequestDocuments objects a List with the same filter would return.
+-- It counts through the same subquery, so a page and its total cannot
+-- disagree about which objects exist.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requestdocumentss_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;
+
+-- name: GetRequestDocumentsWithOpen :one
+-- The version in effect together with the pending row, if there is one:
+-- the draft going through its workflow, or the last version rejected on an
+-- object that never took effect.
+--
+-- Both sides are optional. An object whose first version is still being
+-- decided on has a pending row and no current row; one nobody is changing
+-- has a current row and nothing pending. A version rejected on top of one
+-- that is in effect is not pending — what the object is is the version in
+-- effect, and the refusal is in its history.
+SELECT s.request_id,
+       s.document_refs,
+       s.submitted_by,
+       s.state,
+       s.version,
+       'EFFECTIVE'::text AS version_status,
+       h.request_id AS open_request_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.document_refs AS open_document_refs,
+       h.submitted_by AS open_submitted_by,
+       h.state AS open_state,
+       h.version_status AS open_version_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requestdocumentss s ON s.request_id = k.id
+  LEFT JOIN LATERAL (
+    SELECT h.* FROM requestdocumentss_history h
+     WHERE h.request_id = k.id
+       AND h.version_status IN ('DRAFT', 'REJECTED')
+       AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+     ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+     LIMIT 1
+  ) h ON true;
+
+-- name: GetRequestDocumentsVersion :one
+-- One named version of one RequestDocuments, whatever its status.
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1 AND h.version = $2;
+
+-- name: GetRequestDocumentsCurrentVersion :one
+-- Which version of one RequestDocuments is in effect, under a row lock. It is
+-- what a new draft is numbered after and what a finishing step checks a
+-- draft's base_version against, and the lock is what stops two steps
+-- deciding that at the same time. No row means the object has no version in
+-- effect yet.
+SELECT version FROM requestdocumentss
+ WHERE request_id = $1
+   FOR UPDATE;
+
+-- name: LockRequestDocumentsVersions :one
+-- Takes a row lock on the newest version of one RequestDocuments and returns
+-- its number. ProposeVersion runs this before it allocates the next one, so
+-- two proposals cannot read the same highest version and compute the same
+-- successor. An object with no history yet locks nothing — there is no row
+-- to lock — and there requestdocumentss_history_one_open is what serialises the writers:
+-- the one that loses sees an open draft.
+SELECT version FROM requestdocumentss_history
+ WHERE request_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE;
+
+-- name: InsertRequestDocumentsDraft :one
+-- Writes a proposal of this organisation's own into the history table: the
+-- full typed snapshot, plus who proposed it and what it
+-- was based on. It is a DRAFT and nothing else — requestdocumentss_history_guard refuses
+-- a version inserted in any other status — so nothing about the object in
+-- effect changes until a step says the workflow is over.
+INSERT INTO requestdocumentss_history (
+  request_id, version, base_version, document_refs, submitted_by, state, effective_from, proposed_by, proposed_by_org, remark, version_status, source, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'DRAFT', 'USER', NOW()
+)
+RETURNING version;
+
+-- name: AdoptRequestDocumentsDraft :one
+-- Writes a version this organisation has no row for, from a chain step that
+-- names it. Another organisation proposed it, so the shared values are the
+-- ones the step carries and source is CHAIN.
+INSERT INTO requestdocumentss_history (
+  request_id, version, base_version, document_refs, submitted_by, state, version_status, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5, $6, 'DRAFT', 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requestdocumentss c ON c.request_id = k.id
+RETURNING version;
+
+-- name: ProbeRequestDocumentsVersion :one
+-- What this organisation holds for one version of a RequestDocuments,
+-- under a row lock: where the version stands, what it was based on, when it
+-- took effect, and whether the transaction now being recorded is already in
+-- its trail.
+--
+-- That last column is what makes ApplyStep safe to call twice. A chain event
+-- can arrive again — a replayed stream, a retried handler — and the second
+-- call has to do nothing rather than append a second decision. The trail is
+-- where the hashes are, so the trail is what is asked.
+--
+-- No row at all means this organisation has never seen the version: another
+-- organisation proposed it, and AdoptRequestDocumentsDraft is what writes it.
+SELECT h.version_status, h.base_version, h.effective_from,
+       EXISTS (
+         SELECT 1 FROM jsonb_array_elements(h.actions) a
+          WHERE decode(a->>'tx_hash', 'base64') = $3::bytea
+       ) AS replay
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   FOR UPDATE;
+
+-- name: StepRequestDocumentsDraft :execrows
+-- Records a step on a draft that carries no new values: the application's
+-- own status, the decision, and the transaction it was made in.
+UPDATE requestdocumentss_history
+   SET state = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: StepRequestDocumentsDraftData :execrows
+-- The same, for a step that carries shared values as well. A draft is the
+-- one place they can change: once a version has taken effect its data is
+-- what took effect, and requestdocumentss_history_guard refuses to edit it.
+UPDATE requestdocumentss_history
+   SET state = $3,
+       document_refs = $4,
+       submitted_by = $5,
+       actions = actions || $6::jsonb,
+       tx_hashes = CASE WHEN $7::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $7::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: StepRequestDocumentsEffective :execrows
+-- Records a step on the version in effect. Only the application's own
+-- status and the trail may change here: what the object is doing moves on
+-- without the object's data changing, and changing the data means proposing
+-- a new version.
+UPDATE requestdocumentss_history
+   SET state = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'EFFECTIVE';
+
+-- name: PromoteRequestDocumentsVersion :one
+-- Takes a draft into effect, and returns the date it takes effect from: the
+-- date the step named, else the date the proposal asked for, else today. The
+-- applier's own date wins so that replaying a chain writes the dates the
+-- events carry rather than the day the replay happens to run on, which is
+-- what lets two organisations that have seen the same events hold the same
+-- periods.
+--
+-- Returning the date is what the next statement needs: the version this one
+-- replaces is closed exactly where this one opens.
+UPDATE requestdocumentss_history
+   SET version_status = 'EFFECTIVE',
+       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+RETURNING effective_from;
+
+-- name: SupersedeRequestDocumentsVersion :execrows
+-- Retires the version that was in effect, closing its period where the new
+-- one opens. The periods are half-open, so a date is covered by exactly one
+-- version and AsOf has exactly one answer. Affects no rows for the first
+-- version of an object, which replaces nothing.
+UPDATE requestdocumentss_history
+   SET version_status = 'SUPERSEDED', effective_to = $3
+ WHERE request_id = $1
+   AND version_status = 'EFFECTIVE'
+   AND version <> $2;
+
+-- name: RejectRequestDocumentsVersion :execrows
+-- Ends a draft's workflow without it taking effect. The current row is not
+-- touched: nothing about the object in effect changes, because this version
+-- never was in effect. The version is kept — a change that was proposed and
+-- refused is part of the record — and the next proposal gets the next
+-- number.
+UPDATE requestdocumentss_history
+   SET version_status = 'REJECTED'
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: UpsertRequestDocumentsCurrent :execrows
+-- Writes the current row from the version in effect — every column of
+-- both tiers and the version number, copied from the history row inside the
+-- database. The conflict target is the primary key, so the first version of
+-- an object inserts and every later one updates.
+--
+-- This is the only write to requestdocumentss sdm generates. It affects no rows
+-- unless the version it names is EFFECTIVE, and requestdocumentss_check_version refuses
+-- any row that does not hold that version's own values, so the current table
+-- cannot drift from the history it is derived from.
+INSERT INTO requestdocumentss (
+  request_id, document_refs, submitted_by, state, version
+)
+SELECT h.request_id, h.document_refs, h.submitted_by, h.state, h.version
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   AND h.version_status = 'EFFECTIVE'
+    ON CONFLICT (request_id) DO UPDATE SET
+       document_refs = EXCLUDED.document_refs,
+       submitted_by = EXCLUDED.submitted_by,
+       state = EXCLUDED.state,
+       version = EXCLUDED.version;
+
+-- name: DiscardRequestDocumentsDraft :execrows
+-- Deletes an abandoned draft, and only a draft. A draft that is thrown away
+-- should not hold the version number it was given — the next proposal takes
+-- it instead, so the numbers this organisation allocates stay the ones the
+-- chain will carry. Every version whose workflow ended is kept.
+DELETE FROM requestdocumentss_history
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';
+
+-- name: ListRequestDocumentsHistory :many
+-- Every version of one RequestDocuments, oldest first: the ones that were
+-- rejected as well as the ones that took effect. Nothing is ever deleted
+-- from this table except a draft nobody finished.
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1
+ ORDER BY h.version;
+
+-- name: GetRequestDocumentsAsOf :one
+-- The version of one RequestDocuments that was in effect on a given date.
+-- Only a version that took effect has a period, so drafts and rejected
+-- versions are not candidates. The periods abut and do not overlap, so a
+-- date before the first version returns nothing and any later date returns
+-- exactly one row.
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1
+   AND h.version_status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1;
+
+-- name: ListRequestDocumentssWithOpen :many
+-- One page of RequestDocuments objects, in effect or not: the values of the
+-- version in effect where there is one, and of the pending row where there is
+-- not — the draft, or the last version rejected on the object. One row per
+-- object either way, carrying both version numbers, what the shown row is,
+-- and the pending row's status, decision trail and remark.
+--
+-- Repo.ListWithOpen builds on these pieces rather than sending this exact
+-- statement, the same way Repo.List does.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT v.request_id,
+       v.document_refs,
+       v.submitted_by,
+       v.state,
+       v.version,
+       v.version_status,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRequestDocumentssWithOpen :one
+-- How many RequestDocuments objects a ListWithOpen with the same filter would
+-- return, ignoring the page.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;
+

@@ -613,6 +613,76 @@ workflow of its own — gets an `ApplyStep` that takes `sdm.StepOutcome`
 (`StepOngoing`, `StepEffective`, `StepRejected`) directly. Same mechanism, the
 choice made in Go instead of read off an enum.
 
+#### Where to put the markers
+
+This is the one modelling decision the layout asks of you, and getting it
+wrong is the only way to end up fighting the frozen data.
+
+**Put `(sdm.effective)` where the object's data is agreed, not at the end of
+its business flow.** From that point:
+
+- the object exists for everyone, and child entities can point at it with
+  foreign keys;
+- the rest of its flow is status-only steps on the version in effect.
+
+A trade instrument is agreed when it is issued, not when it is settled. So
+`ISSUED` carries the marker and `SETTLED` does not, and everything between
+them is a step on the version that took effect.
+
+**`(sdm.rejected)` is only for outcomes that end a draft's workflow.** A
+refusal *after* the object has taken effect is an ordinary status value with no
+marker: the object stays in effect and carries that status. Documents refused
+is not the instrument refused. sdm enforces this — a marked value on anything
+but a draft is `sdm.ErrMarkedNotDraft` — because once the instrument exists,
+other rows may already point at it and there is nothing left to withdraw.
+
+**Data that keeps changing after the object takes effect belongs in its own
+entity, keyed by the parent's id, with its own versions.** Documents submitted
+during a review are the example: they change several times over the life of one
+instrument, and they are not the instrument. Given their own entity, each
+submission is a version of *them* — v2 takes effect, v1 is superseded — and the
+parent's frozen data never needs an exception.
+
+**A child entity with a foreign key to its parent can only be created once the
+parent is effective.** The key points at the parent's current row, and that row
+is written by the step that ends the parent's workflow. Proposing the child
+earlier is allowed — the history table carries no foreign keys — and the step
+that would put it into effect is refused by the database.
+
+##### Worked example
+
+| Step | Parent `Request` | Child `RequestDocuments` |
+|---|---|---|
+| Created by the buyer | v1 `DRAFT`, status `CREATED` | — |
+| Buyer checker and issuer maker approve | v1 `DRAFT`, `BUYER_APPROVED`, then `ISSUER_MAKER_APPROVED` | — |
+| Issuer checker approves, and the instrument is issued — `(sdm.effective)` | v1 **`EFFECTIVE`**, `ISSUED` | — |
+| Seller uploads documents | v1 `EFFECTIVE`, `DOCS_SUBMITTED` (status only) | v1 `DRAFT`, then `EFFECTIVE` when the submit event arrives |
+| Issuer asks for more documents | v1 `EFFECTIVE`, `MODIFICATION_REQUESTED` | — |
+| Buyer uploads the extra documents | v1 `EFFECTIVE`, `DOCS_SUBMITTED` | v2 `DRAFT`, then `EFFECTIVE`; v1 `SUPERSEDED` |
+| Seller checker rejects the documents | v1 `EFFECTIVE`, `DOCS_REJECTED` — ordinary status, **no marker** | — |
+| Final approval, then settlement | v1 `EFFECTIVE`, `REDEEMABLE`, then `SETTLED` | — |
+
+One version of the request for its whole life, and eight decisions on it. The
+flow after issuance produced no versions at all, because none of it changed
+what the instrument is.
+
+And when the issuer checker refuses instead, before issuance — `ISSUER_REJECTED`
+carrying `(sdm.rejected)`:
+
+| Step | Parent `Request` |
+|---|---|
+| Created, buyer checker approves | v1 `DRAFT`, `BUYER_APPROVED` |
+| Issuer checker refuses — `(sdm.rejected)` | v1 **`REJECTED`**, `ISSUER_REJECTED` |
+
+There is no current row, so nothing can point at the request — and it is still
+returned by `Get`, `List` and `ListWithOpen`, labelled `REJECTED`, because a
+request that was refused is an outcome and not an absence. See
+[Listing what is not in effect yet](#listing-what-is-not-in-effect-yet).
+
+`exp/typed/typedtest/parentchild_test.go` is this example, run against
+Postgres, including the child refused by the foreign key while the parent is
+still a draft.
+
 #### What the transaction is doing is not here
 
 There is no `SENT`, no `PENDING`, no `FAILED`. A version is proposed and stays

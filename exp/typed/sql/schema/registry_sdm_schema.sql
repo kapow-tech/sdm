@@ -718,3 +718,330 @@ CREATE TRIGGER mandates_check_version_trigger
 BEFORE INSERT OR UPDATE ON mandates
 FOR EACH ROW EXECUTE FUNCTION mandates_check_version();
 
+CREATE TABLE IF NOT EXISTS requests (
+  request_id TEXT NOT NULL,
+  org_id TEXT NOT NULL,
+  instrument_ref TEXT NOT NULL,
+  amount numeric(78,0) NOT NULL,
+  buyer_contact TEXT,
+  status TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  PRIMARY KEY (request_id),
+  FOREIGN KEY (org_id) REFERENCES organisations(org_id),
+  UNIQUE (instrument_ref)
+);
+
+CREATE TABLE IF NOT EXISTS requests_history (
+  request_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  base_version INTEGER,
+  org_id TEXT NOT NULL,
+  instrument_ref TEXT NOT NULL,
+  amount numeric(78,0) NOT NULL,
+  buyer_contact TEXT,
+  status TEXT NOT NULL,
+  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),
+  effective_from DATE,
+  effective_to DATE,
+  source TEXT CHECK (source IN ('USER', 'CHAIN')),
+  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',
+  proposed_by TEXT,
+  proposed_by_org TEXT,
+  proposed_at TIMESTAMPTZ,
+  actions JSONB NOT NULL DEFAULT '[]',
+  remark TEXT,
+  PRIMARY KEY (request_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS requests_org_id_idx ON requests (org_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS requests_history_one_open
+  ON requests_history (request_id)
+  WHERE version_status = 'DRAFT';
+
+CREATE INDEX IF NOT EXISTS requests_history_effective_idx
+  ON requests_history (request_id, effective_from DESC)
+  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
+
+CREATE INDEX IF NOT EXISTS requests_history_pending_idx
+  ON requests_history (request_id, (version_status = 'REJECTED'), version DESC)
+  WHERE version_status IN ('DRAFT', 'REJECTED');
+
+CREATE INDEX IF NOT EXISTS requests_history_rejected_idx
+  ON requests_history (request_id, version DESC)
+  WHERE version_status = 'REJECTED';
+
+CREATE OR REPLACE FUNCTION requests_history_guard()
+RETURNS TRIGGER AS $$
+BEGIN
+  -- A version is born a draft. There is no way to insert one that is
+  -- already in effect: taking effect is a step, and a step is recorded.
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.version_status <> 'DRAFT' THEN
+      RAISE EXCEPTION 'sdm: requests_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.request_id, NEW.version, NEW.version_status
+        USING ERRCODE = 'SD003';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- tx_hashes records the chain transactions this version went through,
+  -- in order. A step may be appended; nothing may rewrite or drop one.
+  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]
+     IS DISTINCT FROM OLD.tx_hashes THEN
+    RAISE EXCEPTION 'sdm: requests_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes
+      USING ERRCODE = 'SD006';
+  END IF;
+
+  -- And the decision trail the same way: a step is appended, and what
+  -- was recorded stays recorded.
+  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)
+        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)
+       WHERE i <= jsonb_array_length(OLD.actions))
+     IS DISTINCT FROM OLD.actions THEN
+    RAISE EXCEPTION 'sdm: requests_history.actions is append-only for % version %', OLD.request_id, OLD.version
+      USING ERRCODE = 'SD007';
+  END IF;
+
+  -- Where a version may go: a draft takes effect or is rejected, and
+  -- the version in effect is superseded by a newer one. Nothing else,
+  -- and nothing at all out of SUPERSEDED or REJECTED.
+  IF NEW.version_status IS DISTINCT FROM OLD.version_status
+     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN
+    RAISE EXCEPTION 'sdm: requests_history % version % cannot go from % to %', OLD.request_id, OLD.version, OLD.version_status, NEW.version_status
+      USING ERRCODE = 'SD003';
+  END IF;
+
+  -- A draft is editable: that is what a draft is for.
+  IF OLD.version_status = 'DRAFT' THEN
+    RETURN NEW;
+  END IF;
+
+  IF OLD.version_status = 'EFFECTIVE' THEN
+    -- In effect: the application's own status may still be written, and
+    -- effective_to is set when a newer version supersedes this one.
+    -- The data is what took effect.
+    IF (NEW.request_id, NEW.version, NEW.base_version, NEW.org_id, NEW.instrument_ref, NEW.amount, NEW.buyer_contact, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)
+       IS DISTINCT FROM
+       (OLD.request_id, OLD.version, OLD.base_version, OLD.org_id, OLD.instrument_ref, OLD.amount, OLD.buyer_contact, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN
+      RAISE EXCEPTION 'sdm: requests_history % version % is in effect: its data cannot change, propose a new version instead', OLD.request_id, OLD.version
+        USING ERRCODE = 'SD004';
+    END IF;
+    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to
+       AND NEW.version_status <> 'SUPERSEDED' THEN
+      RAISE EXCEPTION 'sdm: requests_history % version % closes its period when it is superseded, not before', OLD.request_id, OLD.version
+        USING ERRCODE = 'SD004';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the
+  -- version is part of the record: only the trail still grows.
+  IF (NEW.request_id, NEW.version, NEW.base_version, NEW.org_id, NEW.instrument_ref, NEW.amount, NEW.buyer_contact, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.status, NEW.effective_to, NEW.tx_hashes)
+     IS DISTINCT FROM
+     (OLD.request_id, OLD.version, OLD.base_version, OLD.org_id, OLD.instrument_ref, OLD.amount, OLD.buyer_contact, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.status, OLD.effective_to, OLD.tx_hashes) THEN
+    RAISE EXCEPTION 'sdm: requests_history % version % is %: nothing but its actions can change', OLD.request_id, OLD.version, OLD.version_status
+      USING ERRCODE = 'SD004';
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS requests_history_guard_trigger ON requests_history;
+CREATE TRIGGER requests_history_guard_trigger
+BEFORE INSERT OR UPDATE ON requests_history
+FOR EACH ROW EXECUTE FUNCTION requests_history_guard();
+
+CREATE OR REPLACE FUNCTION requests_check_version()
+RETURNS TRIGGER AS $$
+DECLARE
+  h requests_history;
+BEGIN
+  SELECT * INTO h FROM requests_history
+   WHERE request_id = NEW.request_id AND version = NEW.version;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'sdm: no requests_history row for % version %', NEW.request_id, NEW.version
+      USING ERRCODE = 'SD001';
+  END IF;
+
+  IF h.version_status <> 'EFFECTIVE' THEN
+    RAISE EXCEPTION 'sdm: requests % cannot hold version %: it is %, not the version in effect', NEW.request_id, NEW.version, h.version_status
+      USING ERRCODE = 'SD005';
+  END IF;
+
+  IF (NEW.org_id, NEW.instrument_ref, NEW.amount, NEW.buyer_contact, NEW.status)
+     IS DISTINCT FROM
+     (h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status) THEN
+    RAISE EXCEPTION 'sdm: requests % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.request_id, NEW.version
+      USING ERRCODE = 'SD005';
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS requests_check_version_trigger ON requests;
+CREATE TRIGGER requests_check_version_trigger
+BEFORE INSERT OR UPDATE ON requests
+FOR EACH ROW EXECUTE FUNCTION requests_check_version();
+
+CREATE TABLE IF NOT EXISTS requestdocumentss (
+  request_id TEXT NOT NULL,
+  document_refs TEXT[] NOT NULL,
+  submitted_by TEXT NOT NULL,
+  state TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  PRIMARY KEY (request_id),
+  FOREIGN KEY (request_id) REFERENCES requests(request_id)
+);
+
+CREATE TABLE IF NOT EXISTS requestdocumentss_history (
+  request_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  base_version INTEGER,
+  document_refs TEXT[] NOT NULL,
+  submitted_by TEXT NOT NULL,
+  state TEXT NOT NULL,
+  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),
+  effective_from DATE,
+  effective_to DATE,
+  source TEXT CHECK (source IN ('USER', 'CHAIN')),
+  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',
+  proposed_by TEXT,
+  proposed_by_org TEXT,
+  proposed_at TIMESTAMPTZ,
+  actions JSONB NOT NULL DEFAULT '[]',
+  remark TEXT,
+  PRIMARY KEY (request_id, version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS requestdocumentss_history_one_open
+  ON requestdocumentss_history (request_id)
+  WHERE version_status = 'DRAFT';
+
+CREATE INDEX IF NOT EXISTS requestdocumentss_history_effective_idx
+  ON requestdocumentss_history (request_id, effective_from DESC)
+  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
+
+CREATE INDEX IF NOT EXISTS requestdocumentss_history_pending_idx
+  ON requestdocumentss_history (request_id, (version_status = 'REJECTED'), version DESC)
+  WHERE version_status IN ('DRAFT', 'REJECTED');
+
+CREATE INDEX IF NOT EXISTS requestdocumentss_history_rejected_idx
+  ON requestdocumentss_history (request_id, version DESC)
+  WHERE version_status = 'REJECTED';
+
+CREATE OR REPLACE FUNCTION requestdocumentss_history_guard()
+RETURNS TRIGGER AS $$
+BEGIN
+  -- A version is born a draft. There is no way to insert one that is
+  -- already in effect: taking effect is a step, and a step is recorded.
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.version_status <> 'DRAFT' THEN
+      RAISE EXCEPTION 'sdm: requestdocumentss_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.request_id, NEW.version, NEW.version_status
+        USING ERRCODE = 'SD003';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- tx_hashes records the chain transactions this version went through,
+  -- in order. A step may be appended; nothing may rewrite or drop one.
+  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]
+     IS DISTINCT FROM OLD.tx_hashes THEN
+    RAISE EXCEPTION 'sdm: requestdocumentss_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes
+      USING ERRCODE = 'SD006';
+  END IF;
+
+  -- And the decision trail the same way: a step is appended, and what
+  -- was recorded stays recorded.
+  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)
+        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)
+       WHERE i <= jsonb_array_length(OLD.actions))
+     IS DISTINCT FROM OLD.actions THEN
+    RAISE EXCEPTION 'sdm: requestdocumentss_history.actions is append-only for % version %', OLD.request_id, OLD.version
+      USING ERRCODE = 'SD007';
+  END IF;
+
+  -- Where a version may go: a draft takes effect or is rejected, and
+  -- the version in effect is superseded by a newer one. Nothing else,
+  -- and nothing at all out of SUPERSEDED or REJECTED.
+  IF NEW.version_status IS DISTINCT FROM OLD.version_status
+     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN
+    RAISE EXCEPTION 'sdm: requestdocumentss_history % version % cannot go from % to %', OLD.request_id, OLD.version, OLD.version_status, NEW.version_status
+      USING ERRCODE = 'SD003';
+  END IF;
+
+  -- A draft is editable: that is what a draft is for.
+  IF OLD.version_status = 'DRAFT' THEN
+    RETURN NEW;
+  END IF;
+
+  IF OLD.version_status = 'EFFECTIVE' THEN
+    -- In effect: the application's own status may still be written, and
+    -- effective_to is set when a newer version supersedes this one.
+    -- The data is what took effect.
+    IF (NEW.request_id, NEW.version, NEW.base_version, NEW.document_refs, NEW.submitted_by, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)
+       IS DISTINCT FROM
+       (OLD.request_id, OLD.version, OLD.base_version, OLD.document_refs, OLD.submitted_by, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN
+      RAISE EXCEPTION 'sdm: requestdocumentss_history % version % is in effect: its data cannot change, propose a new version instead', OLD.request_id, OLD.version
+        USING ERRCODE = 'SD004';
+    END IF;
+    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to
+       AND NEW.version_status <> 'SUPERSEDED' THEN
+      RAISE EXCEPTION 'sdm: requestdocumentss_history % version % closes its period when it is superseded, not before', OLD.request_id, OLD.version
+        USING ERRCODE = 'SD004';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the
+  -- version is part of the record: only the trail still grows.
+  IF (NEW.request_id, NEW.version, NEW.base_version, NEW.document_refs, NEW.submitted_by, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.state, NEW.effective_to, NEW.tx_hashes)
+     IS DISTINCT FROM
+     (OLD.request_id, OLD.version, OLD.base_version, OLD.document_refs, OLD.submitted_by, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.state, OLD.effective_to, OLD.tx_hashes) THEN
+    RAISE EXCEPTION 'sdm: requestdocumentss_history % version % is %: nothing but its actions can change', OLD.request_id, OLD.version, OLD.version_status
+      USING ERRCODE = 'SD004';
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS requestdocumentss_history_guard_trigger ON requestdocumentss_history;
+CREATE TRIGGER requestdocumentss_history_guard_trigger
+BEFORE INSERT OR UPDATE ON requestdocumentss_history
+FOR EACH ROW EXECUTE FUNCTION requestdocumentss_history_guard();
+
+CREATE OR REPLACE FUNCTION requestdocumentss_check_version()
+RETURNS TRIGGER AS $$
+DECLARE
+  h requestdocumentss_history;
+BEGIN
+  SELECT * INTO h FROM requestdocumentss_history
+   WHERE request_id = NEW.request_id AND version = NEW.version;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'sdm: no requestdocumentss_history row for % version %', NEW.request_id, NEW.version
+      USING ERRCODE = 'SD001';
+  END IF;
+
+  IF h.version_status <> 'EFFECTIVE' THEN
+    RAISE EXCEPTION 'sdm: requestdocumentss % cannot hold version %: it is %, not the version in effect', NEW.request_id, NEW.version, h.version_status
+      USING ERRCODE = 'SD005';
+  END IF;
+
+  IF (NEW.document_refs, NEW.submitted_by, NEW.state)
+     IS DISTINCT FROM
+     (h.document_refs, h.submitted_by, h.state) THEN
+    RAISE EXCEPTION 'sdm: requestdocumentss % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.request_id, NEW.version
+      USING ERRCODE = 'SD005';
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS requestdocumentss_check_version_trigger ON requestdocumentss;
+CREATE TRIGGER requestdocumentss_check_version_trigger
+BEFORE INSERT OR UPDATE ON requestdocumentss
+FOR EACH ROW EXECUTE FUNCTION requestdocumentss_check_version();
+

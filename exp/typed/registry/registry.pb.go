@@ -234,6 +234,131 @@ func (Mandate_State) EnumDescriptor() ([]byte, []int) {
 	return file_registry_registry_proto_rawDescGZIP(), []int{6, 0}
 }
 
+type Request_Status int32
+
+const (
+	Request_STATUS_UNSPECIFIED     Request_Status = 0
+	Request_CREATED                Request_Status = 1
+	Request_BUYER_APPROVED         Request_Status = 2
+	Request_ISSUER_MAKER_APPROVED  Request_Status = 3
+	Request_ISSUED                 Request_Status = 4
+	Request_ISSUER_REJECTED        Request_Status = 5
+	Request_DOCS_SUBMITTED         Request_Status = 6
+	Request_MODIFICATION_REQUESTED Request_Status = 7
+	Request_DOCS_REJECTED          Request_Status = 8
+	Request_REDEEMABLE             Request_Status = 9
+	Request_SETTLED                Request_Status = 10
+)
+
+// Enum value maps for Request_Status.
+var (
+	Request_Status_name = map[int32]string{
+		0:  "STATUS_UNSPECIFIED",
+		1:  "CREATED",
+		2:  "BUYER_APPROVED",
+		3:  "ISSUER_MAKER_APPROVED",
+		4:  "ISSUED",
+		5:  "ISSUER_REJECTED",
+		6:  "DOCS_SUBMITTED",
+		7:  "MODIFICATION_REQUESTED",
+		8:  "DOCS_REJECTED",
+		9:  "REDEEMABLE",
+		10: "SETTLED",
+	}
+	Request_Status_value = map[string]int32{
+		"STATUS_UNSPECIFIED":     0,
+		"CREATED":                1,
+		"BUYER_APPROVED":         2,
+		"ISSUER_MAKER_APPROVED":  3,
+		"ISSUED":                 4,
+		"ISSUER_REJECTED":        5,
+		"DOCS_SUBMITTED":         6,
+		"MODIFICATION_REQUESTED": 7,
+		"DOCS_REJECTED":          8,
+		"REDEEMABLE":             9,
+		"SETTLED":                10,
+	}
+)
+
+func (x Request_Status) Enum() *Request_Status {
+	p := new(Request_Status)
+	*p = x
+	return p
+}
+
+func (x Request_Status) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Request_Status) Descriptor() protoreflect.EnumDescriptor {
+	return file_registry_registry_proto_enumTypes[4].Descriptor()
+}
+
+func (Request_Status) Type() protoreflect.EnumType {
+	return &file_registry_registry_proto_enumTypes[4]
+}
+
+func (x Request_Status) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Request_Status.Descriptor instead.
+func (Request_Status) EnumDescriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{7, 0}
+}
+
+type RequestDocuments_State int32
+
+const (
+	RequestDocuments_STATE_UNSPECIFIED RequestDocuments_State = 0
+	RequestDocuments_UPLOADED          RequestDocuments_State = 1
+	RequestDocuments_SUBMITTED         RequestDocuments_State = 2
+	RequestDocuments_WITHDRAWN         RequestDocuments_State = 3
+)
+
+// Enum value maps for RequestDocuments_State.
+var (
+	RequestDocuments_State_name = map[int32]string{
+		0: "STATE_UNSPECIFIED",
+		1: "UPLOADED",
+		2: "SUBMITTED",
+		3: "WITHDRAWN",
+	}
+	RequestDocuments_State_value = map[string]int32{
+		"STATE_UNSPECIFIED": 0,
+		"UPLOADED":          1,
+		"SUBMITTED":         2,
+		"WITHDRAWN":         3,
+	}
+)
+
+func (x RequestDocuments_State) Enum() *RequestDocuments_State {
+	p := new(RequestDocuments_State)
+	*p = x
+	return p
+}
+
+func (x RequestDocuments_State) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RequestDocuments_State) Descriptor() protoreflect.EnumDescriptor {
+	return file_registry_registry_proto_enumTypes[5].Descriptor()
+}
+
+func (RequestDocuments_State) Type() protoreflect.EnumType {
+	return &file_registry_registry_proto_enumTypes[5]
+}
+
+func (x RequestDocuments_State) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RequestDocuments_State.Descriptor instead.
+func (RequestDocuments_State) EnumDescriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{8, 0}
+}
+
 type Money struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Amount        string                 `protobuf:"bytes,1,opt,name=amount,proto3" json:"amount,omitempty"`
@@ -854,6 +979,158 @@ func (x *Mandate) GetState() Mandate_State {
 	return Mandate_STATE_UNSPECIFIED
 }
 
+type Request struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	OrgId         string                 `protobuf:"bytes,2,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	InstrumentRef string                 `protobuf:"bytes,3,opt,name=instrument_ref,json=instrumentRef,proto3" json:"instrument_ref,omitempty"`
+	Amount        string                 `protobuf:"bytes,4,opt,name=amount,proto3" json:"amount,omitempty"`
+	BuyerContact  *string                `protobuf:"bytes,5,opt,name=buyer_contact,json=buyerContact,proto3,oneof" json:"buyer_contact,omitempty"`
+	Status        Request_Status         `protobuf:"varint,6,opt,name=status,proto3,enum=registry.Request_Status" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Request) Reset() {
+	*x = Request{}
+	mi := &file_registry_registry_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Request) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Request) ProtoMessage() {}
+
+func (x *Request) ProtoReflect() protoreflect.Message {
+	mi := &file_registry_registry_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Request.ProtoReflect.Descriptor instead.
+func (*Request) Descriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Request) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *Request) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
+}
+
+func (x *Request) GetInstrumentRef() string {
+	if x != nil {
+		return x.InstrumentRef
+	}
+	return ""
+}
+
+func (x *Request) GetAmount() string {
+	if x != nil {
+		return x.Amount
+	}
+	return ""
+}
+
+func (x *Request) GetBuyerContact() string {
+	if x != nil && x.BuyerContact != nil {
+		return *x.BuyerContact
+	}
+	return ""
+}
+
+func (x *Request) GetStatus() Request_Status {
+	if x != nil {
+		return x.Status
+	}
+	return Request_STATUS_UNSPECIFIED
+}
+
+type RequestDocuments struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	DocumentRefs  []string               `protobuf:"bytes,2,rep,name=document_refs,json=documentRefs,proto3" json:"document_refs,omitempty"`
+	SubmittedBy   string                 `protobuf:"bytes,3,opt,name=submitted_by,json=submittedBy,proto3" json:"submitted_by,omitempty"`
+	State         RequestDocuments_State `protobuf:"varint,4,opt,name=state,proto3,enum=registry.RequestDocuments_State" json:"state,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequestDocuments) Reset() {
+	*x = RequestDocuments{}
+	mi := &file_registry_registry_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequestDocuments) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequestDocuments) ProtoMessage() {}
+
+func (x *RequestDocuments) ProtoReflect() protoreflect.Message {
+	mi := &file_registry_registry_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequestDocuments.ProtoReflect.Descriptor instead.
+func (*RequestDocuments) Descriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *RequestDocuments) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *RequestDocuments) GetDocumentRefs() []string {
+	if x != nil {
+		return x.DocumentRefs
+	}
+	return nil
+}
+
+func (x *RequestDocuments) GetSubmittedBy() string {
+	if x != nil {
+		return x.SubmittedBy
+	}
+	return ""
+}
+
+func (x *RequestDocuments) GetState() RequestDocuments_State {
+	if x != nil {
+		return x.State
+	}
+	return RequestDocuments_STATE_UNSPECIFIED
+}
+
 var File_registry_registry_proto protoreflect.FileDescriptor
 
 const file_registry_registry_proto_rawDesc = "" +
@@ -951,7 +1228,41 @@ const file_registry_registry_proto_rawDesc = "" +
 	"\x06ACTIVE\x10\x02\x1a\x04\xc0\xc1\x18\x01\x12\x12\n" +
 	"\bDECLINED\x10\x03\x1a\x04\xc8\xc1\x18\x01\x12\x13\n" +
 	"\tWITHDRAWN\x10\x04\x1a\x04\xc8\xc1\x18\x01B\t\n" +
-	"\a_holderB.Z,github.com/kapow-tech/sdm/exp/typed/registryb\x06proto3"
+	"\a_holder\"\x9c\x04\n" +
+	"\aRequest\x12#\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\trequestId\x12.\n" +
+	"\x06org_id\x18\x02 \x01(\tB\x17\xb2\xb5\x18\x13Organisation.org_idR\x05orgId\x12+\n" +
+	"\x0einstrument_ref\x18\x03 \x01(\tB\x04\xa8\xb5\x18\x01R\rinstrumentRef\x12)\n" +
+	"\x06amount\x18\x04 \x01(\tB\x11ʵ\x18\rnumeric(78,0)R\x06amount\x12.\n" +
+	"\rbuyer_contact\x18\x05 \x01(\tB\x04\x90\xb5\x18\x01H\x00R\fbuyerContact\x88\x01\x01\x126\n" +
+	"\x06status\x18\x06 \x01(\x0e2\x18.registry.Request.StatusB\x04\xe0\xb5\x18\x01R\x06status\"\xe9\x01\n" +
+	"\x06Status\x12\x16\n" +
+	"\x12STATUS_UNSPECIFIED\x10\x00\x12\v\n" +
+	"\aCREATED\x10\x01\x12\x12\n" +
+	"\x0eBUYER_APPROVED\x10\x02\x12\x19\n" +
+	"\x15ISSUER_MAKER_APPROVED\x10\x03\x12\x10\n" +
+	"\x06ISSUED\x10\x04\x1a\x04\xc0\xc1\x18\x01\x12\x19\n" +
+	"\x0fISSUER_REJECTED\x10\x05\x1a\x04\xc8\xc1\x18\x01\x12\x12\n" +
+	"\x0eDOCS_SUBMITTED\x10\x06\x12\x1a\n" +
+	"\x16MODIFICATION_REQUESTED\x10\a\x12\x11\n" +
+	"\rDOCS_REJECTED\x10\b\x12\x0e\n" +
+	"\n" +
+	"REDEEMABLE\x10\t\x12\v\n" +
+	"\aSETTLED\x10\n" +
+	"B\x10\n" +
+	"\x0e_buyer_contact\"\xab\x02\n" +
+	"\x10RequestDocuments\x129\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tB\x1a\x80\xb5\x18\x01\xb2\xb5\x18\x12Request.request_idR\trequestId\x12#\n" +
+	"\rdocument_refs\x18\x02 \x03(\tR\fdocumentRefs\x12!\n" +
+	"\fsubmitted_by\x18\x03 \x01(\tR\vsubmittedBy\x12<\n" +
+	"\x05state\x18\x04 \x01(\x0e2 .registry.RequestDocuments.StateB\x04\xe0\xb5\x18\x01R\x05state\"V\n" +
+	"\x05State\x12\x15\n" +
+	"\x11STATE_UNSPECIFIED\x10\x00\x12\f\n" +
+	"\bUPLOADED\x10\x01\x12\x13\n" +
+	"\tSUBMITTED\x10\x02\x1a\x04\xc0\xc1\x18\x01\x12\x13\n" +
+	"\tWITHDRAWN\x10\x03\x1a\x04\xc8\xc1\x18\x01B.Z,github.com/kapow-tech/sdm/exp/typed/registryb\x06proto3"
 
 var (
 	file_registry_registry_proto_rawDescOnce sync.Once
@@ -965,37 +1276,43 @@ func file_registry_registry_proto_rawDescGZIP() []byte {
 	return file_registry_registry_proto_rawDescData
 }
 
-var file_registry_registry_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_registry_registry_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_registry_registry_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_registry_registry_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_registry_registry_proto_goTypes = []any{
 	(Invoice_ApprovalStage)(0),    // 0: registry.Invoice.ApprovalStage
 	(Invoice_Kind)(0),             // 1: registry.Invoice.Kind
 	(Invoice_Status)(0),           // 2: registry.Invoice.Status
 	(Mandate_State)(0),            // 3: registry.Mandate.State
-	(*Money)(nil),                 // 4: registry.Money
-	(*Organisation)(nil),          // 5: registry.Organisation
-	(*Invoice)(nil),               // 6: registry.Invoice
-	(*Reminder)(nil),              // 7: registry.Reminder
-	(*Ledger)(nil),                // 8: registry.Ledger
-	(*Device)(nil),                // 9: registry.Device
-	(*Mandate)(nil),               // 10: registry.Mandate
-	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
+	(Request_Status)(0),           // 4: registry.Request.Status
+	(RequestDocuments_State)(0),   // 5: registry.RequestDocuments.State
+	(*Money)(nil),                 // 6: registry.Money
+	(*Organisation)(nil),          // 7: registry.Organisation
+	(*Invoice)(nil),               // 8: registry.Invoice
+	(*Reminder)(nil),              // 9: registry.Reminder
+	(*Ledger)(nil),                // 10: registry.Ledger
+	(*Device)(nil),                // 11: registry.Device
+	(*Mandate)(nil),               // 12: registry.Mandate
+	(*Request)(nil),               // 13: registry.Request
+	(*RequestDocuments)(nil),      // 14: registry.RequestDocuments
+	(*timestamppb.Timestamp)(nil), // 15: google.protobuf.Timestamp
 }
 var file_registry_registry_proto_depIdxs = []int32{
-	11, // 0: registry.Invoice.issued_at:type_name -> google.protobuf.Timestamp
-	11, // 1: registry.Invoice.settled_at:type_name -> google.protobuf.Timestamp
+	15, // 0: registry.Invoice.issued_at:type_name -> google.protobuf.Timestamp
+	15, // 1: registry.Invoice.settled_at:type_name -> google.protobuf.Timestamp
 	1,  // 2: registry.Invoice.kind:type_name -> registry.Invoice.Kind
-	4,  // 3: registry.Invoice.total:type_name -> registry.Money
-	4,  // 4: registry.Invoice.lines:type_name -> registry.Money
+	6,  // 3: registry.Invoice.total:type_name -> registry.Money
+	6,  // 4: registry.Invoice.lines:type_name -> registry.Money
 	2,  // 5: registry.Invoice.status:type_name -> registry.Invoice.Status
-	11, // 6: registry.Reminder.due_at:type_name -> google.protobuf.Timestamp
-	11, // 7: registry.Device.seen_at:type_name -> google.protobuf.Timestamp
+	15, // 6: registry.Reminder.due_at:type_name -> google.protobuf.Timestamp
+	15, // 7: registry.Device.seen_at:type_name -> google.protobuf.Timestamp
 	3,  // 8: registry.Mandate.state:type_name -> registry.Mandate.State
-	9,  // [9:9] is the sub-list for method output_type
-	9,  // [9:9] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	4,  // 9: registry.Request.status:type_name -> registry.Request.Status
+	5,  // 10: registry.RequestDocuments.state:type_name -> registry.RequestDocuments.State
+	11, // [11:11] is the sub-list for method output_type
+	11, // [11:11] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_registry_registry_proto_init() }
@@ -1007,13 +1324,14 @@ func file_registry_registry_proto_init() {
 	file_registry_registry_proto_msgTypes[3].OneofWrappers = []any{}
 	file_registry_registry_proto_msgTypes[4].OneofWrappers = []any{}
 	file_registry_registry_proto_msgTypes[6].OneofWrappers = []any{}
+	file_registry_registry_proto_msgTypes[7].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_registry_registry_proto_rawDesc), len(file_registry_registry_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   7,
+			NumEnums:      6,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

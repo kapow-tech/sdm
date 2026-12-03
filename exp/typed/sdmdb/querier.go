@@ -39,6 +39,20 @@ type Querier interface {
 	// names it. Another organisation proposed it, so the shared values are the
 	// ones the step carries and source is CHAIN.
 	AdoptReminderDraft(ctx context.Context, arg AdoptReminderDraftParams) (int32, error)
+	// Writes a version this organisation has no row for, from a chain step that
+	// names it. Another organisation proposed it, so the shared values are the
+	// ones the step carries and source is CHAIN.
+	AdoptRequestDocumentsDraft(ctx context.Context, arg AdoptRequestDocumentsDraftParams) (int32, error)
+	// Writes a version this organisation has no row for, from a chain step that
+	// names it. Another organisation proposed it, so the shared values are the
+	// ones the step carries and source is CHAIN.
+	//
+	// The private tier is carried forward from the current row — this
+	// organisation's own values for the version in effect, which the new version
+	// is a change to. Where there is no current row, or this organisation holds
+	// no private values for the object, the outer join leaves them NULL, which
+	// is how a history row records not holding them.
+	AdoptRequestDraft(ctx context.Context, arg AdoptRequestDraftParams) (int32, error)
 	// How many Device objects have a version in effect. Repo.Count
 	// narrows it with the same conditions List would apply, so a page and its
 	// total agree.
@@ -91,6 +105,28 @@ type Querier interface {
 	// How many Reminder objects a ListWithOpen with the same filter would
 	// return, ignoring the page.
 	CountRemindersWithOpen(ctx context.Context) (int64, error)
+	// How many RequestDocuments objects have a version in effect. Repo.Count
+	// narrows it with the same conditions List would apply, so a page and its
+	// total agree.
+	CountRequestDocumentss(ctx context.Context) (int64, error)
+	// How many RequestDocuments objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	CountRequestDocumentssIncludingRejected(ctx context.Context) (int64, error)
+	// How many RequestDocuments objects a ListWithOpen with the same filter would
+	// return, ignoring the page.
+	CountRequestDocumentssWithOpen(ctx context.Context) (int64, error)
+	// How many Request objects have a version in effect. Repo.Count
+	// narrows it with the same conditions List would apply, so a page and its
+	// total agree.
+	CountRequests(ctx context.Context) (int64, error)
+	// How many Request objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	CountRequestsIncludingRejected(ctx context.Context) (int64, error)
+	// How many Request objects a ListWithOpen with the same filter would
+	// return, ignoring the page.
+	CountRequestsWithOpen(ctx context.Context) (int64, error)
 	// Deletes one Device. Gone is gone: an unversioned entity keeps no
 	// history, so nothing here can be read back afterwards.
 	DeleteDevice(ctx context.Context, deviceID string) (int64, error)
@@ -117,6 +153,16 @@ type Querier interface {
 	// it instead, so the numbers this organisation allocates stay the ones the
 	// chain will carry. Every version whose workflow ended is kept.
 	DiscardReminderDraft(ctx context.Context, arg DiscardReminderDraftParams) (int64, error)
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every version whose workflow ended is kept.
+	DiscardRequestDocumentsDraft(ctx context.Context, arg DiscardRequestDocumentsDraftParams) (int64, error)
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every version whose workflow ended is kept.
+	DiscardRequestDraft(ctx context.Context, arg DiscardRequestDraftParams) (int64, error)
 	// Reads the version of one Device that is in effect: its typed values,
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
@@ -277,6 +323,82 @@ type Querier interface {
 	// that is in effect is not pending — what the object is is the version in
 	// effect, and the refusal is in its history.
 	GetReminderWithOpen(ctx context.Context, dollar_1 string) (GetReminderWithOpenRow, error)
+	// Reads the version of one Request that is in effect: the typed values of both tiers,
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
+	GetRequest(ctx context.Context, requestID string) (GetRequestRow, error)
+	// The version of one Request that was in effect on a given date.
+	// Only a version that took effect has a period, so drafts and rejected
+	// versions are not candidates. The periods abut and do not overlap, so a
+	// date before the first version returns nothing and any later date returns
+	// exactly one row.
+	GetRequestAsOf(ctx context.Context, arg GetRequestAsOfParams) (GetRequestAsOfRow, error)
+	// Which version of one Request is in effect, under a row lock. It is
+	// what a new draft is numbered after and what a finishing step checks a
+	// draft's base_version against, and the lock is what stops two steps
+	// deciding that at the same time. No row means the object has no version in
+	// effect yet.
+	GetRequestCurrentVersion(ctx context.Context, requestID string) (int32, error)
+	// Reads the version of one RequestDocuments that is in effect: its typed values,
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
+	GetRequestDocuments(ctx context.Context, requestID string) (GetRequestDocumentsRow, error)
+	// The version of one RequestDocuments that was in effect on a given date.
+	// Only a version that took effect has a period, so drafts and rejected
+	// versions are not candidates. The periods abut and do not overlap, so a
+	// date before the first version returns nothing and any later date returns
+	// exactly one row.
+	GetRequestDocumentsAsOf(ctx context.Context, arg GetRequestDocumentsAsOfParams) (RequestdocumentssHistory, error)
+	// Which version of one RequestDocuments is in effect, under a row lock. It is
+	// what a new draft is numbered after and what a finishing step checks a
+	// draft's base_version against, and the lock is what stops two steps
+	// deciding that at the same time. No row means the object has no version in
+	// effect yet.
+	GetRequestDocumentsCurrentVersion(ctx context.Context, requestID string) (int32, error)
+	// The last version rejected on a RequestDocuments that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	GetRequestDocumentsRejected(ctx context.Context, requestID string) (GetRequestDocumentsRejectedRow, error)
+	// One named version of one RequestDocuments, whatever its status.
+	GetRequestDocumentsVersion(ctx context.Context, arg GetRequestDocumentsVersionParams) (RequestdocumentssHistory, error)
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
+	GetRequestDocumentsWithOpen(ctx context.Context, dollar_1 string) (GetRequestDocumentsWithOpenRow, error)
+	// The last version rejected on a Request that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	GetRequestRejected(ctx context.Context, requestID string) (GetRequestRejectedRow, error)
+	// One named version of one Request, whatever its status.
+	GetRequestVersion(ctx context.Context, arg GetRequestVersionParams) (GetRequestVersionRow, error)
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
+	GetRequestWithOpen(ctx context.Context, dollar_1 string) (GetRequestWithOpenRow, error)
 	// Writes one Device. The object must not exist: a second insert of
 	// the same primary key is a unique violation, which is what tells a caller
 	// that it does — Upsert is the one that does not mind.
@@ -309,6 +431,18 @@ type Querier interface {
 	// a version inserted in any other status — so nothing about the object in
 	// effect changes until a step says the workflow is over.
 	InsertReminderDraft(ctx context.Context, arg InsertReminderDraftParams) (int32, error)
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot, plus who proposed it and what it
+	// was based on. It is a DRAFT and nothing else — requestdocumentss_history_guard refuses
+	// a version inserted in any other status — so nothing about the object in
+	// effect changes until a step says the workflow is over.
+	InsertRequestDocumentsDraft(ctx context.Context, arg InsertRequestDocumentsDraftParams) (int32, error)
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot of both tiers, plus who proposed it and what it
+	// was based on. It is a DRAFT and nothing else — requests_history_guard refuses
+	// a version inserted in any other status — so nothing about the object in
+	// effect changes until a step says the workflow is over.
+	InsertRequestDraft(ctx context.Context, arg InsertRequestDraftParams) (int32, error)
 	// One page of the Device rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
 	// ORDER BY its filter and order ask for; the column list is the same, so
@@ -451,6 +585,72 @@ type Querier interface {
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
 	// statement, the same way Repo.List does.
 	ListRemindersWithOpen(ctx context.Context, arg ListRemindersWithOpenParams) ([]ListRemindersWithOpenRow, error)
+	// Every version of one RequestDocuments, oldest first: the ones that were
+	// rejected as well as the ones that took effect. Nothing is ever deleted
+	// from this table except a draft nobody finished.
+	ListRequestDocumentsHistory(ctx context.Context, requestID string) ([]RequestdocumentssHistory, error)
+	// One page of the RequestDocuments rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list is the same, so
+	// what a page returns does not depend on how it was narrowed.
+	ListRequestDocumentss(ctx context.Context, arg ListRequestDocumentssParams) ([]ListRequestDocumentssRow, error)
+	// One page of RequestDocuments objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	ListRequestDocumentssIncludingRejected(ctx context.Context, arg ListRequestDocumentssIncludingRejectedParams) ([]ListRequestDocumentssIncludingRejectedRow, error)
+	// One page of RequestDocuments objects, in effect or not: the values of the
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
+	//
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement, the same way Repo.List does.
+	ListRequestDocumentssWithOpen(ctx context.Context, arg ListRequestDocumentssWithOpenParams) ([]ListRequestDocumentssWithOpenRow, error)
+	// Every version of one Request, oldest first: the ones that were
+	// rejected as well as the ones that took effect. Nothing is ever deleted
+	// from this table except a draft nobody finished.
+	ListRequestHistory(ctx context.Context, requestID string) ([]ListRequestHistoryRow, error)
+	// One page of the Request rows in effect, ordered by primary key.
+	// Repo.List builds on this statement, appending the conditions and the
+	// ORDER BY its filter and order ask for; the column list is the same, so
+	// what a page returns does not depend on how it was narrowed.
+	ListRequests(ctx context.Context, arg ListRequestsParams) ([]ListRequestsRow, error)
+	// One page of Request objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	ListRequestsIncludingRejected(ctx context.Context, arg ListRequestsIncludingRejectedParams) ([]ListRequestsIncludingRejectedRow, error)
+	// One page of Request objects, in effect or not: the values of the
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
+	//
+	// Repo.ListWithOpen builds on these pieces rather than sending this exact
+	// statement, the same way Repo.List does.
+	ListRequestsWithOpen(ctx context.Context, arg ListRequestsWithOpenParams) ([]ListRequestsWithOpenRow, error)
 	// Takes a row lock on the newest version of one Invoice and returns
 	// its number. ProposeVersion runs this before it allocates the next one, so
 	// two proposals cannot read the same highest version and compute the same
@@ -479,6 +679,20 @@ type Querier interface {
 	// to lock — and there reminders_history_one_open is what serialises the writers:
 	// the one that loses sees an open draft.
 	LockReminderVersions(ctx context.Context, reminderID string) (int32, error)
+	// Takes a row lock on the newest version of one RequestDocuments and returns
+	// its number. ProposeVersion runs this before it allocates the next one, so
+	// two proposals cannot read the same highest version and compute the same
+	// successor. An object with no history yet locks nothing — there is no row
+	// to lock — and there requestdocumentss_history_one_open is what serialises the writers:
+	// the one that loses sees an open draft.
+	LockRequestDocumentsVersions(ctx context.Context, requestID string) (int32, error)
+	// Takes a row lock on the newest version of one Request and returns
+	// its number. ProposeVersion runs this before it allocates the next one, so
+	// two proposals cannot read the same highest version and compute the same
+	// successor. An object with no history yet locks nothing — there is no row
+	// to lock — and there requests_history_one_open is what serialises the writers:
+	// the one that loses sees an open draft.
+	LockRequestVersions(ctx context.Context, requestID string) (int32, error)
 	// What this organisation holds for one version of an Invoice,
 	// under a row lock: where the version stands, what it was based on, when it
 	// took effect, and whether the transaction now being recorded is already in
@@ -531,6 +745,32 @@ type Querier interface {
 	// No row at all means this organisation has never seen the version: another
 	// organisation proposed it, and AdoptReminderDraft is what writes it.
 	ProbeReminderVersion(ctx context.Context, arg ProbeReminderVersionParams) (ProbeReminderVersionRow, error)
+	// What this organisation holds for one version of a RequestDocuments,
+	// under a row lock: where the version stands, what it was based on, when it
+	// took effect, and whether the transaction now being recorded is already in
+	// its trail.
+	//
+	// That last column is what makes ApplyStep safe to call twice. A chain event
+	// can arrive again — a replayed stream, a retried handler — and the second
+	// call has to do nothing rather than append a second decision. The trail is
+	// where the hashes are, so the trail is what is asked.
+	//
+	// No row at all means this organisation has never seen the version: another
+	// organisation proposed it, and AdoptRequestDocumentsDraft is what writes it.
+	ProbeRequestDocumentsVersion(ctx context.Context, arg ProbeRequestDocumentsVersionParams) (ProbeRequestDocumentsVersionRow, error)
+	// What this organisation holds for one version of a Request,
+	// under a row lock: where the version stands, what it was based on, when it
+	// took effect, and whether the transaction now being recorded is already in
+	// its trail.
+	//
+	// That last column is what makes ApplyStep safe to call twice. A chain event
+	// can arrive again — a replayed stream, a retried handler — and the second
+	// call has to do nothing rather than append a second decision. The trail is
+	// where the hashes are, so the trail is what is asked.
+	//
+	// No row at all means this organisation has never seen the version: another
+	// organisation proposed it, and AdoptRequestDraft is what writes it.
+	ProbeRequestVersion(ctx context.Context, arg ProbeRequestVersionParams) (ProbeRequestVersionRow, error)
 	// Takes a draft into effect, and returns the date it takes effect from: the
 	// date the step named, else the date the proposal asked for, else today. The
 	// applier's own date wins so that replaying a chain writes the dates the
@@ -571,6 +811,26 @@ type Querier interface {
 	// Returning the date is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	PromoteReminderVersion(ctx context.Context, arg PromoteReminderVersionParams) (pgtype.Date, error)
+	// Takes a draft into effect, and returns the date it takes effect from: the
+	// date the step named, else the date the proposal asked for, else today. The
+	// applier's own date wins so that replaying a chain writes the dates the
+	// events carry rather than the day the replay happens to run on, which is
+	// what lets two organisations that have seen the same events hold the same
+	// periods.
+	//
+	// Returning the date is what the next statement needs: the version this one
+	// replaces is closed exactly where this one opens.
+	PromoteRequestDocumentsVersion(ctx context.Context, arg PromoteRequestDocumentsVersionParams) (pgtype.Date, error)
+	// Takes a draft into effect, and returns the date it takes effect from: the
+	// date the step named, else the date the proposal asked for, else today. The
+	// applier's own date wins so that replaying a chain writes the dates the
+	// events carry rather than the day the replay happens to run on, which is
+	// what lets two organisations that have seen the same events hold the same
+	// periods.
+	//
+	// Returning the date is what the next statement needs: the version this one
+	// replaces is closed exactly where this one opens.
+	PromoteRequestVersion(ctx context.Context, arg PromoteRequestVersionParams) (pgtype.Date, error)
 	// Ends a draft's workflow without it taking effect. The current row is not
 	// touched: nothing about the object in effect changes, because this version
 	// never was in effect. The version is kept — a change that was proposed and
@@ -595,6 +855,18 @@ type Querier interface {
 	// refused is part of the record — and the next proposal gets the next
 	// number.
 	RejectReminderVersion(ctx context.Context, arg RejectReminderVersionParams) (int64, error)
+	// Ends a draft's workflow without it taking effect. The current row is not
+	// touched: nothing about the object in effect changes, because this version
+	// never was in effect. The version is kept — a change that was proposed and
+	// refused is part of the record — and the next proposal gets the next
+	// number.
+	RejectRequestDocumentsVersion(ctx context.Context, arg RejectRequestDocumentsVersionParams) (int64, error)
+	// Ends a draft's workflow without it taking effect. The current row is not
+	// touched: nothing about the object in effect changes, because this version
+	// never was in effect. The version is kept — a change that was proposed and
+	// refused is part of the record — and the next proposal gets the next
+	// number.
+	RejectRequestVersion(ctx context.Context, arg RejectRequestVersionParams) (int64, error)
 	// Records a step on a draft that carries no new values: the application's
 	// own status, the decision, and the transaction it was made in.
 	StepInvoiceDraft(ctx context.Context, arg StepInvoiceDraftParams) (int64, error)
@@ -643,6 +915,30 @@ type Querier interface {
 	// without the object's data changing, and changing the data means proposing
 	// a new version.
 	StepReminderEffective(ctx context.Context, arg StepReminderEffectiveParams) (int64, error)
+	// Records a step on a draft that carries no new values: the application's
+	// own status, the decision, and the transaction it was made in.
+	StepRequestDocumentsDraft(ctx context.Context, arg StepRequestDocumentsDraftParams) (int64, error)
+	// The same, for a step that carries shared values as well. A draft is the
+	// one place they can change: once a version has taken effect its data is
+	// what took effect, and requestdocumentss_history_guard refuses to edit it.
+	StepRequestDocumentsDraftData(ctx context.Context, arg StepRequestDocumentsDraftDataParams) (int64, error)
+	// Records a step on the version in effect. Only the application's own
+	// status and the trail may change here: what the object is doing moves on
+	// without the object's data changing, and changing the data means proposing
+	// a new version.
+	StepRequestDocumentsEffective(ctx context.Context, arg StepRequestDocumentsEffectiveParams) (int64, error)
+	// Records a step on a draft that carries no new values: the application's
+	// own status, the decision, and the transaction it was made in.
+	StepRequestDraft(ctx context.Context, arg StepRequestDraftParams) (int64, error)
+	// The same, for a step that carries shared values as well. A draft is the
+	// one place they can change: once a version has taken effect its data is
+	// what took effect, and requests_history_guard refuses to edit it.
+	StepRequestDraftData(ctx context.Context, arg StepRequestDraftDataParams) (int64, error)
+	// Records a step on the version in effect. Only the application's own
+	// status and the trail may change here: what the object is doing moves on
+	// without the object's data changing, and changing the data means proposing
+	// a new version.
+	StepRequestEffective(ctx context.Context, arg StepRequestEffectiveParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
 	// one opens. The periods are half-open, so a date is covered by exactly one
 	// version and AsOf has exactly one answer. Affects no rows for the first
@@ -663,6 +959,16 @@ type Querier interface {
 	// version and AsOf has exactly one answer. Affects no rows for the first
 	// version of an object, which replaces nothing.
 	SupersedeReminderVersion(ctx context.Context, arg SupersedeReminderVersionParams) (int64, error)
+	// Retires the version that was in effect, closing its period where the new
+	// one opens. The periods are half-open, so a date is covered by exactly one
+	// version and AsOf has exactly one answer. Affects no rows for the first
+	// version of an object, which replaces nothing.
+	SupersedeRequestDocumentsVersion(ctx context.Context, arg SupersedeRequestDocumentsVersionParams) (int64, error)
+	// Retires the version that was in effect, closing its period where the new
+	// one opens. The periods are half-open, so a date is covered by exactly one
+	// version and AsOf has exactly one answer. Affects no rows for the first
+	// version of an object, which replaces nothing.
+	SupersedeRequestVersion(ctx context.Context, arg SupersedeRequestVersionParams) (int64, error)
 	// Replaces the values of one Device, which has to exist: it affects
 	// no rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather
 	// than silently writing nothing.
@@ -683,6 +989,12 @@ type Querier interface {
 	// anyone else has to agree to. Affects no rows when the version is not a
 	// DRAFT, which is what tells the caller to propose a new version instead.
 	UpdateMandateDraftPii(ctx context.Context, arg UpdateMandateDraftPiiParams) (int64, error)
+	// Changes the private values of an open draft, and only of an open draft.
+	// The private tier is local to this organisation: it is on no chain event
+	// and no other organisation holds it, so correcting it is not a change
+	// anyone else has to agree to. Affects no rows when the version is not a
+	// DRAFT, which is what tells the caller to propose a new version instead.
+	UpdateRequestDraftPii(ctx context.Context, arg UpdateRequestDraftPiiParams) (int64, error)
 	// Writes one Device whether or not it is there already: insert when
 	// it is not, replace its values when it is. The conflict is taken on the
 	// primary key only, so a row that collides on another UNIQUE column is
@@ -733,6 +1045,26 @@ type Querier interface {
 	// any row that does not hold that version's own values, so the current table
 	// cannot drift from the history it is derived from.
 	UpsertReminderCurrent(ctx context.Context, arg UpsertReminderCurrentParams) (int64, error)
+	// Writes the current row from the version in effect — every column of
+	// both tiers and the version number, copied from the history row inside the
+	// database. The conflict target is the primary key, so the first version of
+	// an object inserts and every later one updates.
+	//
+	// This is the only write to requests sdm generates. It affects no rows
+	// unless the version it names is EFFECTIVE, and requests_check_version refuses
+	// any row that does not hold that version's own values, so the current table
+	// cannot drift from the history it is derived from.
+	UpsertRequestCurrent(ctx context.Context, arg UpsertRequestCurrentParams) (int64, error)
+	// Writes the current row from the version in effect — every column of
+	// both tiers and the version number, copied from the history row inside the
+	// database. The conflict target is the primary key, so the first version of
+	// an object inserts and every later one updates.
+	//
+	// This is the only write to requestdocumentss sdm generates. It affects no rows
+	// unless the version it names is EFFECTIVE, and requestdocumentss_check_version refuses
+	// any row that does not hold that version's own values, so the current table
+	// cannot drift from the history it is derived from.
+	UpsertRequestDocumentsCurrent(ctx context.Context, arg UpsertRequestDocumentsCurrentParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

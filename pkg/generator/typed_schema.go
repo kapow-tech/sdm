@@ -113,6 +113,10 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 		if !o.QueryIndex && o.References == "" {
 			continue
 		}
+		if field == pk {
+			// Already indexed, by being the primary key.
+			continue
+		}
 		col := string(field.Desc.Name())
 		name := fmt.Sprintf("%s_%s_idx", n.Table, col)
 		if seen[name] {
@@ -241,10 +245,14 @@ func typedCurrentTable(msg *protogen.Message, n typedNames, pk *protogen.Field) 
 	}
 
 	constraints := []string{fmt.Sprintf("PRIMARY KEY (%s)", n.PKCol)}
-	for _, f := range typedSnapshotFields(msg) {
+	for _, f := range msg.Fields {
 		o := getFieldOptions(f)
 		col := string(f.Desc.Name())
-		if o.Unique {
+		// The primary key needs no UNIQUE of its own, but it may well carry a
+		// foreign key: a child entity keyed by its parent's id is how "one of
+		// these per parent" is said, and the key being the reference is the
+		// whole point of it.
+		if o.Unique && f != pk {
 			constraints = append(constraints, fmt.Sprintf("UNIQUE (%s)", col))
 		}
 		if o.References != "" {

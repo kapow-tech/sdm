@@ -195,6 +195,86 @@ func (q *Queries) AdoptReminderDraft(ctx context.Context, arg AdoptReminderDraft
 	return version, err
 }
 
+const adoptRequestDocumentsDraft = `-- name: AdoptRequestDocumentsDraft :one
+INSERT INTO requestdocumentss_history (
+  request_id, version, base_version, document_refs, submitted_by, state, version_status, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5, $6, 'DRAFT', 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requestdocumentss c ON c.request_id = k.id
+RETURNING version
+`
+
+type AdoptRequestDocumentsDraftParams struct {
+	Column1      string      `json:"column_1"`
+	Version      int32       `json:"version"`
+	BaseVersion  pgtype.Int4 `json:"base_version"`
+	DocumentRefs []string    `json:"document_refs"`
+	SubmittedBy  string      `json:"submitted_by"`
+	State        string      `json:"state"`
+}
+
+// Writes a version this organisation has no row for, from a chain step that
+// names it. Another organisation proposed it, so the shared values are the
+// ones the step carries and source is CHAIN.
+func (q *Queries) AdoptRequestDocumentsDraft(ctx context.Context, arg AdoptRequestDocumentsDraftParams) (int32, error) {
+	row := q.db.QueryRow(ctx, adoptRequestDocumentsDraft,
+		arg.Column1,
+		arg.Version,
+		arg.BaseVersion,
+		arg.DocumentRefs,
+		arg.SubmittedBy,
+		arg.State,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const adoptRequestDraft = `-- name: AdoptRequestDraft :one
+INSERT INTO requests_history (
+  request_id, version, base_version, buyer_contact, org_id, instrument_ref, amount, status, version_status, source, proposed_at
+)
+SELECT k.id, $2, $3, c.buyer_contact, $4, $5, $6::text::numeric(78,0), $7, 'DRAFT', 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requests c ON c.request_id = k.id
+RETURNING version
+`
+
+type AdoptRequestDraftParams struct {
+	Column1       string      `json:"column_1"`
+	Version       int32       `json:"version"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	OrgID         string      `json:"org_id"`
+	InstrumentRef string      `json:"instrument_ref"`
+	Column6       string      `json:"column_6"`
+	Status        string      `json:"status"`
+}
+
+// Writes a version this organisation has no row for, from a chain step that
+// names it. Another organisation proposed it, so the shared values are the
+// ones the step carries and source is CHAIN.
+//
+// The private tier is carried forward from the current row — this
+// organisation's own values for the version in effect, which the new version
+// is a change to. Where there is no current row, or this organisation holds
+// no private values for the object, the outer join leaves them NULL, which
+// is how a history row records not holding them.
+func (q *Queries) AdoptRequestDraft(ctx context.Context, arg AdoptRequestDraftParams) (int32, error) {
+	row := q.db.QueryRow(ctx, adoptRequestDraft,
+		arg.Column1,
+		arg.Version,
+		arg.BaseVersion,
+		arg.OrgID,
+		arg.InstrumentRef,
+		arg.Column6,
+		arg.Status,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
 const countDevices = `-- name: CountDevices :one
 SELECT COUNT(*)
   FROM devices s
@@ -871,6 +951,316 @@ func (q *Queries) CountRemindersWithOpen(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const countRequestDocumentss = `-- name: CountRequestDocumentss :one
+SELECT COUNT(*)
+  FROM requestdocumentss s
+`
+
+// How many RequestDocuments objects have a version in effect. Repo.Count
+// narrows it with the same conditions List would apply, so a page and its
+// total agree.
+func (q *Queries) CountRequestDocumentss(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRequestDocumentss)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRequestDocumentssIncludingRejected = `-- name: CountRequestDocumentssIncludingRejected :one
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requestdocumentss_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.document_refs, h.submitted_by, h.state, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
+
+// How many RequestDocuments objects a List with the same filter would return.
+// It counts through the same subquery, so a page and its total cannot
+// disagree about which objects exist.
+func (q *Queries) CountRequestDocumentssIncludingRejected(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRequestDocumentssIncludingRejected)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRequestDocumentssWithOpen = `-- name: CountRequestDocumentssWithOpen :one
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.document_refs, h.submitted_by, h.state, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
+
+// How many RequestDocuments objects a ListWithOpen with the same filter would
+// return, ignoring the page.
+func (q *Queries) CountRequestDocumentssWithOpen(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRequestDocumentssWithOpen)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRequests = `-- name: CountRequests :one
+SELECT COUNT(*)
+  FROM requests s
+`
+
+// How many Request objects have a version in effect. Repo.Count
+// narrows it with the same conditions List would apply, so a page and its
+// total agree.
+func (q *Queries) CountRequests(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRequests)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRequestsIncludingRejected = `-- name: CountRequestsIncludingRejected :one
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requests_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
+
+// How many Request objects a List with the same filter would return.
+// It counts through the same subquery, so a page and its total cannot
+// disagree about which objects exist.
+func (q *Queries) CountRequestsIncludingRejected(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRequestsIncludingRejected)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countRequestsWithOpen = `-- name: CountRequestsWithOpen :one
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
+
+// How many Request objects a ListWithOpen with the same filter would
+// return, ignoring the page.
+func (q *Queries) CountRequestsWithOpen(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countRequestsWithOpen)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteDevice = `-- name: DeleteDevice :execrows
 DELETE FROM devices
  WHERE device_id = $1
@@ -991,6 +1381,54 @@ type DiscardReminderDraftParams struct {
 // chain will carry. Every version whose workflow ended is kept.
 func (q *Queries) DiscardReminderDraft(ctx context.Context, arg DiscardReminderDraftParams) (int64, error) {
 	result, err := q.db.Exec(ctx, discardReminderDraft, arg.ReminderID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const discardRequestDocumentsDraft = `-- name: DiscardRequestDocumentsDraft :execrows
+DELETE FROM requestdocumentss_history
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type DiscardRequestDocumentsDraftParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+// should not hold the version number it was given — the next proposal takes
+// it instead, so the numbers this organisation allocates stay the ones the
+// chain will carry. Every version whose workflow ended is kept.
+func (q *Queries) DiscardRequestDocumentsDraft(ctx context.Context, arg DiscardRequestDocumentsDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, discardRequestDocumentsDraft, arg.RequestID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const discardRequestDraft = `-- name: DiscardRequestDraft :execrows
+DELETE FROM requests_history
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type DiscardRequestDraftParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+// should not hold the version number it was given — the next proposal takes
+// it instead, so the numbers this organisation allocates stay the ones the
+// chain will carry. Every version whose workflow ended is kept.
+func (q *Queries) DiscardRequestDraft(ctx context.Context, arg DiscardRequestDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, discardRequestDraft, arg.RequestID, arg.Version)
 	if err != nil {
 		return 0, err
 	}
@@ -2748,6 +3186,720 @@ func (q *Queries) GetReminderWithOpen(ctx context.Context, dollar_1 string) (Get
 	return i, err
 }
 
+const getRequest = `-- name: GetRequest :one
+/*
+   ─────────────────────────────── Request (shared+private) ───────────────────────────────
+*/
+
+SELECT s.request_id,
+       s.org_id,
+       s.instrument_ref,
+       s.amount::text AS amount,
+       s.buyer_contact,
+       s.status,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requests s
+ WHERE s.request_id = $1
+`
+
+type GetRequestRow struct {
+	RequestID     string      `json:"request_id"`
+	OrgID         string      `json:"org_id"`
+	InstrumentRef string      `json:"instrument_ref"`
+	Amount        string      `json:"amount"`
+	BuyerContact  pgtype.Text `json:"buyer_contact"`
+	Status        string      `json:"status"`
+	Version       int32       `json:"version"`
+	VersionStatus string      `json:"version_status"`
+}
+
+// Reads the version of one Request that is in effect: the typed values of both tiers,
+// which version they are, and the label EFFECTIVE, which is what a row of
+// this table always is.
+func (q *Queries) GetRequest(ctx context.Context, requestID string) (GetRequestRow, error) {
+	row := q.db.QueryRow(ctx, getRequest, requestID)
+	var i GetRequestRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.OrgID,
+		&i.InstrumentRef,
+		&i.Amount,
+		&i.BuyerContact,
+		&i.Status,
+		&i.Version,
+		&i.VersionStatus,
+	)
+	return i, err
+}
+
+const getRequestAsOf = `-- name: GetRequestAsOf :one
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requests_history h
+ WHERE h.request_id = $1
+   AND h.version_status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1
+`
+
+type GetRequestAsOfParams struct {
+	RequestID     string      `json:"request_id"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+}
+
+type GetRequestAsOfRow struct {
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	OrgID         string             `json:"org_id"`
+	InstrumentRef string             `json:"instrument_ref"`
+	Amount        string             `json:"amount"`
+	BuyerContact  pgtype.Text        `json:"buyer_contact"`
+	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
+// The version of one Request that was in effect on a given date.
+// Only a version that took effect has a period, so drafts and rejected
+// versions are not candidates. The periods abut and do not overlap, so a
+// date before the first version returns nothing and any later date returns
+// exactly one row.
+func (q *Queries) GetRequestAsOf(ctx context.Context, arg GetRequestAsOfParams) (GetRequestAsOfRow, error) {
+	row := q.db.QueryRow(ctx, getRequestAsOf, arg.RequestID, arg.EffectiveFrom)
+	var i GetRequestAsOfRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.Version,
+		&i.BaseVersion,
+		&i.OrgID,
+		&i.InstrumentRef,
+		&i.Amount,
+		&i.BuyerContact,
+		&i.Status,
+		&i.VersionStatus,
+		&i.EffectiveFrom,
+		&i.EffectiveTo,
+		&i.Source,
+		&i.TxHashes,
+		&i.ProposedBy,
+		&i.ProposedByOrg,
+		&i.ProposedAt,
+		&i.Actions,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getRequestCurrentVersion = `-- name: GetRequestCurrentVersion :one
+SELECT version FROM requests
+ WHERE request_id = $1
+   FOR UPDATE
+`
+
+// Which version of one Request is in effect, under a row lock. It is
+// what a new draft is numbered after and what a finishing step checks a
+// draft's base_version against, and the lock is what stops two steps
+// deciding that at the same time. No row means the object has no version in
+// effect yet.
+func (q *Queries) GetRequestCurrentVersion(ctx context.Context, requestID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getRequestCurrentVersion, requestID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const getRequestDocuments = `-- name: GetRequestDocuments :one
+/*
+   ─────────────────────────────── RequestDocuments (shared) ───────────────────────────────
+*/
+
+SELECT s.request_id,
+       s.document_refs,
+       s.submitted_by,
+       s.state,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requestdocumentss s
+ WHERE s.request_id = $1
+`
+
+type GetRequestDocumentsRow struct {
+	RequestID     string   `json:"request_id"`
+	DocumentRefs  []string `json:"document_refs"`
+	SubmittedBy   string   `json:"submitted_by"`
+	State         string   `json:"state"`
+	Version       int32    `json:"version"`
+	VersionStatus string   `json:"version_status"`
+}
+
+// Reads the version of one RequestDocuments that is in effect: its typed values,
+// which version they are, and the label EFFECTIVE, which is what a row of
+// this table always is.
+func (q *Queries) GetRequestDocuments(ctx context.Context, requestID string) (GetRequestDocumentsRow, error) {
+	row := q.db.QueryRow(ctx, getRequestDocuments, requestID)
+	var i GetRequestDocumentsRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.DocumentRefs,
+		&i.SubmittedBy,
+		&i.State,
+		&i.Version,
+		&i.VersionStatus,
+	)
+	return i, err
+}
+
+const getRequestDocumentsAsOf = `-- name: GetRequestDocumentsAsOf :one
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1
+   AND h.version_status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.effective_from <= $2
+   AND (h.effective_to IS NULL OR h.effective_to > $2)
+ ORDER BY h.version DESC
+ LIMIT 1
+`
+
+type GetRequestDocumentsAsOfParams struct {
+	RequestID     string      `json:"request_id"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+}
+
+// The version of one RequestDocuments that was in effect on a given date.
+// Only a version that took effect has a period, so drafts and rejected
+// versions are not candidates. The periods abut and do not overlap, so a
+// date before the first version returns nothing and any later date returns
+// exactly one row.
+func (q *Queries) GetRequestDocumentsAsOf(ctx context.Context, arg GetRequestDocumentsAsOfParams) (RequestdocumentssHistory, error) {
+	row := q.db.QueryRow(ctx, getRequestDocumentsAsOf, arg.RequestID, arg.EffectiveFrom)
+	var i RequestdocumentssHistory
+	err := row.Scan(
+		&i.RequestID,
+		&i.Version,
+		&i.BaseVersion,
+		&i.DocumentRefs,
+		&i.SubmittedBy,
+		&i.State,
+		&i.VersionStatus,
+		&i.EffectiveFrom,
+		&i.EffectiveTo,
+		&i.Source,
+		&i.TxHashes,
+		&i.ProposedBy,
+		&i.ProposedByOrg,
+		&i.ProposedAt,
+		&i.Actions,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getRequestDocumentsCurrentVersion = `-- name: GetRequestDocumentsCurrentVersion :one
+SELECT version FROM requestdocumentss
+ WHERE request_id = $1
+   FOR UPDATE
+`
+
+// Which version of one RequestDocuments is in effect, under a row lock. It is
+// what a new draft is numbered after and what a finishing step checks a
+// draft's base_version against, and the lock is what stops two steps
+// deciding that at the same time. No row means the object has no version in
+// effect yet.
+func (q *Queries) GetRequestDocumentsCurrentVersion(ctx context.Context, requestID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getRequestDocumentsCurrentVersion, requestID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const getRequestDocumentsRejected = `-- name: GetRequestDocumentsRejected :one
+SELECT h.request_id,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version,
+       'REJECTED'::text AS version_status
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1
+   AND h.version_status = 'REJECTED'
+   AND NOT EXISTS (
+     SELECT 1 FROM requestdocumentss c WHERE c.request_id = h.request_id)
+   AND NOT EXISTS (
+     SELECT 1 FROM requestdocumentss_history d
+      WHERE d.request_id = h.request_id AND d.version_status = 'DRAFT')
+ ORDER BY h.version DESC
+ LIMIT 1
+`
+
+type GetRequestDocumentsRejectedRow struct {
+	RequestID     string   `json:"request_id"`
+	DocumentRefs  []string `json:"document_refs"`
+	SubmittedBy   string   `json:"submitted_by"`
+	State         string   `json:"state"`
+	Version       int32    `json:"version"`
+	VersionStatus string   `json:"version_status"`
+}
+
+// The last version rejected on a RequestDocuments that has nothing in
+// effect and nothing under way — the one row Get falls back to, so that an
+// object whose only version was refused is an answer rather than a
+// missing row.
+//
+// Both NOT EXISTS clauses matter. With a current row the object is what
+// took effect and a refusal on top of it is history; with a draft it is
+// still being decided on, and a refused earlier version is not what the
+// object is either.
+func (q *Queries) GetRequestDocumentsRejected(ctx context.Context, requestID string) (GetRequestDocumentsRejectedRow, error) {
+	row := q.db.QueryRow(ctx, getRequestDocumentsRejected, requestID)
+	var i GetRequestDocumentsRejectedRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.DocumentRefs,
+		&i.SubmittedBy,
+		&i.State,
+		&i.Version,
+		&i.VersionStatus,
+	)
+	return i, err
+}
+
+const getRequestDocumentsVersion = `-- name: GetRequestDocumentsVersion :one
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1 AND h.version = $2
+`
+
+type GetRequestDocumentsVersionParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// One named version of one RequestDocuments, whatever its status.
+func (q *Queries) GetRequestDocumentsVersion(ctx context.Context, arg GetRequestDocumentsVersionParams) (RequestdocumentssHistory, error) {
+	row := q.db.QueryRow(ctx, getRequestDocumentsVersion, arg.RequestID, arg.Version)
+	var i RequestdocumentssHistory
+	err := row.Scan(
+		&i.RequestID,
+		&i.Version,
+		&i.BaseVersion,
+		&i.DocumentRefs,
+		&i.SubmittedBy,
+		&i.State,
+		&i.VersionStatus,
+		&i.EffectiveFrom,
+		&i.EffectiveTo,
+		&i.Source,
+		&i.TxHashes,
+		&i.ProposedBy,
+		&i.ProposedByOrg,
+		&i.ProposedAt,
+		&i.Actions,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getRequestDocumentsWithOpen = `-- name: GetRequestDocumentsWithOpen :one
+SELECT s.request_id,
+       s.document_refs,
+       s.submitted_by,
+       s.state,
+       s.version,
+       'EFFECTIVE'::text AS version_status,
+       h.request_id AS open_request_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.document_refs AS open_document_refs,
+       h.submitted_by AS open_submitted_by,
+       h.state AS open_state,
+       h.version_status AS open_version_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requestdocumentss s ON s.request_id = k.id
+  LEFT JOIN LATERAL (
+    SELECT h.request_id, h.version, h.base_version, h.document_refs, h.submitted_by, h.state, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requestdocumentss_history h
+     WHERE h.request_id = k.id
+       AND h.version_status IN ('DRAFT', 'REJECTED')
+       AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+     ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+     LIMIT 1
+  ) h ON true
+`
+
+type GetRequestDocumentsWithOpenRow struct {
+	RequestID         pgtype.Text        `json:"request_id"`
+	DocumentRefs      []string           `json:"document_refs"`
+	SubmittedBy       pgtype.Text        `json:"submitted_by"`
+	State             pgtype.Text        `json:"state"`
+	Version           pgtype.Int4        `json:"version"`
+	VersionStatus     string             `json:"version_status"`
+	OpenRequestID     string             `json:"open_request_id"`
+	OpenVersion       int32              `json:"open_version"`
+	OpenBaseVersion   pgtype.Int4        `json:"open_base_version"`
+	OpenDocumentRefs  []string           `json:"open_document_refs"`
+	OpenSubmittedBy   string             `json:"open_submitted_by"`
+	OpenState         string             `json:"open_state"`
+	OpenVersionStatus string             `json:"open_version_status"`
+	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenSource        pgtype.Text        `json:"open_source"`
+	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
+	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
+	OpenProposedByOrg pgtype.Text        `json:"open_proposed_by_org"`
+	OpenProposedAt    pgtype.Timestamptz `json:"open_proposed_at"`
+	OpenActions       []byte             `json:"open_actions"`
+	OpenRemark        pgtype.Text        `json:"open_remark"`
+}
+
+// The version in effect together with the pending row, if there is one:
+// the draft going through its workflow, or the last version rejected on an
+// object that never took effect.
+//
+// Both sides are optional. An object whose first version is still being
+// decided on has a pending row and no current row; one nobody is changing
+// has a current row and nothing pending. A version rejected on top of one
+// that is in effect is not pending — what the object is is the version in
+// effect, and the refusal is in its history.
+func (q *Queries) GetRequestDocumentsWithOpen(ctx context.Context, dollar_1 string) (GetRequestDocumentsWithOpenRow, error) {
+	row := q.db.QueryRow(ctx, getRequestDocumentsWithOpen, dollar_1)
+	var i GetRequestDocumentsWithOpenRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.DocumentRefs,
+		&i.SubmittedBy,
+		&i.State,
+		&i.Version,
+		&i.VersionStatus,
+		&i.OpenRequestID,
+		&i.OpenVersion,
+		&i.OpenBaseVersion,
+		&i.OpenDocumentRefs,
+		&i.OpenSubmittedBy,
+		&i.OpenState,
+		&i.OpenVersionStatus,
+		&i.OpenEffectiveFrom,
+		&i.OpenEffectiveTo,
+		&i.OpenSource,
+		&i.OpenTxHashes,
+		&i.OpenProposedBy,
+		&i.OpenProposedByOrg,
+		&i.OpenProposedAt,
+		&i.OpenActions,
+		&i.OpenRemark,
+	)
+	return i, err
+}
+
+const getRequestRejected = `-- name: GetRequestRejected :one
+SELECT h.request_id,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version,
+       'REJECTED'::text AS version_status
+  FROM requests_history h
+ WHERE h.request_id = $1
+   AND h.version_status = 'REJECTED'
+   AND NOT EXISTS (
+     SELECT 1 FROM requests c WHERE c.request_id = h.request_id)
+   AND NOT EXISTS (
+     SELECT 1 FROM requests_history d
+      WHERE d.request_id = h.request_id AND d.version_status = 'DRAFT')
+ ORDER BY h.version DESC
+ LIMIT 1
+`
+
+type GetRequestRejectedRow struct {
+	RequestID     string      `json:"request_id"`
+	OrgID         string      `json:"org_id"`
+	InstrumentRef string      `json:"instrument_ref"`
+	Amount        string      `json:"amount"`
+	BuyerContact  pgtype.Text `json:"buyer_contact"`
+	Status        string      `json:"status"`
+	Version       int32       `json:"version"`
+	VersionStatus string      `json:"version_status"`
+}
+
+// The last version rejected on a Request that has nothing in
+// effect and nothing under way — the one row Get falls back to, so that an
+// object whose only version was refused is an answer rather than a
+// missing row.
+//
+// Both NOT EXISTS clauses matter. With a current row the object is what
+// took effect and a refusal on top of it is history; with a draft it is
+// still being decided on, and a refused earlier version is not what the
+// object is either.
+func (q *Queries) GetRequestRejected(ctx context.Context, requestID string) (GetRequestRejectedRow, error) {
+	row := q.db.QueryRow(ctx, getRequestRejected, requestID)
+	var i GetRequestRejectedRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.OrgID,
+		&i.InstrumentRef,
+		&i.Amount,
+		&i.BuyerContact,
+		&i.Status,
+		&i.Version,
+		&i.VersionStatus,
+	)
+	return i, err
+}
+
+const getRequestVersion = `-- name: GetRequestVersion :one
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requests_history h
+ WHERE h.request_id = $1 AND h.version = $2
+`
+
+type GetRequestVersionParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+type GetRequestVersionRow struct {
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	OrgID         string             `json:"org_id"`
+	InstrumentRef string             `json:"instrument_ref"`
+	Amount        string             `json:"amount"`
+	BuyerContact  pgtype.Text        `json:"buyer_contact"`
+	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
+// One named version of one Request, whatever its status.
+func (q *Queries) GetRequestVersion(ctx context.Context, arg GetRequestVersionParams) (GetRequestVersionRow, error) {
+	row := q.db.QueryRow(ctx, getRequestVersion, arg.RequestID, arg.Version)
+	var i GetRequestVersionRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.Version,
+		&i.BaseVersion,
+		&i.OrgID,
+		&i.InstrumentRef,
+		&i.Amount,
+		&i.BuyerContact,
+		&i.Status,
+		&i.VersionStatus,
+		&i.EffectiveFrom,
+		&i.EffectiveTo,
+		&i.Source,
+		&i.TxHashes,
+		&i.ProposedBy,
+		&i.ProposedByOrg,
+		&i.ProposedAt,
+		&i.Actions,
+		&i.Remark,
+	)
+	return i, err
+}
+
+const getRequestWithOpen = `-- name: GetRequestWithOpen :one
+SELECT s.request_id,
+       s.org_id,
+       s.instrument_ref,
+       s.amount::text AS amount,
+       s.buyer_contact,
+       s.status,
+       s.version,
+       'EFFECTIVE'::text AS version_status,
+       h.request_id AS open_request_id,
+       h.version AS open_version,
+       h.base_version AS open_base_version,
+       h.org_id AS open_org_id,
+       h.instrument_ref AS open_instrument_ref,
+       h.amount::text AS open_amount,
+       h.buyer_contact AS open_buyer_contact,
+       h.status AS open_status,
+       h.version_status AS open_version_status,
+       h.effective_from AS open_effective_from,
+       h.effective_to AS open_effective_to,
+       h.source AS open_source,
+       h.tx_hashes AS open_tx_hashes,
+       h.proposed_by AS open_proposed_by,
+       h.proposed_by_org AS open_proposed_by_org,
+       h.proposed_at AS open_proposed_at,
+       h.actions AS open_actions,
+       h.remark AS open_remark
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN requests s ON s.request_id = k.id
+  LEFT JOIN LATERAL (
+    SELECT h.request_id, h.version, h.base_version, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requests_history h
+     WHERE h.request_id = k.id
+       AND h.version_status IN ('DRAFT', 'REJECTED')
+       AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+     ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+     LIMIT 1
+  ) h ON true
+`
+
+type GetRequestWithOpenRow struct {
+	RequestID         pgtype.Text        `json:"request_id"`
+	OrgID             pgtype.Text        `json:"org_id"`
+	InstrumentRef     pgtype.Text        `json:"instrument_ref"`
+	Amount            string             `json:"amount"`
+	BuyerContact      pgtype.Text        `json:"buyer_contact"`
+	Status            pgtype.Text        `json:"status"`
+	Version           pgtype.Int4        `json:"version"`
+	VersionStatus     string             `json:"version_status"`
+	OpenRequestID     string             `json:"open_request_id"`
+	OpenVersion       int32              `json:"open_version"`
+	OpenBaseVersion   pgtype.Int4        `json:"open_base_version"`
+	OpenOrgID         string             `json:"open_org_id"`
+	OpenInstrumentRef string             `json:"open_instrument_ref"`
+	OpenAmount        string             `json:"open_amount"`
+	OpenBuyerContact  pgtype.Text        `json:"open_buyer_contact"`
+	OpenStatus        string             `json:"open_status"`
+	OpenVersionStatus string             `json:"open_version_status"`
+	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenSource        pgtype.Text        `json:"open_source"`
+	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
+	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
+	OpenProposedByOrg pgtype.Text        `json:"open_proposed_by_org"`
+	OpenProposedAt    pgtype.Timestamptz `json:"open_proposed_at"`
+	OpenActions       []byte             `json:"open_actions"`
+	OpenRemark        pgtype.Text        `json:"open_remark"`
+}
+
+// The version in effect together with the pending row, if there is one:
+// the draft going through its workflow, or the last version rejected on an
+// object that never took effect.
+//
+// Both sides are optional. An object whose first version is still being
+// decided on has a pending row and no current row; one nobody is changing
+// has a current row and nothing pending. A version rejected on top of one
+// that is in effect is not pending — what the object is is the version in
+// effect, and the refusal is in its history.
+func (q *Queries) GetRequestWithOpen(ctx context.Context, dollar_1 string) (GetRequestWithOpenRow, error) {
+	row := q.db.QueryRow(ctx, getRequestWithOpen, dollar_1)
+	var i GetRequestWithOpenRow
+	err := row.Scan(
+		&i.RequestID,
+		&i.OrgID,
+		&i.InstrumentRef,
+		&i.Amount,
+		&i.BuyerContact,
+		&i.Status,
+		&i.Version,
+		&i.VersionStatus,
+		&i.OpenRequestID,
+		&i.OpenVersion,
+		&i.OpenBaseVersion,
+		&i.OpenOrgID,
+		&i.OpenInstrumentRef,
+		&i.OpenAmount,
+		&i.OpenBuyerContact,
+		&i.OpenStatus,
+		&i.OpenVersionStatus,
+		&i.OpenEffectiveFrom,
+		&i.OpenEffectiveTo,
+		&i.OpenSource,
+		&i.OpenTxHashes,
+		&i.OpenProposedBy,
+		&i.OpenProposedByOrg,
+		&i.OpenProposedAt,
+		&i.OpenActions,
+		&i.OpenRemark,
+	)
+	return i, err
+}
+
 const insertDevice = `-- name: InsertDevice :exec
 INSERT INTO devices (
   device_id, owner, label, seen_at, tx_hash, remark
@@ -3022,6 +4174,100 @@ func (q *Queries) InsertReminderDraft(ctx context.Context, arg InsertReminderDra
 		arg.Priority,
 		arg.DueAt,
 		arg.Payload,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const insertRequestDocumentsDraft = `-- name: InsertRequestDocumentsDraft :one
+INSERT INTO requestdocumentss_history (
+  request_id, version, base_version, document_refs, submitted_by, state, effective_from, proposed_by, proposed_by_org, remark, version_status, source, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'DRAFT', 'USER', NOW()
+)
+RETURNING version
+`
+
+type InsertRequestDocumentsDraftParams struct {
+	RequestID     string      `json:"request_id"`
+	Version       int32       `json:"version"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	DocumentRefs  []string    `json:"document_refs"`
+	SubmittedBy   string      `json:"submitted_by"`
+	State         string      `json:"state"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	ProposedBy    pgtype.Text `json:"proposed_by"`
+	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
+	Remark        pgtype.Text `json:"remark"`
+}
+
+// Writes a proposal of this organisation's own into the history table: the
+// full typed snapshot, plus who proposed it and what it
+// was based on. It is a DRAFT and nothing else — requestdocumentss_history_guard refuses
+// a version inserted in any other status — so nothing about the object in
+// effect changes until a step says the workflow is over.
+func (q *Queries) InsertRequestDocumentsDraft(ctx context.Context, arg InsertRequestDocumentsDraftParams) (int32, error) {
+	row := q.db.QueryRow(ctx, insertRequestDocumentsDraft,
+		arg.RequestID,
+		arg.Version,
+		arg.BaseVersion,
+		arg.DocumentRefs,
+		arg.SubmittedBy,
+		arg.State,
+		arg.EffectiveFrom,
+		arg.ProposedBy,
+		arg.ProposedByOrg,
+		arg.Remark,
+	)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const insertRequestDraft = `-- name: InsertRequestDraft :one
+INSERT INTO requests_history (
+  request_id, version, base_version, org_id, instrument_ref, amount, buyer_contact, status, effective_from, proposed_by, proposed_by_org, remark, version_status, source, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6::text::numeric(78,0), $7, $8, $9, $10, $11, $12, 'DRAFT', 'USER', NOW()
+)
+RETURNING version
+`
+
+type InsertRequestDraftParams struct {
+	RequestID     string      `json:"request_id"`
+	Version       int32       `json:"version"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	OrgID         string      `json:"org_id"`
+	InstrumentRef string      `json:"instrument_ref"`
+	Column6       string      `json:"column_6"`
+	BuyerContact  pgtype.Text `json:"buyer_contact"`
+	Status        string      `json:"status"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	ProposedBy    pgtype.Text `json:"proposed_by"`
+	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
+	Remark        pgtype.Text `json:"remark"`
+}
+
+// Writes a proposal of this organisation's own into the history table: the
+// full typed snapshot of both tiers, plus who proposed it and what it
+// was based on. It is a DRAFT and nothing else — requests_history_guard refuses
+// a version inserted in any other status — so nothing about the object in
+// effect changes until a step says the workflow is over.
+func (q *Queries) InsertRequestDraft(ctx context.Context, arg InsertRequestDraftParams) (int32, error) {
+	row := q.db.QueryRow(ctx, insertRequestDraft,
+		arg.RequestID,
+		arg.Version,
+		arg.BaseVersion,
+		arg.OrgID,
+		arg.InstrumentRef,
+		arg.Column6,
+		arg.BuyerContact,
+		arg.Status,
 		arg.EffectiveFrom,
 		arg.ProposedBy,
 		arg.ProposedByOrg,
@@ -4891,6 +6137,789 @@ func (q *Queries) ListRemindersWithOpen(ctx context.Context, arg ListRemindersWi
 	return items, nil
 }
 
+const listRequestDocumentsHistory = `-- name: ListRequestDocumentsHistory :many
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.document_refs,
+       h.submitted_by,
+       h.state,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1
+ ORDER BY h.version
+`
+
+// Every version of one RequestDocuments, oldest first: the ones that were
+// rejected as well as the ones that took effect. Nothing is ever deleted
+// from this table except a draft nobody finished.
+func (q *Queries) ListRequestDocumentsHistory(ctx context.Context, requestID string) ([]RequestdocumentssHistory, error) {
+	rows, err := q.db.Query(ctx, listRequestDocumentsHistory, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RequestdocumentssHistory{}
+	for rows.Next() {
+		var i RequestdocumentssHistory
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.Version,
+			&i.BaseVersion,
+			&i.DocumentRefs,
+			&i.SubmittedBy,
+			&i.State,
+			&i.VersionStatus,
+			&i.EffectiveFrom,
+			&i.EffectiveTo,
+			&i.Source,
+			&i.TxHashes,
+			&i.ProposedBy,
+			&i.ProposedByOrg,
+			&i.ProposedAt,
+			&i.Actions,
+			&i.Remark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestDocumentss = `-- name: ListRequestDocumentss :many
+SELECT s.request_id,
+       s.document_refs,
+       s.submitted_by,
+       s.state,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requestdocumentss s
+ ORDER BY s.request_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListRequestDocumentssParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListRequestDocumentssRow struct {
+	RequestID     string   `json:"request_id"`
+	DocumentRefs  []string `json:"document_refs"`
+	SubmittedBy   string   `json:"submitted_by"`
+	State         string   `json:"state"`
+	Version       int32    `json:"version"`
+	VersionStatus string   `json:"version_status"`
+}
+
+// One page of the RequestDocuments rows in effect, ordered by primary key.
+// Repo.List builds on this statement, appending the conditions and the
+// ORDER BY its filter and order ask for; the column list is the same, so
+// what a page returns does not depend on how it was narrowed.
+func (q *Queries) ListRequestDocumentss(ctx context.Context, arg ListRequestDocumentssParams) ([]ListRequestDocumentssRow, error) {
+	rows, err := q.db.Query(ctx, listRequestDocumentss, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestDocumentssRow{}
+	for rows.Next() {
+		var i ListRequestDocumentssRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.DocumentRefs,
+			&i.SubmittedBy,
+			&i.State,
+			&i.Version,
+			&i.VersionStatus,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestDocumentssIncludingRejected = `-- name: ListRequestDocumentssIncludingRejected :many
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requestdocumentss_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT v.request_id,
+       v.document_refs,
+       v.submitted_by,
+       v.state,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.document_refs, h.submitted_by, h.state, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListRequestDocumentssIncludingRejectedParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListRequestDocumentssIncludingRejectedRow struct {
+	RequestID     string      `json:"request_id"`
+	DocumentRefs  interface{} `json:"document_refs"`
+	SubmittedBy   interface{} `json:"submitted_by"`
+	State         interface{} `json:"state"`
+	Version       int32       `json:"version"`
+	VersionStatus string      `json:"version_status"`
+}
+
+// One page of RequestDocuments objects as they stand: the version in effect
+// where there is one, and the last version rejected on the object where the
+// object never had one. version_status says which it is.
+//
+// This is what List sends unless the filter asks it not to. An object whose
+// only version was refused is a real answer to "what is there" — leaving it
+// out would make it indistinguishable from an object that does not exist —
+// and Filter.IncludeRejected = false is how a caller asks for only what took
+// effect, which is then the plain single-table read.
+//
+// Repo.List builds on these pieces rather than sending this exact statement:
+// it puts its filter's conditions inside both of the reads the candidates are
+// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+// on each of them.
+func (q *Queries) ListRequestDocumentssIncludingRejected(ctx context.Context, arg ListRequestDocumentssIncludingRejectedParams) ([]ListRequestDocumentssIncludingRejectedRow, error) {
+	rows, err := q.db.Query(ctx, listRequestDocumentssIncludingRejected, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestDocumentssIncludingRejectedRow{}
+	for rows.Next() {
+		var i ListRequestDocumentssIncludingRejectedRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.DocumentRefs,
+			&i.SubmittedBy,
+			&i.State,
+			&i.Version,
+			&i.VersionStatus,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestDocumentssWithOpen = `-- name: ListRequestDocumentssWithOpen :many
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requestdocumentss s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status
+        FROM requestdocumentss_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requestdocumentss c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT v.request_id,
+       v.document_refs,
+       v.submitted_by,
+       v.state,
+       v.version,
+       v.version_status,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.document_refs ELSE s.document_refs END AS document_refs,
+         CASE WHEN s.request_id IS NULL THEN h.submitted_by ELSE s.submitted_by END AS submitted_by,
+         CASE WHEN s.request_id IS NULL THEN h.state ELSE s.state END AS state,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requestdocumentss s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.document_refs, h.submitted_by, h.state, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requestdocumentss_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListRequestDocumentssWithOpenParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListRequestDocumentssWithOpenRow struct {
+	RequestID     string      `json:"request_id"`
+	DocumentRefs  interface{} `json:"document_refs"`
+	SubmittedBy   interface{} `json:"submitted_by"`
+	State         interface{} `json:"state"`
+	Version       pgtype.Int4 `json:"version"`
+	VersionStatus string      `json:"version_status"`
+	OpenVersion   int32       `json:"open_version"`
+	OpenStatus    string      `json:"open_status"`
+	OpenActions   []byte      `json:"open_actions"`
+	OpenRemark    pgtype.Text `json:"open_remark"`
+}
+
+// One page of RequestDocuments objects, in effect or not: the values of the
+// version in effect where there is one, and of the pending row where there is
+// not — the draft, or the last version rejected on the object. One row per
+// object either way, carrying both version numbers, what the shown row is,
+// and the pending row's status, decision trail and remark.
+//
+// Repo.ListWithOpen builds on these pieces rather than sending this exact
+// statement, the same way Repo.List does.
+func (q *Queries) ListRequestDocumentssWithOpen(ctx context.Context, arg ListRequestDocumentssWithOpenParams) ([]ListRequestDocumentssWithOpenRow, error) {
+	rows, err := q.db.Query(ctx, listRequestDocumentssWithOpen, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestDocumentssWithOpenRow{}
+	for rows.Next() {
+		var i ListRequestDocumentssWithOpenRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.DocumentRefs,
+			&i.SubmittedBy,
+			&i.State,
+			&i.Version,
+			&i.VersionStatus,
+			&i.OpenVersion,
+			&i.OpenStatus,
+			&i.OpenActions,
+			&i.OpenRemark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestHistory = `-- name: ListRequestHistory :many
+SELECT h.request_id,
+       h.version,
+       h.base_version,
+       h.org_id,
+       h.instrument_ref,
+       h.amount::text AS amount,
+       h.buyer_contact,
+       h.status,
+       h.version_status,
+       h.effective_from,
+       h.effective_to,
+       h.source,
+       h.tx_hashes,
+       h.proposed_by,
+       h.proposed_by_org,
+       h.proposed_at,
+       h.actions,
+       h.remark
+  FROM requests_history h
+ WHERE h.request_id = $1
+ ORDER BY h.version
+`
+
+type ListRequestHistoryRow struct {
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	OrgID         string             `json:"org_id"`
+	InstrumentRef string             `json:"instrument_ref"`
+	Amount        string             `json:"amount"`
+	BuyerContact  pgtype.Text        `json:"buyer_contact"`
+	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
+	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
+	Actions       []byte             `json:"actions"`
+	Remark        pgtype.Text        `json:"remark"`
+}
+
+// Every version of one Request, oldest first: the ones that were
+// rejected as well as the ones that took effect. Nothing is ever deleted
+// from this table except a draft nobody finished.
+func (q *Queries) ListRequestHistory(ctx context.Context, requestID string) ([]ListRequestHistoryRow, error) {
+	rows, err := q.db.Query(ctx, listRequestHistory, requestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestHistoryRow{}
+	for rows.Next() {
+		var i ListRequestHistoryRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.Version,
+			&i.BaseVersion,
+			&i.OrgID,
+			&i.InstrumentRef,
+			&i.Amount,
+			&i.BuyerContact,
+			&i.Status,
+			&i.VersionStatus,
+			&i.EffectiveFrom,
+			&i.EffectiveTo,
+			&i.Source,
+			&i.TxHashes,
+			&i.ProposedBy,
+			&i.ProposedByOrg,
+			&i.ProposedAt,
+			&i.Actions,
+			&i.Remark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequests = `-- name: ListRequests :many
+SELECT s.request_id,
+       s.org_id,
+       s.instrument_ref,
+       s.amount::text AS amount,
+       s.buyer_contact,
+       s.status,
+       s.version,
+       'EFFECTIVE'::text AS version_status
+  FROM requests s
+ ORDER BY s.request_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListRequestsParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListRequestsRow struct {
+	RequestID     string      `json:"request_id"`
+	OrgID         string      `json:"org_id"`
+	InstrumentRef string      `json:"instrument_ref"`
+	Amount        string      `json:"amount"`
+	BuyerContact  pgtype.Text `json:"buyer_contact"`
+	Status        string      `json:"status"`
+	Version       int32       `json:"version"`
+	VersionStatus string      `json:"version_status"`
+}
+
+// One page of the Request rows in effect, ordered by primary key.
+// Repo.List builds on this statement, appending the conditions and the
+// ORDER BY its filter and order ask for; the column list is the same, so
+// what a page returns does not depend on how it was narrowed.
+func (q *Queries) ListRequests(ctx context.Context, arg ListRequestsParams) ([]ListRequestsRow, error) {
+	rows, err := q.db.Query(ctx, listRequests, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestsRow{}
+	for rows.Next() {
+		var i ListRequestsRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.OrgID,
+			&i.InstrumentRef,
+			&i.Amount,
+			&i.BuyerContact,
+			&i.Status,
+			&i.Version,
+			&i.VersionStatus,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestsIncludingRejected = `-- name: ListRequestsIncludingRejected :many
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.request_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM requests_history d
+       WHERE d.request_id = p.request_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT v.request_id,
+       v.org_id,
+       v.instrument_ref,
+       v.amount,
+       v.buyer_contact,
+       v.status,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListRequestsIncludingRejectedParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListRequestsIncludingRejectedRow struct {
+	RequestID     string      `json:"request_id"`
+	OrgID         interface{} `json:"org_id"`
+	InstrumentRef interface{} `json:"instrument_ref"`
+	Amount        string      `json:"amount"`
+	BuyerContact  interface{} `json:"buyer_contact"`
+	Status        interface{} `json:"status"`
+	Version       int32       `json:"version"`
+	VersionStatus string      `json:"version_status"`
+}
+
+// One page of Request objects as they stand: the version in effect
+// where there is one, and the last version rejected on the object where the
+// object never had one. version_status says which it is.
+//
+// This is what List sends unless the filter asks it not to. An object whose
+// only version was refused is a real answer to "what is there" — leaving it
+// out would make it indistinguishable from an object that does not exist —
+// and Filter.IncludeRejected = false is how a caller asks for only what took
+// effect, which is then the plain single-table read.
+//
+// Repo.List builds on these pieces rather than sending this exact statement:
+// it puts its filter's conditions inside both of the reads the candidates are
+// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+// on each of them.
+func (q *Queries) ListRequestsIncludingRejected(ctx context.Context, arg ListRequestsIncludingRejectedParams) ([]ListRequestsIncludingRejectedRow, error) {
+	rows, err := q.db.Query(ctx, listRequestsIncludingRejected, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestsIncludingRejectedRow{}
+	for rows.Next() {
+		var i ListRequestsIncludingRejectedRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.OrgID,
+			&i.InstrumentRef,
+			&i.Amount,
+			&i.BuyerContact,
+			&i.Status,
+			&i.Version,
+			&i.VersionStatus,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRequestsWithOpen = `-- name: ListRequestsWithOpen :many
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.request_id AS request_id
+    FROM requests s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.request_id AS request_id
+    FROM (
+      SELECT DISTINCT ON (h.request_id) h.request_id, h.version_status, h.org_id, h.instrument_ref
+        FROM requests_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.request_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM requests c
+       WHERE c.request_id = p.request_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+  )
+)
+SELECT v.request_id,
+       v.org_id,
+       v.instrument_ref,
+       v.amount,
+       v.buyer_contact,
+       v.status,
+       v.version,
+       v.version_status,
+       v.open_version,
+       v.open_status,
+       v.open_actions,
+       v.open_remark
+  FROM (
+  SELECT k.request_id AS request_id,
+         CASE WHEN s.request_id IS NULL THEN h.org_id ELSE s.org_id END AS org_id,
+         CASE WHEN s.request_id IS NULL THEN h.instrument_ref ELSE s.instrument_ref END AS instrument_ref,
+         (CASE WHEN s.request_id IS NULL THEN h.amount ELSE s.amount END)::text AS amount,
+         CASE WHEN s.request_id IS NULL THEN h.buyer_contact ELSE s.buyer_contact END AS buyer_contact,
+         CASE WHEN s.request_id IS NULL THEN h.status ELSE s.status END AS status,
+         s.version AS version,
+         CASE WHEN s.request_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
+         h.version AS open_version,
+         h.version_status AS open_status,
+         h.actions AS open_actions,
+         h.remark AS open_remark
+    FROM candidates k
+    LEFT JOIN requests s ON s.request_id = k.request_id
+    LEFT JOIN LATERAL (
+      SELECT h.request_id, h.version, h.base_version, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version_status, h.effective_from, h.effective_to, h.source, h.tx_hashes, h.proposed_by, h.proposed_by_org, h.proposed_at, h.actions, h.remark FROM requests_history h
+       WHERE h.request_id = k.request_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.request_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.request_id
+ LIMIT $1 OFFSET $2
+`
+
+type ListRequestsWithOpenParams struct {
+	Limit  int32 `json:"limit"`
+	Offset int32 `json:"offset"`
+}
+
+type ListRequestsWithOpenRow struct {
+	RequestID     string      `json:"request_id"`
+	OrgID         interface{} `json:"org_id"`
+	InstrumentRef interface{} `json:"instrument_ref"`
+	Amount        string      `json:"amount"`
+	BuyerContact  interface{} `json:"buyer_contact"`
+	Status        interface{} `json:"status"`
+	Version       pgtype.Int4 `json:"version"`
+	VersionStatus string      `json:"version_status"`
+	OpenVersion   int32       `json:"open_version"`
+	OpenStatus    string      `json:"open_status"`
+	OpenActions   []byte      `json:"open_actions"`
+	OpenRemark    pgtype.Text `json:"open_remark"`
+}
+
+// One page of Request objects, in effect or not: the values of the
+// version in effect where there is one, and of the pending row where there is
+// not — the draft, or the last version rejected on the object. One row per
+// object either way, carrying both version numbers, what the shown row is,
+// and the pending row's status, decision trail and remark.
+//
+// Repo.ListWithOpen builds on these pieces rather than sending this exact
+// statement, the same way Repo.List does.
+func (q *Queries) ListRequestsWithOpen(ctx context.Context, arg ListRequestsWithOpenParams) ([]ListRequestsWithOpenRow, error) {
+	rows, err := q.db.Query(ctx, listRequestsWithOpen, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRequestsWithOpenRow{}
+	for rows.Next() {
+		var i ListRequestsWithOpenRow
+		if err := rows.Scan(
+			&i.RequestID,
+			&i.OrgID,
+			&i.InstrumentRef,
+			&i.Amount,
+			&i.BuyerContact,
+			&i.Status,
+			&i.Version,
+			&i.VersionStatus,
+			&i.OpenVersion,
+			&i.OpenStatus,
+			&i.OpenActions,
+			&i.OpenRemark,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockInvoiceVersions = `-- name: LockInvoiceVersions :one
 SELECT version FROM invoices_history
  WHERE invoice_id = $1
@@ -4970,6 +6999,48 @@ SELECT version FROM reminders_history
 // the one that loses sees an open draft.
 func (q *Queries) LockReminderVersions(ctx context.Context, reminderID string) (int32, error) {
 	row := q.db.QueryRow(ctx, lockReminderVersions, reminderID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const lockRequestDocumentsVersions = `-- name: LockRequestDocumentsVersions :one
+SELECT version FROM requestdocumentss_history
+ WHERE request_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE
+`
+
+// Takes a row lock on the newest version of one RequestDocuments and returns
+// its number. ProposeVersion runs this before it allocates the next one, so
+// two proposals cannot read the same highest version and compute the same
+// successor. An object with no history yet locks nothing — there is no row
+// to lock — and there requestdocumentss_history_one_open is what serialises the writers:
+// the one that loses sees an open draft.
+func (q *Queries) LockRequestDocumentsVersions(ctx context.Context, requestID string) (int32, error) {
+	row := q.db.QueryRow(ctx, lockRequestDocumentsVersions, requestID)
+	var version int32
+	err := row.Scan(&version)
+	return version, err
+}
+
+const lockRequestVersions = `-- name: LockRequestVersions :one
+SELECT version FROM requests_history
+ WHERE request_id = $1
+ ORDER BY version DESC
+ LIMIT 1
+   FOR UPDATE
+`
+
+// Takes a row lock on the newest version of one Request and returns
+// its number. ProposeVersion runs this before it allocates the next one, so
+// two proposals cannot read the same highest version and compute the same
+// successor. An object with no history yet locks nothing — there is no row
+// to lock — and there requests_history_one_open is what serialises the writers:
+// the one that loses sees an open draft.
+func (q *Queries) LockRequestVersions(ctx context.Context, requestID string) (int32, error) {
+	row := q.db.QueryRow(ctx, lockRequestVersions, requestID)
 	var version int32
 	err := row.Scan(&version)
 	return version, err
@@ -5167,6 +7238,102 @@ func (q *Queries) ProbeReminderVersion(ctx context.Context, arg ProbeReminderVer
 	return i, err
 }
 
+const probeRequestDocumentsVersion = `-- name: ProbeRequestDocumentsVersion :one
+SELECT h.version_status, h.base_version, h.effective_from,
+       EXISTS (
+         SELECT 1 FROM jsonb_array_elements(h.actions) a
+          WHERE decode(a->>'tx_hash', 'base64') = $3::bytea
+       ) AS replay
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   FOR UPDATE
+`
+
+type ProbeRequestDocumentsVersionParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+	Column3   []byte `json:"column_3"`
+}
+
+type ProbeRequestDocumentsVersionRow struct {
+	VersionStatus string      `json:"version_status"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	Replay        bool        `json:"replay"`
+}
+
+// What this organisation holds for one version of a RequestDocuments,
+// under a row lock: where the version stands, what it was based on, when it
+// took effect, and whether the transaction now being recorded is already in
+// its trail.
+//
+// That last column is what makes ApplyStep safe to call twice. A chain event
+// can arrive again — a replayed stream, a retried handler — and the second
+// call has to do nothing rather than append a second decision. The trail is
+// where the hashes are, so the trail is what is asked.
+//
+// No row at all means this organisation has never seen the version: another
+// organisation proposed it, and AdoptRequestDocumentsDraft is what writes it.
+func (q *Queries) ProbeRequestDocumentsVersion(ctx context.Context, arg ProbeRequestDocumentsVersionParams) (ProbeRequestDocumentsVersionRow, error) {
+	row := q.db.QueryRow(ctx, probeRequestDocumentsVersion, arg.RequestID, arg.Version, arg.Column3)
+	var i ProbeRequestDocumentsVersionRow
+	err := row.Scan(
+		&i.VersionStatus,
+		&i.BaseVersion,
+		&i.EffectiveFrom,
+		&i.Replay,
+	)
+	return i, err
+}
+
+const probeRequestVersion = `-- name: ProbeRequestVersion :one
+SELECT h.version_status, h.base_version, h.effective_from,
+       EXISTS (
+         SELECT 1 FROM jsonb_array_elements(h.actions) a
+          WHERE decode(a->>'tx_hash', 'base64') = $3::bytea
+       ) AS replay
+  FROM requests_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   FOR UPDATE
+`
+
+type ProbeRequestVersionParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+	Column3   []byte `json:"column_3"`
+}
+
+type ProbeRequestVersionRow struct {
+	VersionStatus string      `json:"version_status"`
+	BaseVersion   pgtype.Int4 `json:"base_version"`
+	EffectiveFrom pgtype.Date `json:"effective_from"`
+	Replay        bool        `json:"replay"`
+}
+
+// What this organisation holds for one version of a Request,
+// under a row lock: where the version stands, what it was based on, when it
+// took effect, and whether the transaction now being recorded is already in
+// its trail.
+//
+// That last column is what makes ApplyStep safe to call twice. A chain event
+// can arrive again — a replayed stream, a retried handler — and the second
+// call has to do nothing rather than append a second decision. The trail is
+// where the hashes are, so the trail is what is asked.
+//
+// No row at all means this organisation has never seen the version: another
+// organisation proposed it, and AdoptRequestDraft is what writes it.
+func (q *Queries) ProbeRequestVersion(ctx context.Context, arg ProbeRequestVersionParams) (ProbeRequestVersionRow, error) {
+	row := q.db.QueryRow(ctx, probeRequestVersion, arg.RequestID, arg.Version, arg.Column3)
+	var i ProbeRequestVersionRow
+	err := row.Scan(
+		&i.VersionStatus,
+		&i.BaseVersion,
+		&i.EffectiveFrom,
+		&i.Replay,
+	)
+	return i, err
+}
+
 const promoteInvoiceVersion = `-- name: PromoteInvoiceVersion :one
 UPDATE invoices_history
    SET version_status = 'EFFECTIVE',
@@ -5295,6 +7462,70 @@ func (q *Queries) PromoteReminderVersion(ctx context.Context, arg PromoteReminde
 	return effective_from, err
 }
 
+const promoteRequestDocumentsVersion = `-- name: PromoteRequestDocumentsVersion :one
+UPDATE requestdocumentss_history
+   SET version_status = 'EFFECTIVE',
+       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+RETURNING effective_from
+`
+
+type PromoteRequestDocumentsVersionParams struct {
+	RequestID string      `json:"request_id"`
+	Version   int32       `json:"version"`
+	Column3   pgtype.Date `json:"column_3"`
+}
+
+// Takes a draft into effect, and returns the date it takes effect from: the
+// date the step named, else the date the proposal asked for, else today. The
+// applier's own date wins so that replaying a chain writes the dates the
+// events carry rather than the day the replay happens to run on, which is
+// what lets two organisations that have seen the same events hold the same
+// periods.
+//
+// Returning the date is what the next statement needs: the version this one
+// replaces is closed exactly where this one opens.
+func (q *Queries) PromoteRequestDocumentsVersion(ctx context.Context, arg PromoteRequestDocumentsVersionParams) (pgtype.Date, error) {
+	row := q.db.QueryRow(ctx, promoteRequestDocumentsVersion, arg.RequestID, arg.Version, arg.Column3)
+	var effective_from pgtype.Date
+	err := row.Scan(&effective_from)
+	return effective_from, err
+}
+
+const promoteRequestVersion = `-- name: PromoteRequestVersion :one
+UPDATE requests_history
+   SET version_status = 'EFFECTIVE',
+       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+RETURNING effective_from
+`
+
+type PromoteRequestVersionParams struct {
+	RequestID string      `json:"request_id"`
+	Version   int32       `json:"version"`
+	Column3   pgtype.Date `json:"column_3"`
+}
+
+// Takes a draft into effect, and returns the date it takes effect from: the
+// date the step named, else the date the proposal asked for, else today. The
+// applier's own date wins so that replaying a chain writes the dates the
+// events carry rather than the day the replay happens to run on, which is
+// what lets two organisations that have seen the same events hold the same
+// periods.
+//
+// Returning the date is what the next statement needs: the version this one
+// replaces is closed exactly where this one opens.
+func (q *Queries) PromoteRequestVersion(ctx context.Context, arg PromoteRequestVersionParams) (pgtype.Date, error) {
+	row := q.db.QueryRow(ctx, promoteRequestVersion, arg.RequestID, arg.Version, arg.Column3)
+	var effective_from pgtype.Date
+	err := row.Scan(&effective_from)
+	return effective_from, err
+}
+
 const rejectInvoiceVersion = `-- name: RejectInvoiceVersion :execrows
 UPDATE invoices_history
    SET version_status = 'REJECTED'
@@ -5393,6 +7624,58 @@ type RejectReminderVersionParams struct {
 // number.
 func (q *Queries) RejectReminderVersion(ctx context.Context, arg RejectReminderVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, rejectReminderVersion, arg.ReminderID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const rejectRequestDocumentsVersion = `-- name: RejectRequestDocumentsVersion :execrows
+UPDATE requestdocumentss_history
+   SET version_status = 'REJECTED'
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type RejectRequestDocumentsVersionParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// Ends a draft's workflow without it taking effect. The current row is not
+// touched: nothing about the object in effect changes, because this version
+// never was in effect. The version is kept — a change that was proposed and
+// refused is part of the record — and the next proposal gets the next
+// number.
+func (q *Queries) RejectRequestDocumentsVersion(ctx context.Context, arg RejectRequestDocumentsVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rejectRequestDocumentsVersion, arg.RequestID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const rejectRequestVersion = `-- name: RejectRequestVersion :execrows
+UPDATE requests_history
+   SET version_status = 'REJECTED'
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type RejectRequestVersionParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// Ends a draft's workflow without it taking effect. The current row is not
+// touched: nothing about the object in effect changes, because this version
+// never was in effect. The version is kept — a change that was proposed and
+// refused is part of the record — and the next proposal gets the next
+// number.
+func (q *Queries) RejectRequestVersion(ctx context.Context, arg RejectRequestVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rejectRequestVersion, arg.RequestID, arg.Version)
 	if err != nil {
 		return 0, err
 	}
@@ -5873,6 +8156,231 @@ func (q *Queries) StepReminderEffective(ctx context.Context, arg StepReminderEff
 	return result.RowsAffected(), nil
 }
 
+const stepRequestDocumentsDraft = `-- name: StepRequestDocumentsDraft :execrows
+UPDATE requestdocumentss_history
+   SET state = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type StepRequestDocumentsDraftParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+	State     string `json:"state"`
+	Column4   []byte `json:"column_4"`
+	Column5   []byte `json:"column_5"`
+}
+
+// Records a step on a draft that carries no new values: the application's
+// own status, the decision, and the transaction it was made in.
+func (q *Queries) StepRequestDocumentsDraft(ctx context.Context, arg StepRequestDocumentsDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stepRequestDocumentsDraft,
+		arg.RequestID,
+		arg.Version,
+		arg.State,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stepRequestDocumentsDraftData = `-- name: StepRequestDocumentsDraftData :execrows
+UPDATE requestdocumentss_history
+   SET state = $3,
+       document_refs = $4,
+       submitted_by = $5,
+       actions = actions || $6::jsonb,
+       tx_hashes = CASE WHEN $7::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $7::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type StepRequestDocumentsDraftDataParams struct {
+	RequestID    string   `json:"request_id"`
+	Version      int32    `json:"version"`
+	State        string   `json:"state"`
+	DocumentRefs []string `json:"document_refs"`
+	SubmittedBy  string   `json:"submitted_by"`
+	Column6      []byte   `json:"column_6"`
+	Column7      []byte   `json:"column_7"`
+}
+
+// The same, for a step that carries shared values as well. A draft is the
+// one place they can change: once a version has taken effect its data is
+// what took effect, and requestdocumentss_history_guard refuses to edit it.
+func (q *Queries) StepRequestDocumentsDraftData(ctx context.Context, arg StepRequestDocumentsDraftDataParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stepRequestDocumentsDraftData,
+		arg.RequestID,
+		arg.Version,
+		arg.State,
+		arg.DocumentRefs,
+		arg.SubmittedBy,
+		arg.Column6,
+		arg.Column7,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stepRequestDocumentsEffective = `-- name: StepRequestDocumentsEffective :execrows
+UPDATE requestdocumentss_history
+   SET state = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'EFFECTIVE'
+`
+
+type StepRequestDocumentsEffectiveParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+	State     string `json:"state"`
+	Column4   []byte `json:"column_4"`
+	Column5   []byte `json:"column_5"`
+}
+
+// Records a step on the version in effect. Only the application's own
+// status and the trail may change here: what the object is doing moves on
+// without the object's data changing, and changing the data means proposing
+// a new version.
+func (q *Queries) StepRequestDocumentsEffective(ctx context.Context, arg StepRequestDocumentsEffectiveParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stepRequestDocumentsEffective,
+		arg.RequestID,
+		arg.Version,
+		arg.State,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stepRequestDraft = `-- name: StepRequestDraft :execrows
+UPDATE requests_history
+   SET status = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type StepRequestDraftParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+	Status    string `json:"status"`
+	Column4   []byte `json:"column_4"`
+	Column5   []byte `json:"column_5"`
+}
+
+// Records a step on a draft that carries no new values: the application's
+// own status, the decision, and the transaction it was made in.
+func (q *Queries) StepRequestDraft(ctx context.Context, arg StepRequestDraftParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stepRequestDraft,
+		arg.RequestID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stepRequestDraftData = `-- name: StepRequestDraftData :execrows
+UPDATE requests_history
+   SET status = $3,
+       org_id = $4,
+       instrument_ref = $5,
+       amount = $6::text::numeric(78,0),
+       actions = actions || $7::jsonb,
+       tx_hashes = CASE WHEN $8::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $8::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type StepRequestDraftDataParams struct {
+	RequestID     string `json:"request_id"`
+	Version       int32  `json:"version"`
+	Status        string `json:"status"`
+	OrgID         string `json:"org_id"`
+	InstrumentRef string `json:"instrument_ref"`
+	Column6       string `json:"column_6"`
+	Column7       []byte `json:"column_7"`
+	Column8       []byte `json:"column_8"`
+}
+
+// The same, for a step that carries shared values as well. A draft is the
+// one place they can change: once a version has taken effect its data is
+// what took effect, and requests_history_guard refuses to edit it.
+func (q *Queries) StepRequestDraftData(ctx context.Context, arg StepRequestDraftDataParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stepRequestDraftData,
+		arg.RequestID,
+		arg.Version,
+		arg.Status,
+		arg.OrgID,
+		arg.InstrumentRef,
+		arg.Column6,
+		arg.Column7,
+		arg.Column8,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const stepRequestEffective = `-- name: StepRequestEffective :execrows
+UPDATE requests_history
+   SET status = $3,
+       actions = actions || $4::jsonb,
+       tx_hashes = CASE WHEN $5::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $5::bytea END
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'EFFECTIVE'
+`
+
+type StepRequestEffectiveParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+	Status    string `json:"status"`
+	Column4   []byte `json:"column_4"`
+	Column5   []byte `json:"column_5"`
+}
+
+// Records a step on the version in effect. Only the application's own
+// status and the trail may change here: what the object is doing moves on
+// without the object's data changing, and changing the data means proposing
+// a new version.
+func (q *Queries) StepRequestEffective(ctx context.Context, arg StepRequestEffectiveParams) (int64, error) {
+	result, err := q.db.Exec(ctx, stepRequestEffective,
+		arg.RequestID,
+		arg.Version,
+		arg.Status,
+		arg.Column4,
+		arg.Column5,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const supersedeInvoiceVersion = `-- name: SupersedeInvoiceVersion :execrows
 UPDATE invoices_history
    SET version_status = 'SUPERSEDED', effective_to = $3
@@ -5971,6 +8479,58 @@ type SupersedeReminderVersionParams struct {
 // version of an object, which replaces nothing.
 func (q *Queries) SupersedeReminderVersion(ctx context.Context, arg SupersedeReminderVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeReminderVersion, arg.ReminderID, arg.Version, arg.EffectiveTo)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const supersedeRequestDocumentsVersion = `-- name: SupersedeRequestDocumentsVersion :execrows
+UPDATE requestdocumentss_history
+   SET version_status = 'SUPERSEDED', effective_to = $3
+ WHERE request_id = $1
+   AND version_status = 'EFFECTIVE'
+   AND version <> $2
+`
+
+type SupersedeRequestDocumentsVersionParams struct {
+	RequestID   string      `json:"request_id"`
+	Version     int32       `json:"version"`
+	EffectiveTo pgtype.Date `json:"effective_to"`
+}
+
+// Retires the version that was in effect, closing its period where the new
+// one opens. The periods are half-open, so a date is covered by exactly one
+// version and AsOf has exactly one answer. Affects no rows for the first
+// version of an object, which replaces nothing.
+func (q *Queries) SupersedeRequestDocumentsVersion(ctx context.Context, arg SupersedeRequestDocumentsVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, supersedeRequestDocumentsVersion, arg.RequestID, arg.Version, arg.EffectiveTo)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const supersedeRequestVersion = `-- name: SupersedeRequestVersion :execrows
+UPDATE requests_history
+   SET version_status = 'SUPERSEDED', effective_to = $3
+ WHERE request_id = $1
+   AND version_status = 'EFFECTIVE'
+   AND version <> $2
+`
+
+type SupersedeRequestVersionParams struct {
+	RequestID   string      `json:"request_id"`
+	Version     int32       `json:"version"`
+	EffectiveTo pgtype.Date `json:"effective_to"`
+}
+
+// Retires the version that was in effect, closing its period where the new
+// one opens. The periods are half-open, so a date is covered by exactly one
+// version and AsOf has exactly one answer. Affects no rows for the first
+// version of an object, which replaces nothing.
+func (q *Queries) SupersedeRequestVersion(ctx context.Context, arg SupersedeRequestVersionParams) (int64, error) {
+	result, err := q.db.Exec(ctx, supersedeRequestVersion, arg.RequestID, arg.Version, arg.EffectiveTo)
 	if err != nil {
 		return 0, err
 	}
@@ -6115,6 +8675,33 @@ type UpdateMandateDraftPiiParams struct {
 // DRAFT, which is what tells the caller to propose a new version instead.
 func (q *Queries) UpdateMandateDraftPii(ctx context.Context, arg UpdateMandateDraftPiiParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updateMandateDraftPii, arg.MandateID, arg.Version, arg.Holder)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateRequestDraftPii = `-- name: UpdateRequestDraftPii :execrows
+UPDATE requests_history
+   SET buyer_contact = $3
+ WHERE request_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+`
+
+type UpdateRequestDraftPiiParams struct {
+	RequestID    string      `json:"request_id"`
+	Version      int32       `json:"version"`
+	BuyerContact pgtype.Text `json:"buyer_contact"`
+}
+
+// Changes the private values of an open draft, and only of an open draft.
+// The private tier is local to this organisation: it is on no chain event
+// and no other organisation holds it, so correcting it is not a change
+// anyone else has to agree to. Affects no rows when the version is not a
+// DRAFT, which is what tells the caller to propose a new version instead.
+func (q *Queries) UpdateRequestDraftPii(ctx context.Context, arg UpdateRequestDraftPiiParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateRequestDraftPii, arg.RequestID, arg.Version, arg.BuyerContact)
 	if err != nil {
 		return 0, err
 	}
@@ -6367,6 +8954,82 @@ type UpsertReminderCurrentParams struct {
 // cannot drift from the history it is derived from.
 func (q *Queries) UpsertReminderCurrent(ctx context.Context, arg UpsertReminderCurrentParams) (int64, error) {
 	result, err := q.db.Exec(ctx, upsertReminderCurrent, arg.ReminderID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const upsertRequestCurrent = `-- name: UpsertRequestCurrent :execrows
+INSERT INTO requests (
+  request_id, org_id, instrument_ref, amount, buyer_contact, status, version
+)
+SELECT h.request_id, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status, h.version
+  FROM requests_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   AND h.version_status = 'EFFECTIVE'
+    ON CONFLICT (request_id) DO UPDATE SET
+       org_id = EXCLUDED.org_id,
+       instrument_ref = EXCLUDED.instrument_ref,
+       amount = EXCLUDED.amount,
+       buyer_contact = EXCLUDED.buyer_contact,
+       status = EXCLUDED.status,
+       version = EXCLUDED.version
+`
+
+type UpsertRequestCurrentParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// Writes the current row from the version in effect — every column of
+// both tiers and the version number, copied from the history row inside the
+// database. The conflict target is the primary key, so the first version of
+// an object inserts and every later one updates.
+//
+// This is the only write to requests sdm generates. It affects no rows
+// unless the version it names is EFFECTIVE, and requests_check_version refuses
+// any row that does not hold that version's own values, so the current table
+// cannot drift from the history it is derived from.
+func (q *Queries) UpsertRequestCurrent(ctx context.Context, arg UpsertRequestCurrentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertRequestCurrent, arg.RequestID, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const upsertRequestDocumentsCurrent = `-- name: UpsertRequestDocumentsCurrent :execrows
+INSERT INTO requestdocumentss (
+  request_id, document_refs, submitted_by, state, version
+)
+SELECT h.request_id, h.document_refs, h.submitted_by, h.state, h.version
+  FROM requestdocumentss_history h
+ WHERE h.request_id = $1 AND h.version = $2
+   AND h.version_status = 'EFFECTIVE'
+    ON CONFLICT (request_id) DO UPDATE SET
+       document_refs = EXCLUDED.document_refs,
+       submitted_by = EXCLUDED.submitted_by,
+       state = EXCLUDED.state,
+       version = EXCLUDED.version
+`
+
+type UpsertRequestDocumentsCurrentParams struct {
+	RequestID string `json:"request_id"`
+	Version   int32  `json:"version"`
+}
+
+// Writes the current row from the version in effect — every column of
+// both tiers and the version number, copied from the history row inside the
+// database. The conflict target is the primary key, so the first version of
+// an object inserts and every later one updates.
+//
+// This is the only write to requestdocumentss sdm generates. It affects no rows
+// unless the version it names is EFFECTIVE, and requestdocumentss_check_version refuses
+// any row that does not hold that version's own values, so the current table
+// cannot drift from the history it is derived from.
+func (q *Queries) UpsertRequestDocumentsCurrent(ctx context.Context, arg UpsertRequestDocumentsCurrentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertRequestDocumentsCurrent, arg.RequestID, arg.Version)
 	if err != nil {
 		return 0, err
 	}
