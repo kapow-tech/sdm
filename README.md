@@ -318,18 +318,18 @@ decision about the project, not a tuning knob.
 | `NOT NULL`, `CHECK`, `UNIQUE`, foreign keys | not possible | ordinary column and table constraints |
 | History | one row per field change | one row per version, holding the full typed snapshot |
 | Versions | `MAX(version) + 1` in a trigger, per `(key, field_name)` | allocated under a row lock, per object |
-| Writes | `SaveAll` — the values go in | `Propose` → the chain approves → `Apply` — a change is proposed, decided on, then put into effect |
-| Approvals | not a concept | on chain; `RecordFromChain` records each step into every organisation's own history |
+| Writes | `SaveAll` — the values go in | `ProposeVersion` writes a draft, and `ApplyStep` records what the workflow does to it |
+| Workflows | not a concept | the application's own, through `(sdm.app_status)`; a step that writes a value marked `(sdm.effective)` is what puts a version into effect |
 
 Measured in a consumer with 20k invoices (240k chain rows):
 
 | | `chain` | `typed-versioned` |
 |---|---|---|
-| list page, sorted or filtered on a shared field | 2–7 s | ~1–4 ms |
-| the same page including the work in progress (`ListWithOpen`) | — | ~2 ms filtered, ~13 ms for a first page sorted |
-| lookup by an indexed field | 4–5 s | ~1 ms |
+| list page, sorted or filtered on a shared field | 2–7 s | ~1–2 ms |
+| the same page including the work in progress (`ListWithOpen`) | — | ~1 ms filtered, ~9 ms for a first page sorted |
+| lookup by an indexed field | 4–5 s | ~0.5 ms |
 | storage for the shared data | 104 MB | 7.6 MB |
-| statements per write | ~30 | 4, or 5 for an apply |
+| statements per write | ~30 | 4 for a step, 8 for the one that ends a workflow |
 
 `chain` is the default and is untouched: a project that does not set the key
 gets exactly what it got before. The two are mutually exclusive, and
@@ -369,27 +369,27 @@ by two message options that are independent of each other.
 organisation. There is no shared tier for the pii tier to be separate from, so
 every field lands on the one current table and `tx_hash` is never written.
 
-**`option (sdm.versioned) = false`** says the entity has no proposal
+**`option (sdm.versioned) = false`** says the entity has no version
 lifecycle: no `<name>s_history`, no `version` column, no triggers, and writes
-that go straight into the current table(s). It defaults to true, so an entity
+that go straight into the current table. It defaults to true, so an entity
 that says nothing is versioned.
 
-All four combinations exist:
+All four combinations exist, and the table count does not depend on the tiers:
 
 | | versioned (default) | `(sdm.versioned) = false` |
 |---|---|---|
-| has `(sdm.pii)` fields | `<name>s`, `<name>s_private`, `<name>s_history` | `<name>s`, `<name>s_private` |
+| has `(sdm.pii)` fields | `<name>s`, `<name>s_history` | `<name>s` |
 | shared fields only | `<name>s`, `<name>s_history` | `<name>s` |
 | `(sdm.local) = true` | `<name>s`, `<name>s_history` | `<name>s` |
 
 Every versioned entity gets a history table and the same two triggers, so a
 migration has the same shape whichever kind it is for. An unversioned entity's
-current tables are the versioned ones minus the `version` column, with every
-column annotation — the types, the `CHECK`s, the `NOT NULL`s, the `UNIQUE`s,
-the foreign keys and the indexes — exactly as a versioned entity's current
-table carries them. `tx_hash` and `remark` stay: a plain table may still be
-written from a chain transaction, and the note that came with it belongs next
-to the row.
+current table is the versioned one with `tx_hash` and `remark` in place of the
+`version` column, with every column annotation — the types, the `CHECK`s, the
+`NOT NULL`s, the `UNIQUE`s, the foreign keys and the indexes — exactly as a
+versioned entity's current table carries them. Those two columns stay because a
+plain table may still be written from a chain transaction and has no history row
+to keep the fact on.
 
 `(sdm.references)` crosses the boundary in both directions. The foreign key is
 always on the current table, pointing at the referenced entity's current
@@ -432,7 +432,10 @@ stages belong, since what they mean is the application's business.
 |---|---|
 | `(sdm.sql_type) = "numeric(78,0)"` | Overrides the derived column type, verbatim. The value is still written and read as the proto type, cast through it, so a `string` field stored as `numeric(78,0)` or `char(3)` stays a `string` in Go. |
 | `(sdm.check) = "amount >= 0"` | A `CHECK` constraint on the column, emitted verbatim after its definition, so it may name only this column. |
-| `(sdm.field_group) = "money"` | Recorded in `sdm.migrations.state.json` and otherwise unused today. It exists so that moving from one open proposal per object to one per field group is a plain migration rather than a re-derivation. |
+| `(sdm.field_group) = "money"` | Recorded in `sdm.migrations.state.json` and otherwise unused today. It exists so that moving from one open draft per object to one per field group is a plain migration rather than a re-derivation. |
+| `(sdm.app_status) = true` | Marks the enum field holding **the application's own status**. At most one per entity, it must be an enum, it cannot be repeated, optional or `(sdm.pii)`, and the entity must be versioned. sdm does not define its values or enforce an order between them: it reads the two markers below and nothing else. |
+| `(sdm.effective) = true` | An **enum value** option: writing this value finishes a version's workflow, and the version takes effect. |
+| `(sdm.rejected) = true` | An enum value option: writing this value ends the workflow without the version taking effect. A value may carry one marker or neither; both, or either on an enum no `(sdm.app_status)` field uses, fails generation. |
 | `option (sdm.local) = true` | A message option, not a field one: the entity is local (see above). It says nothing about versioning. |
 | `option (sdm.versioned) = false` | A message option: the entity has no history table and no lifecycle (see above). Defaults to true. |
 
@@ -448,36 +451,40 @@ promises not to be. `(sdm.query_index)` on a column that already carries
 
 The history table carries none of the constraints: it holds many versions of
 one object, so a `UNIQUE` on it would refuse the second version that keeps a
-value, and a proposal naming something that does not exist has to be storable
-so that it can be rejected. Only `NOT NULL`, the column types and the
+value, and a version naming something that does not exist has to be storable
+so that it can be refused. Only `NOT NULL`, the column types and the
 `(sdm.check)` expressions are on both.
 
 That has a consequence worth planning for: a clash on a `UNIQUE` column or a
 foreign key is not detected when a version is proposed, or at any point during
-its approval, but when it is **applied** — after the whole chain has agreed to
-it. Two organisations can each have an open proposal taking the same unique
-value, and the second apply is the one that fails. sdm does not pre-check it;
-see the limitations at the end for why an advisory check cannot be made
-authoritative.
+its workflow, but at the step that **puts it into effect** — after whatever had
+to agree to it has. Two organisations can each have a draft taking the same
+unique value, and the second one to finish is the one that fails. sdm does not
+pre-check it; see the limitations at the end for why an advisory check cannot
+be made authoritative.
 
 ### Table shapes
 
-**`<name>s`** — one row per object, holding the version in effect:
+Two tables per versioned entity. There is no table for the `(sdm.pii)` tier:
+those are columns of these two, and what makes them private is that only the
+organisation holding them has values there.
+
+**`<name>s`** — one denormalized row per object, holding the version in effect:
 
 ```
 <pk>              the primary-key field, typed
-<shared fields>   the typed fields of this tier
+<shared fields>   the typed fields, declared nullability kept
+<pii fields>      the same, but always nullable — see below
 version   int     NOT NULL — which history version this row holds
-tx_hash   bytea   the transaction that produced it; NULL for a local entity
-                  and for a change not made on chain
-remark    text    the remark of the version in effect
 ```
 
-**`<name>s_private`** — the same row's pii tier, with `version` and nothing
-else added. It keeps each field's declared `NOT NULL`: the table is only
-written where the private values exist. It has **no** foreign key to the
-shared table, deliberately: it is written before the chain confirms the shared
-row, and has to survive a rebuild of it.
+No `tx_hash` and no `remark`. The version number names the history row, and
+that row holds the transactions the version went through and whatever note
+travelled with it; copying either here would be two places to disagree.
+
+An unversioned entity's table is this with `tx_hash bytea` and `remark text`
+in place of `version`: it has no history row to name, so what it knows about
+where it came from has to be on the row.
 
 **`<name>s_history`** — one row per version, kept forever:
 
@@ -486,8 +493,9 @@ row, and has to survive a rebuild of it.
 base_version      int         the version this one was proposed against;
                               NULL for the first
 <shared fields>               the typed snapshot, declared nullability kept
-<pii fields>                  the same, but always nullable — see below
-status            text        NOT NULL, CHECK over the six statuses below
+<pii fields>                  the same, but always nullable
+version_status    text        NOT NULL DEFAULT 'DRAFT',
+                              CHECK over the four statuses below
 effective_from    date        when this version took effect
 effective_to      date        when it stopped; NULL while it still is
 source            text        CHECK ('USER', 'CHAIN')
@@ -496,141 +504,181 @@ tx_hashes         bytea[]     NOT NULL DEFAULT '{}' — every chain transaction
 proposed_by       text
 proposed_by_org   text
 proposed_at       timestamptz
-actions           jsonb       NOT NULL DEFAULT '[]' — the decision trail
+actions           jsonb       NOT NULL DEFAULT '[]' — the decision trail,
+                              append-only
 remark            text
 ```
 
-Every pii column is nullable here whatever the proto field says, and that is
-the one asymmetry in the layout worth knowing about. Approvals happen on chain
-and **every** organisation records every step, but only the one that proposed a
-version holds its private values. `NULL` is how the others record not holding
-them — the alternative is storing `''` and `0`, which is the thing this layout
-exists to stop. `<name>s_private` keeps its `NOT NULL` because applying a
-version whose private columns are all `NULL` writes no private row at all.
+The lifecycle column is `version_status`, not `status`. That is deliberate:
+`status` is the name an application reaches for first, and it belongs to the
+application — the entity's `(sdm.app_status)` field can simply be called
+`status`, and sdm will not be in the way.
+
+Every pii column is nullable on **both** tables whatever the proto field says,
+and that is the one asymmetry in the layout worth knowing about. Workflows run
+on chain and **every** organisation records every step, but only the one that
+proposed a version holds its private values. `NULL` is how the others record
+not holding them — the alternative is storing `''` and `0`, which is the thing
+this layout exists to stop.
 
 `tx_hashes` is a trail rather than a single hash because a version goes through
-several transactions: proposed, then approved by each organisation that has to.
-The history guard allows appending to it and nothing else — not a rewrite, not
-a reorder, not a truncation — so how a version was approved cannot be edited
-after the fact. The current row's `tx_hash` is the last entry of the version in
-effect, the transaction that finished it. An `sdm.Action` may carry its own
-`TxHash`, which is what says which step each entry belongs to.
+several transactions, one per step. The history guard allows appending to it
+and nothing else — not a rewrite, not a reorder, not a truncation — so how a
+version was decided cannot be edited after the fact. The same holds for
+`actions`. An `sdm.Action` carries its own `TxHash`, which is what says which
+step each entry belongs to, and what makes `ApplyStep` idempotent.
 
-Plus four kinds of index on the history table:
+Plus three kinds of index on the history table:
 
 | Index | What it is for |
 |---|---|
-| `<name>s_history_one_open` | A partial unique index on the primary key where the status is one of the open ones. This is what allows **one open proposal per object**. |
+| `<name>s_history_one_open` | A unique index on the primary key where `version_status = 'DRAFT'`. This is what allows **one open draft per object**, and it is what every read of the draft looks it up by — so joining the draft on needs no ordering and no choosing. |
 | `<name>s_history_effective_idx` | `(<pk>, effective_from DESC)` where the status is `EFFECTIVE` or `SUPERSEDED` — the as-of read. |
-| `<name>s_history_pending_idx` | `(<pk>, (status = 'REJECTED'), version DESC)` where the status is one a proposal can be waiting in. Its column list is the order `ListWithOpen` picks a proposal in, so the pick is a scan of this index rather than a sort. |
-| `<name>s_history_<col>_idx` | One per filterable column, on the same partial set. This is the history side of a `ListWithOpen` filter: the same narrowing the current table's own index answers, over the objects that have no current row. |
+| `<name>s_history_<col>_idx` | One per filterable column, partial on `DRAFT`. This is the draft side of a `ListWithOpen` filter: the same narrowing the current table's own index answers, over the objects that have no current row. |
 
-The last two are partial on `DRAFT`, `IN_APPROVAL`, `APPROVED` and `REJECTED`
-— the statuses a proposal can be waiting in — so a with-open read never looks
-at an `EFFECTIVE` or `SUPERSEDED` row, and those are all but a handful of the
-table.
+The partial indexes keep a with-open read off every version whose workflow is
+over, and those are all but a handful of the table.
 
 The one-open index is named after neither its columns nor its predicate, so
 widening it to `(<pk>, field_group)` later is a plain `CREATE`/`DROP INDEX`
 rather than a rename every caller has to learn about.
 
-### Who owns which status
+### Three statuses, and sdm owns one
+
+The thing to get right about this layout is that three different things are
+going on, and only one of them is sdm's.
+
+| | What it is | Where it lives |
+|---|---|---|
+| **The version's lifecycle** | Whether this version of the object is being worked out, in force, retired or refused | `version_status` — sdm's, and the only one it owns |
+| **The application's status** | What the object is doing, as the application understands it: `CREATED`, `SELLER_APPROVED`, `Redeemable` | An ordinary enum column on the entity, marked `(sdm.app_status)` |
+| **The transaction's state** | Whether the transaction carrying a change is queued, sent, confirmed or failed | The application's outbox. **sdm has no column for it and makes no assumption about it** |
+
+Keeping them apart is what the redesign was for. When they were one column it
+was impossible to say when a version was proposed as against when its chain
+event came back, and there was nowhere safe to put the application's own
+status: writing it before the chain confirmed the change left nothing to undo
+if the transaction failed.
+
+#### The version's lifecycle
 
 ```
-                  ┌─ here ─┐ ┌───── on chain ──────┐  ┌─ the database's ─┐
-   Propose ───────► DRAFT ───► IN_APPROVAL ──► APPROVED ───► EFFECTIVE
-                       │            │             │              │
-      DiscardDraft ◄───┘            └──► REJECTED │              ▼
-                                                            SUPERSEDED
-                     ╰─ RecordFromChain records each step ─╯
+   ProposeVersion ───► DRAFT ───► EFFECTIVE ───► SUPERSEDED
+                         │            ▲
+      DiscardDraft ◄─────┤            │ a newer version takes effect
+                         └──────► REJECTED
 ```
 
-`DRAFT` is the only status an organisation holds alone. Every step after it
-happens on chain — including an organisation's own maker/checker — and every
-organisation's gateway applier records each event into its own history table
-with `RecordFromChain`. So the history tables of all of them agree about what
-version a change is and how it was approved, and a version that was never
-submitted never leaves the organisation that wrote it.
-
-The application sets `DRAFT`, `IN_APPROVAL`, `APPROVED` and `REJECTED`. The
-database does not check the transitions between them — which ones are legal,
-who may make them, how many approvals a change needs, whether maker may be
-checker — it only keeps the set of values closed. All of that is the
-application's, and deliberately so.
-
-`EFFECTIVE` and `SUPERSEDED` are the database's. Writing a current row with
-`version = N` is what asks for `N` to take effect, and the trigger on the
-current table(s) then:
-
-1. requires history row `(id, N)` to exist and be `APPROVED`, or raises;
-2. requires the object's current version to equal `N.base_version` — or no
-   current row and `base_version IS NULL` — or raises, because a proposal
-   written against a version that has since been replaced would otherwise
-   discard whatever happened in between;
-3. sets `N` to `EFFECTIVE`, from the date the applier named with
-   `sdm.WithEffectiveDate(d)`, else `N.effective_from` if it has one, else
-   today;
-4. sets the version that was `EFFECTIVE` to `SUPERSEDED`, with `effective_to`
-   where `N` starts — so the periods abut, are half-open `[from, to)`, and a
-   date is covered by exactly one version. The periods are dates, so two
-   versions applied on the same day leave the earlier one with an empty period
-   and `AsOf` on that day answers with the later: within a day, the version in
-   effect is the last one applied. `History` still has every one of them;
-5. requires the current row's `remark` to equal history row `N`'s, and its
-   `tx_hash` to be the last entry of `N.tx_hashes`. `Apply` copies both from it
-   inside the database, so a row that disagrees was written by something else.
-
-Steps 2 to 4 happen exactly once per version even for an entity with two
-current tables: whichever is written first does the promotion, and the second
-takes a shortcut past them.
-
-That shortcut is not a way past the checks. A write naming a version that is
-already `EFFECTIVE` has to carry that version's values — the columns of the
-table being written, compared against the history snapshot — or it raises
-`SD005`. So the second table of an apply passes, and re-applying a version
-already in effect passes and changes nothing, while an `UPDATE` that edits a
-current row in place is refused: the row and the version it names would stop
-agreeing, and the whole point of the layout is that they never do. There is no
-statement, by any route, that leaves a current row holding something other
-than the version it says it holds.
-
-The application cannot set the two statuses the database owns by any route. A
-trigger on the history table rejects them on insert, and on update unless the
-promotion above is what is doing it. The same trigger freezes a version's
-snapshot once it leaves `DRAFT`, and keeps `tx_hashes` append-only: a draft is
-editable, and what is under review is what everyone approved or rejected.
-
-Recording that a version is `APPROVED` and putting it into effect are separate
-decisions. `RecordFromChain` records; `Apply` is what makes the version the one
-in effect. Pass `sdm.ApplyIfApproved()` to do both in the transaction that
-recorded the step, or use `RecordFromChainTx` and `ApplyTx` to drive your own.
-
-#### Applying twice
-
-`Apply` can be called again for a version it has already put into effect, which
-is what makes replaying a chain — or rebuilding a database from one — a
-straight loop rather than a loop with a "have I done this already" query in it.
-It reads the version's status under a row lock first and then:
-
-| The version is | `Apply` |
+| Status | Meaning |
 |---|---|
-| `APPROVED` | puts it into effect, as ever |
-| `EFFECTIVE` | writes the current row(s) again, from the recorded snapshot. Nothing changes where the row is already there; where a current table was truncated, this is what puts the object back |
-| `SUPERSEDED` | does nothing and reports no error. It is not the version in effect, and nothing may hand the object back to a version it has moved past |
-| anything else | `sdm.ErrNotApproved`, naming the status |
-| not there | `sdm.ErrNoSuchVersion` |
+| `DRAFT` | The version is going through its workflow. It is not in force, its data may still change, and **at most one version per object may be a draft** — `<name>s_history_one_open` enforces it. |
+| `EFFECTIVE` | The workflow finished with a value marked `(sdm.effective)`. This is the version the current row holds. It says the workflow is done, **not** that the chain has confirmed anything — confirmation is what made the applier write the step that finished it. |
+| `SUPERSEDED` | The version was in force until a newer one took effect. Its `effective_to` is where the newer one starts. |
+| `REJECTED` | The workflow ended with a value marked `(sdm.rejected)`. The version is kept — a change that was proposed and refused is part of the record — and the number is not reused. |
 
-So an applier rebuilding an object replays `v1`, `v2`, `v3` in order and only
-the last of them writes a row, while the history table is left exactly as it
-was. The one thing a replay may not do is move the date: `sdm.WithEffectiveDate`
-on a version that is already `EFFECTIVE` or `SUPERSEDED` must name the date it
-took effect on, or it reports `sdm.ErrChainMismatch` with both dates in the
-message. A replay that disagrees about when something happened is a replay of
-something else.
+Those three moves are the only ones there are, and a version is always born a
+`DRAFT`. The guard on the history table refuses everything else, from any
+writer, by any route.
+
+#### The application's status, and the two markers
+
+`(sdm.app_status)` marks the enum field holding it. sdm does not define the
+values, does not enforce an order between them, and has no opinion about who
+may set which. It reads exactly two things — the markers on the values:
+
+```proto
+message Invoice {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    CREATED            = 1;
+    SELLER_APPROVED    = 2;
+    BUYER_APPROVED     = 3 [(sdm.effective) = true];
+    REFUSED            = 4 [(sdm.rejected) = true];
+  }
+
+  string invoice_id = 1 [(sdm.primary_key) = true];
+  // ...
+  Status status = 18 [(sdm.app_status) = true];
+}
+```
+
+A step that writes `BUYER_APPROVED` finishes the workflow and the version takes
+effect. One that writes `REFUSED` ends it and the version is rejected. One that
+writes `SELLER_APPROVED` is a step along the way, and the version stays where
+it is. The generated `InvoiceStepOutcome(status)` is that mapping, exported so
+that an applier can ask before it writes anything.
+
+An entity with no `(sdm.app_status)` field — a registry entry, say, with no
+workflow of its own — gets an `ApplyStep` that takes `sdm.StepOutcome`
+(`StepOngoing`, `StepEffective`, `StepRejected`) directly. Same mechanism, the
+choice made in Go instead of read off an enum.
+
+#### What the transaction is doing is not here
+
+There is no `SENT`, no `PENDING`, no `FAILED`. A version is proposed and stays
+a draft until a step ends its workflow, so when the transaction carrying a
+change fails there is **nothing in sdm to undo** — nothing in sdm moved. The
+application retries, or a later step rejects the version. Which transactions a
+version went through is recorded, in `tx_hashes` and on each action, but that
+is history, not state.
+
+#### What the database enforces
+
+Two triggers, so that none of it depends on going through the repo.
+
+**The history guard**, on `<name>s_history`:
+
+1. a version is born a `DRAFT` — an insert in any other status raises `SD003`;
+2. `version_status` moves only along the three arrows above, or `SD003`;
+3. the data of a version that has left `DRAFT` cannot change, or `SD004`.
+   While a version is `EFFECTIVE` the application's own status column is still
+   writable — that is the one thing a step may still write — and once a version
+   is `SUPERSEDED` or `REJECTED` nothing may change but its decision trail;
+4. `tx_hashes` and `actions` are append-only, or `SD006` / `SD007`: a step may
+   be added, and what was recorded cannot be edited.
+
+**The current-row check**, on `<name>s`: a row may only name a version that
+exists (`SD001`) and is `EFFECTIVE` (`SD005`), and it must carry that version's
+own values, every column of both tiers (`SD005`).
+
+`ApplyStep` copies those values from the history row inside the database, so
+its own write passes. Every other write fails: an `UPDATE` that edits a current
+row in place leaves the row disagreeing with the version it names, and that is
+the one thing this layout promises cannot happen. There is no statement, by any
+route, that leaves a current row holding something other than the version it
+says it holds.
+
+#### Effective dates
+
+The step that finishes a workflow sets `effective_from` to the date it was
+given with `sdm.WithEffectiveDate(d)`, else the date the proposal asked for
+with `sdm.WithEffectiveFrom(d)`, else today; and closes the version it replaces
+at exactly that date. The periods abut, are half-open `[from, to)`, and a date
+is covered by exactly one version, which is what `AsOf` reads.
+
+The applier's date wins so that replaying a chain writes the dates the events
+carry rather than the day the replay happens to run on. The periods are dates,
+so two versions taking effect on the same day leave the earlier one with an
+empty period and `AsOf` on that day answers with the later: within a day, the
+version in effect is the last one to take effect. `History` still has every one
+of them.
+
+#### The same event twice
+
+`ApplyStep` can be called again with an event it has already recorded, which is
+what makes replaying a stream — or bringing an organisation up from an empty
+database — a straight loop rather than a loop with a "have I done this already"
+query in it.
+
+It reads the version under a row lock and asks whether the action's `TxHash` is
+already in the trail. If it is, the call does nothing at all: no second
+decision is appended, no date moves, no row is rewritten. If it is not — and a
+step with no hash at all never is — the step is recorded.
 
 ### Repo API
 
-Per entity, where `<pk>` is the primary key's Go type:
+Per entity, where `<pk>` is the primary key's Go type and `XStatus` the
+`(sdm.app_status)` field's enum:
 
 ```go
 // reads — the version in effect
@@ -643,127 +691,186 @@ Count(ctx, XFilter) (int64, error)
 ListWithOpen(ctx, XFilter, XOrder, sdm.Page) ([]XListed, error)
 CountWithOpen(ctx, XFilter) (int64, error)
 
-// writes — this organisation's own draft
-Propose(ctx, m *X, baseVersion int32, status sdm.ProposalStatus,
-        opts ...sdm.ProposeOption) (int32, error)
-SetStatus(ctx, id <pk>, version int32, status sdm.ProposalStatus, a sdm.Action) error
+// writes — the API
+ProposeVersion(ctx, id <pk>, pii *X, proposedShared *X,
+               opts ...sdm.WriteOption) (int32, error)
+UpdateDraftPII(ctx, id <pk>, version int32, pii *X) error
 DiscardDraft(ctx, id <pk>, version int32) error
 
-// one step of the approval, as the chain reports it
-RecordFromChain(ctx, m *X, version, baseVersion int32, status sdm.ProposalStatus,
-                txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error
-RecordFromChainTx(ctx, tx pgx.Tx, /* …the same, inside your transaction */) error
-
-// putting an APPROVED version into effect
-Apply(ctx, id <pk>, version int32, opts ...sdm.ProposeOption) error
-ApplyTx(ctx, tx pgx.Tx, id <pk>, version int32, opts ...sdm.ProposeOption) error
-ApplyFromChain(ctx, m *X, actor, actorOrg string, txHash []byte, remark string,
-               opts ...sdm.ProposeOption) (int32, error)
+// writes — the applier
+ApplyStep(ctx, id <pk>, version int32, status XStatus, fields *X,
+          action sdm.Action, opts ...sdm.WriteOption) error
 
 // every version
 History(ctx, id <pk>) ([]XVersion, error)
 GetVersion(ctx, id <pk>, version int32) (*XVersion, error)
 AsOf(ctx, id <pk>, on time.Time) (*XVersion, error)
 
+// the markers, read out loud
+XStepOutcome(status XStatus) sdm.StepOutcome
+
 Queries() *sdmdb.Queries
 ```
 
+An entity with no `(sdm.pii)` field has no `pii` parameter on
+`ProposeVersion` and no `UpdateDraftPII` — there is nothing only it holds. One
+with no `(sdm.app_status)` field takes `sdm.StepOutcome` where `XStatus` is
+above, and has no `XStepOutcome`.
+
 `XCurrent` and `XVersion` wrap the proto message rather than restating its
 fields — the typed columns *are* the message — and add the bookkeeping:
-`Version`, `TxHash`, `Remark` on the first; the status, the effective period,
-the source, the proposer, `TxHashes` and the `actions` trail on the second. On
-a version this organisation did not propose, the message's pii fields come back
-zero — the columns are `NULL` — which is what "we do not hold this" looks like
-in Go.
+`Version` on the first; `VersionStatus`, the effective period, the source, the
+proposer, `TxHashes` and the `actions` trail on the second. On a version this
+organisation did not propose, the message's pii fields come back zero — the
+columns are `NULL` — which is what "we do not hold this" looks like in Go.
 
 `XFilter` has a pointer per indexed column and `XOrder` a constant per
 sortable one, both closed sets the generator derives from the annotations. That
 is what keeps `List` honest: a narrowed, sorted page is an index scan, and the
 statement it builds can never name a column outside the set.
 
+#### The three writes
+
+**`ProposeVersion`** is what the API calls when a user asks for a change. It
+writes a draft and nothing else: the current row is exactly what it was. The
+first version of an object is 1 and is based on nothing; every later one is
+numbered after the highest this organisation has allocated and based on the
+version in effect. A second draft while one is open reports
+`sdm.ErrDraftOpen` — finish the one that is there, or discard it.
+
+The two halves are separate arguments on purpose. `pii` carries the values
+only this organisation holds and `proposedShared` the ones everybody will see;
+only the private fields are read from the first and only the shared ones from
+the second, so neither can reach past its half, and the identity comes from the
+`id` parameter rather than from either message. A nil `pii` writes none, which
+is what an organisation recording a change it holds no private data for does.
+
+**`UpdateDraftPII`** corrects the private tier of an open draft. The private
+tier is local: it is on no chain event and no other organisation holds it, so
+correcting it needs nobody's agreement and no step — and it produces no new
+version. What it does need is an open draft; once a version's workflow is over
+its values are what was decided on, and `sdm.ErrNotDraft` says so. It replaces
+every private column, so read the draft first and send back what should stay.
+
+**`ApplyStep`** is what the applier calls when a chain event comes back, and
+the only thing that writes the current table.
+
+On a draft it writes the application's status and any shared values the event
+carries. On the version in effect it writes the status and nothing else —
+`fields` must be nil, because changing data after a version has taken effect
+means proposing a new version, and `sdm.ErrStepNotAllowed` says so. On a
+version whose workflow is over it does nothing: `sdm.ErrFrozen`.
+
+It always appends `action` to the version's decision trail — actor,
+organisation, decision, remark, transaction and time — with the empty fields
+filled in from the ctx and the clock. Then the marker on the status decides the
+rest: take effect, reject, or neither.
+
+A version this organisation has no row for is one another organisation
+proposed. `ApplyStep` writes it as a draft with `source` `CHAIN` first, from
+the values the step carries plus this organisation's own private values carried
+forward from the version in effect, and then applies the step to it. So an
+organisation can be brought up from an empty database by replaying the chain,
+and a version whose very first event is the one that ends its workflow needs no
+special case. A step naming an unknown version and carrying no values has
+nothing to write it from: `sdm.ErrNoSuchVersion`.
+
+**Where the status comes from is the application's business.** `ApplyStep`
+takes it as an argument and never reads it out of an event, because an
+application's own statuses and the chain's need not be the same set — in the
+invoice-registry gateway the chain has 19 and the gateway 25 — and where they
+differ only the application can say which of its own a given event means. Some
+appliers take it from the event payload; others from their own record of the
+request they sent, which is the outbox row they are closing out. sdm does not
+need to know, and deliberately does not ask.
+
+A decision's free-text note goes in `action.Remark`, not in a field of the
+entity. That is the pattern to follow: recording a decision then never produces
+a new version, because a note about a decision is not data about the object.
+
 #### Listing what is not in effect yet
 
-`List` reads the current tables, so an object whose first proposal is still
-being decided on is not in it: there is no current row yet. That is right for
-"what is in effect" and wrong for most screens, so `ListWithOpen` and
+`List` reads the current table, so an object whose first version is still going
+through its workflow is not in it: there is no current row yet. That is right
+for "what is in effect" and wrong for most screens, so `ListWithOpen` and
 `CountWithOpen` answer the other question — one row per object, whether or not
 it has a version in effect:
 
 ```go
 type XListed struct {
-	X           *X                  // the values shown
-	Version     *int32              // the version in effect, nil if none is
-	OpenVersion *int32              // the proposal shown with it, nil if none
-	OpenStatus  sdm.ProposalStatus  // "" when there is no proposal
+	X           *X        // the values shown
+	Version     *int32    // the version in effect, nil if none is
+	OpenVersion *int32    // the open draft, nil if there is none
 	OpenActions []sdm.Action
 	OpenRemark  *string
 }
 ```
 
-The values are the ones in effect where a version is, and the open proposal's
-(`DRAFT`, `IN_APPROVAL` or `APPROVED` — at most one) where none is. An object
-that never had a version in effect and has no open proposal is shown with its
-latest `REJECTED` one, so a rejection is not invisible. Private columns come
-from the private table where a version is in effect and from the history row
-otherwise, `NULL` either way where this organisation holds none.
+The values are the ones in effect where a version is, and the open draft's
+where none is. Private columns come from the row either way, `NULL` where this
+organisation holds none.
 
-The filter and the order apply to the values **as shown**, whichever table a
+A version that was **rejected** is not shown. It is kept in the history — a
+change that was proposed and refused is part of the record, and `History` has
+it — but it is not an open draft and there is nothing in progress about it. So
+an object whose only version was rejected appears in neither read, which is the
+same thing as saying it has nothing in effect and nothing under way.
+
+The filter and the order apply to the values **as shown**, whichever side a
 given row's came from, so a page reads the same way throughout.
-`XFilter.OpenStatus` narrows on the proposal's status, and that is the whole of
-how a caller decides what to show: leaving it empty shows everything, naming
-statuses hides the objects whose shown proposal is not one of them (including
-the ones with no proposal at all). Nothing is hidden by default — `List` and
-`Count` ignore the field, because no proposal is visible from the current
-tables.
+`XFilter.OpenDraft` narrows on whether there is a draft at all: `true` shows
+only the work in progress, `false` only what is settled, and nil — the zero
+value — shows both. Nothing is hidden by default, and `List` and `Count`
+ignore the field, because no draft is visible from the current table.
 
 ##### What a with-open page costs
 
 The read has two sources, and the shape it is assembled in is what keeps it
 off the rows a page cannot contain. The candidates are a `UNION ALL` of two
-narrowed reads rather than of two whole tables: the filter is pushed into
-both, the current side narrowing on the current table's own indexed columns
-and the pending side on the same columns of the history row. Both sides look
-only at the statuses a proposal can be waiting in, which
-`<name>s_history_pending_idx` is partial on, so neither touches an
-`EFFECTIVE` or `SUPERSEDED` row. And where the page has a limit, each side is
+narrowed reads rather than of two whole tables: the filter is pushed into both,
+the current side narrowing on the current table's own indexed columns and the
+draft side on the same columns of the draft. The draft side reads only `DRAFT`
+rows, which `<name>s_history_one_open` is partial on, so it never touches a
+version whose workflow is over. And where the page has a limit, each side is
 ordered and cut to the rows the page could contain before the two are merged,
 each with the primary key breaking a tie so that the two cuts and the merge
 over them agree completely.
 
-So a with-open page costs a page of value lookups — much like `List` — plus
-one primary-key lookup for every proposal waiting anywhere in the table. That
-last part is the cost that cannot be indexed away: a proposal's own row does
-not say whether its object has a version in effect, and asking that in bulk
-means reading the current table whole. The cost follows the size of the page
-and the amount of work in progress, not the number of objects. Over 20k
-invoices with 350 proposals waiting, a filtered lookup is ~2 ms and a first
-page sorted by an indexed column ~13 ms; before the filter was pushed into
-both sources the same two reads were ~140 ms and ~200 ms.
+That one draft per object is unique is what makes the draft side a plain join
+and a plain filter: there is nothing to choose between, so no row can be picked
+by a filter that the unfiltered read would not have picked.
 
-Two cases are read in one pass over both sources instead, which is the same
-statement with the cuts left out: a page with no limit, because there is
-nothing to cut to, and a read narrowing on `OpenStatus`, because the current
-side cannot see a proposal's status without the join the cuts exist to avoid.
-Such a read still narrows both sides — on the filter's value columns, and on
-the objects that have a proposal at all — so it is not the scan it was.
+So a with-open page costs a page of value lookups — much like `List` — plus one
+primary-key lookup for every draft open anywhere in the table. That last part
+is the cost that cannot be indexed away: a draft's own row does not say whether
+its object has a version in effect, and asking that in bulk means reading the
+current table whole. The cost follows the size of the page and the amount of
+work in progress, not the number of objects. Over 20k invoices with 300 drafts
+open, a filtered lookup is ~1 ms and a first page sorted by an indexed column
+~9 ms.
 
-`Propose` takes `baseVersion` — the version the proposer read, or `0` for a new
-object — and either `sdm.StatusDraft` or `sdm.StatusInApproval`. Options cover
-the rest: `sdm.WithEffectiveFrom(d)` for a change agreed now and due later,
-`sdm.WithRemark(s)` for the note that travels with the version. Who is
-proposing comes from the context, via `sdm.CtxWithActor` and the new
-`sdm.CtxWithActorOrg`; `SetStatus` reads the same two for the action it appends.
+A page with no limit, and any page narrowing on `OpenDraft`, is read in one
+pass over both sources instead — the same statement with the cuts left out,
+because there is nothing to cut to in the first case and, in the second,
+whether an object has a draft is not on the current row. Such a read still
+narrows both sides, so it is not the scan it was.
 
-The apply calls take options too, and one matters: `sdm.WithEffectiveDate(d)`
-is the date the version is put into effect from — the date part of `d`, in UTC
-— overriding both what the proposal asked for and the day the apply happens to
-run on. The version it replaces is closed there as well, so the periods still
-abut. It is what makes applying deterministic: an applier replaying the chain
-writes the dates the events carry rather than the dates of its catch-up, so an
-organisation that rebuilds its database holds the periods it held before.
-Without it nothing changes — the version's own `effective_from`, else today.
-`RecordFromChain` never writes the effective dates at all; recording a step is
-not putting it into effect.
+#### Options
+
+`sdm.WriteOption` covers the parts of a write that are neither values nor
+identity:
+
+| Option | Where it applies |
+|---|---|
+| `sdm.WithEffectiveFrom(d)` | `ProposeVersion` — a change agreed now and due later |
+| `sdm.WithEffectiveDate(d)` | `ApplyStep` — the date the finishing step puts the version into effect from, overriding both the above and the day it runs on |
+| `sdm.WithRemark(s)` | `ProposeVersion` — the note that travels with the version itself |
+| `sdm.WithTxHash(h)` | the direct writes of an unversioned entity, which have no version to hang a trail on |
+
+Who is acting comes from the context, via `sdm.CtxWithActor` and
+`sdm.CtxWithActorOrg`: `ProposeVersion` stores both in `proposed_by` and
+`proposed_by_org`, and `ApplyStep` fills them in on the action where the action
+did not name them.
 
 #### An unversioned entity's repo
 
@@ -775,27 +882,30 @@ Get(ctx, id <pk>) (*XCurrent, error)
 List(ctx, filter XFilter, order XOrder, page sdm.Page) ([]XCurrent, error)
 Count(ctx, filter XFilter) (int64, error)
 
-Insert(ctx, m *X, opts ...sdm.ProposeOption) error
-Update(ctx, m *X, opts ...sdm.ProposeOption) error
-Upsert(ctx, m *X, opts ...sdm.ProposeOption) error
+Insert(ctx, m *X, opts ...sdm.WriteOption) error
+Update(ctx, m *X, opts ...sdm.WriteOption) error
+Upsert(ctx, m *X, opts ...sdm.WriteOption) error
 Delete(ctx, id <pk>) error
 
 Queries() *sdmdb.Queries
 ```
 
-There is no `Propose`, `SetStatus`, `Apply`, `RecordFromChain`, `DiscardDraft`,
+There is no `ProposeVersion`, `UpdateDraftPII`, `ApplyStep`, `DiscardDraft`,
 `History`, `GetVersion`, `AsOf` or `GetWithOpen`, and `XVersion` does not
 exist: there are no versions to have them for. `XCurrent` loses its `Version`
-field and keeps `TxHash` and `Remark`.
+field and gains `TxHash` and `Remark`, which an entity with no history row has
+nowhere else to keep.
 
-`Insert` fails if the object is there, `Update` reports
-`sdm.ErrNoSuchObject` if it is not, `Upsert` does not mind either way — the
-conflict is taken on the primary key alone, so a row colliding on another
-`UNIQUE` column is still an error — and `Delete` reports
-`sdm.ErrNoSuchObject` for a row that was not there. An entity with a private
-tier writes both tables in one transaction. The two options that apply are
-`sdm.WithTxHash(h)` and `sdm.WithRemark(s)`, which fill in the two columns the
-proto does not describe.
+`Insert` fails if the object is there, `Update` reports `sdm.ErrNoSuchObject`
+if it is not, `Upsert` does not mind either way — the conflict is taken on the
+primary key alone, so a row colliding on another `UNIQUE` column is still an
+error — and `Delete` reports `sdm.ErrNoSuchObject` for a row that was not
+there. One table, one statement, whatever the tiers. The two options that apply
+are `sdm.WithTxHash(h)` and `sdm.WithRemark(s)`, which fill in the two columns
+the proto does not describe.
+
+`(sdm.app_status)` on an unversioned entity fails generation: there is no
+version for a status to finish, so nothing would read the markers.
 
 Switching an entity between versioned and unversioned is a declarative
 migration like any other: the history table, the triggers and the `version`
@@ -808,65 +918,54 @@ around what the database said:
 
 | Error | When |
 |---|---|
-| `sdm.ErrOpenProposal` | the object already has a `DRAFT`, `IN_APPROVAL` or `APPROVED` version |
-| `sdm.ErrNotApproved` | `Apply` was given a version that is not `APPROVED` |
-| `sdm.ErrStale` | the object moved on since the version was proposed |
-| `sdm.ErrReservedStatus` | something tried to set `EFFECTIVE` or `SUPERSEDED` |
-| `sdm.ErrSnapshotFrozen` | something tried to change a version that has left `DRAFT` |
-| `sdm.ErrVersionMismatch` | a current row disagrees with the version it holds |
-| `sdm.ErrChainMismatch` | a chain step names a version this organisation holds, with different shared values |
-| `sdm.ErrVersionDrift` | the event's version number is not the one this organisation would allocate next |
-| `sdm.ErrNotDraft` | `DiscardDraft` was given a version that is not a `DRAFT` |
-| `sdm.ErrTxHashesAppendOnly` | something tried to rewrite or shorten a version's `tx_hashes` |
+| `sdm.ErrDraftOpen` | the object already has a draft going through its workflow |
+| `sdm.ErrStale` | the object moved on while the draft was being decided on |
+| `sdm.ErrBadTransition` | something tried to move `version_status` where it cannot go |
+| `sdm.ErrFrozen` | something tried to change the data of a version that has left `DRAFT` |
+| `sdm.ErrStepNotAllowed` | `ApplyStep` was given shared fields to write on a version that is already in effect |
+| `sdm.ErrVersionMismatch` | a current row holds something other than the version it names, or names one that is not `EFFECTIVE` |
+| `sdm.ErrNotDraft` | `UpdateDraftPII` or `DiscardDraft` found a version that is not an open draft |
+| `sdm.ErrTxHashesAppendOnly`, `sdm.ErrActionsAppendOnly` | something tried to rewrite or shorten a version's trails |
+| `sdm.ErrNoSuchVersion` | the named version does not exist, and the step carried nothing to write it from |
 | `sdm.ErrNoSuchObject` | `Update` or `Delete` on an unversioned entity found no such row |
-| `sdm.ErrNoSuchVersion`, `sdm.ErrNotOpen`, `sdm.ErrBadStatus` | the named version does not exist; there is no open version to change; a status was passed where it is not allowed |
+| `sdm.ErrBadStatus` | an outcome outside `sdm.StepOngoing`, `StepEffective`, `StepRejected` |
 
 A missing object reports `pgx.ErrNoRows`, as in the chain layout.
 
-#### The chain path
+#### The chain path, end to end
 
-`RecordFromChain` is what a gateway applier calls for every event. `m` carries
-the shared fields; its private fields are ignored, because the private tier is
-not on the chain and cannot be. `version` and `baseVersion` come from the event
-rather than from here, and are checked against it:
+The three roles a product built this way has, and what each one calls:
 
-- a version this organisation does not have yet has to be the next one it would
-  allocate (`sdm.ErrVersionDrift` otherwise) and has to be based on the version
-  in effect (`sdm.ErrStale` otherwise). It is written with the shared values
-  from the event and the pii columns **carried forward** from this
-  organisation's own `<name>s_private` row — so an organisation that holds the
-  private data keeps holding it across a change made elsewhere, and one that
-  does not records `NULL`;
-- a version it already has — its own draft, or an earlier step on someone
-  else's proposal — has to carry the same shared values
-  (`sdm.ErrChainMismatch` otherwise). The step is recorded on it: the status,
-  the transaction appended to `tx_hashes`, the decision appended to `actions`.
-  The snapshot is not touched;
-- a `txHash` already in the version's trail is a replay, and returns `nil`
-  having recorded nothing.
+| | What it does | What it calls |
+|---|---|---|
+| **The API** | writes local state when a user asks for something | `ProposeVersion`, `UpdateDraftPII` |
+| **The dispatcher** | sends transactions to the chain | nothing in sdm. It reads the draft and writes its own outbox |
+| **The applier** | processes chain events | `ApplyStep`, once per event |
 
-`status` is `IN_APPROVAL`, `APPROVED` or `REJECTED`. `DRAFT` is never recorded
-from the chain, and the two the database owns never are either.
+The dispatcher is the interesting absence. It needs the draft, which it reads,
+and it needs somewhere to record that a transaction is in flight, which is its
+own outbox — `chain_ops`, or whatever the product calls it. sdm is not told,
+because what it would do with the answer is nothing: a draft is a draft whether
+a transaction is in the air or not.
 
-`DiscardDraft` is the one way a row leaves the history table, and it refuses
-anything that is not a `DRAFT`. A draft thrown away must not keep its version
-number — the next proposal takes it instead, so the numbers allocated here stay
-the ones the chain will carry. A rejected version keeps its number: it was
-submitted, so it is part of the record.
+So a change goes:
 
-`ApplyFromChain` is the whole of `RecordFromChain` plus `Apply` for a caller
-that has the new values and the transaction but no version number to go with
-them: it allocates one itself, records it as `APPROVED` with `source` `CHAIN`,
-and applies it in one transaction. Where the chain reports version numbers,
-`RecordFromChain` is the one to use. It is a no-op, reporting the version
-already in effect, when the **shared** values equal what the current row holds.
-Only the shared ones are compared — they are the whole of what travels on chain,
-and comparing the private tier would call every change an organisation receives
-different. That comparison happens in the database, column by column, so a
-value Postgres keeps in its own form — a `JSONB` document reparsed, a `numeric`
-without its leading zeros, a padded `char(n)` — still counts as equal to the
-value that produced it, and replaying the chain does not add a version per
-replay.
+```
+  user asks        → ProposeVersion       → DRAFT, nothing else moves
+  dispatcher sends → (its own outbox)     → sdm untouched
+  event comes back → ApplyStep(status, …) → the status moves; if the status is
+                                            marked, the version takes effect
+                                            or is rejected
+  transaction fails→ (its own outbox)     → sdm untouched; the draft is still
+                                            open, still the only one, still
+                                            editable. Retry, or reject it with
+                                            a step.
+```
+
+An applier that is catching up, or coming up from nothing, calls `ApplyStep`
+for every event in order. Versions it has never seen it writes; events it has
+already recorded it skips, by the transaction hash on the action. There is no
+separate recovery path.
 
 The repo runs its statements itself rather than through the methods sqlc
 derives from them, because `List` appends the conditions and the `ORDER BY` its
@@ -878,20 +977,25 @@ bindings stay reachable through `Queries()`.
 
 ### What is out of scope
 
-The approval flow itself: which stages there are and in what order, how many
-approvals a change needs, who may approve or edit, whether maker may be
-checker, and the transitions between `DRAFT`, `IN_APPROVAL`, `APPROVED` and
-`REJECTED`. Also: choosing the effective date (a gateway
-typically uses the approval date, and passes it to the apply as
-`sdm.WithEffectiveDate`; a future date is possible, and nothing schedules it —
-the version becomes effective when `Apply` runs), sharing with other
-organisations, and erasure.
+The workflow itself: which statuses an application has, in what order they may
+follow one another, how many approvals a change needs, who may approve or edit,
+whether maker may be checker. sdm reads two markers off the status enum and
+nothing else — it will not stop `CREATED` following `BUYER_APPROVED`, because
+it has no idea whether that is wrong.
+
+Also out of scope: **transaction state, retries and the outbox**, which belong
+to the application; choosing the effective date (a gateway typically uses the
+date the event carries and passes it as `sdm.WithEffectiveDate`; a future date
+is possible, and nothing schedules it — the version takes effect when the step
+arrives); keyset paging, which `ListWithOpen` does not do; sharing with other
+organisations; and erasure.
 
 ### A worked example
 
 `exp/typed/` is runnable: one entity of each kind, every field type that takes
-its own code path, the state machine asserted against a Postgres in Docker, and
-the read budget measured over 20k objects.
+its own code path, the seven scenarios of the section above asserted against a
+Postgres in Docker, every rule the two triggers enforce, and the read budget
+measured over 20k objects.
 
 ```bash
 make exp-typed
@@ -917,10 +1021,15 @@ See [exp/typed/README.md](exp/typed/README.md).
 | `(sdm.sql_type) = "numeric(78,0)"` | Overrides the derived column type, verbatim. Read only by `storage: typed-versioned`, where columns are real typed columns; the chain layout keeps every shared value in a `TEXT` `field_value` and ignores it. |
 | `(sdm.check) = "amount >= 0"` | A `CHECK` constraint on the column. Read only by `storage: typed-versioned`. |
 | `(sdm.field_group) = "money"` | Recorded in the migration state and otherwise unused today; see [Storage layouts](#storage-layouts-chain-or-typed-versioned). |
+| `(sdm.app_status) = true` | Marks the enum field holding the application's own status. Read only by `storage: typed-versioned`, where the `(sdm.effective)` and `(sdm.rejected)` markers on that enum's values say which of them end a version's workflow. |
 
-There is one **message** option, `option (sdm.local) = true`: the entity's rows
-never leave this organisation. Read only by `storage: typed-versioned`, where
-it means one current table and no `tx_hash`.
+There are two **enum value** options, `(sdm.effective)` and `(sdm.rejected)`,
+which only mean anything on the enum an `(sdm.app_status)` field uses; see
+[Storage layouts](#storage-layouts-chain-or-typed-versioned).
+
+And two **message** options. `option (sdm.local) = true` says the entity's rows
+never leave this organisation; `option (sdm.versioned) = false` says it has no
+version lifecycle. Both are read only by `storage: typed-versioned`.
 
 **Where does each field land?**
 
@@ -1336,11 +1445,11 @@ engine: "gorm"
 # Table layout for the sqlc engine: "chain" (default) or
 # "typed-versioned". "chain" keeps each shared field as a row of
 # (key, field_name, field_value, version) and rebuilds the object
-# through a view. "typed-versioned" gives every entity typed tables
-# instead — <name>s for the row in effect, <name>s_private for its
-# (sdm.pii) fields, <name>s_history for every version as a full typed
-# snapshot — and a repo whose writes go through Propose / SetStatus /
-# Apply. Not compatible with chain-drafts. See "Storage layouts" above.
+# through a view. "typed-versioned" gives every entity two typed tables
+# instead — <name>s for the row in effect and <name>s_history for every
+# version as a full typed snapshot — and a repo whose writes go through
+# ProposeVersion / ApplyStep. Not compatible with chain-drafts. See
+# "Storage layouts" above.
 storage: "chain"
 
 # Only read when engine is "sqlc".
@@ -1571,8 +1680,9 @@ schema file is identical, the model and repo files are replaced, and more
 artifacts appear (queries, migrations, `sqlc.yaml`, bindings) — see
 [Engines](#engines-gorm-or-sqlc) for that layout. With `storage:
 typed-versioned` the same four files appear with the same names and hold
-something else entirely — typed tables and a history table, propose / approve /
-apply — see [Storage layouts](#storage-layouts-chain-or-typed-versioned).
+something else entirely — two typed tables per entity and a repo whose writes
+are propose / step — see
+[Storage layouts](#storage-layouts-chain-or-typed-versioned).
 
 Per recorded message (per `.proto` file), four Go/SQL files are emitted:
 
@@ -1654,8 +1764,8 @@ bindings, and `sdm_helpers.go` carries `SdmDB`, the transaction helper and the
 ## Repository surface (per message)
 
 This section describes `storage: chain`, the default. The typed layout has a
-different surface — `Propose` / `RecordFromChain` / `Apply` rather than `Save`,
-and `Get` / `List` rather than `Fetch` — which
+different surface — `ProposeVersion` / `ApplyStep` rather than `Save`, and
+`Get` / `List` rather than `Fetch` — which
 [Storage layouts](#storage-layouts-chain-or-typed-versioned) sets out.
 
 The exact method set depends on the `chain-drafts` knob — OFF mode emits
@@ -2099,59 +2209,66 @@ is no chain table, no view and no `audit_pii_*` — and these take its place:
   A composite key is reported against the proto, not generated badly.
 - **`(sdm.json)` and `JSONB` do not round-trip byte for byte**. Postgres
   reparses the document and renders it in its own form. The document survives;
-  the exact bytes do not. Nothing in the generated code compares those fields
-  as text — `ApplyFromChain` asks the database whether values are equal — but
-  a caller that diffs them itself should compare them as JSON.
+  the exact bytes do not. A caller that diffs those fields itself should
+  compare them as JSON.
 - **No per-field history**. A version is a snapshot of the whole object, so
   "when did this one field last change" is a question about consecutive
   snapshots rather than a row to look up. `(sdm.field_group)` is the first
-  step towards per-group proposals; per-field history is not planned.
+  step towards per-group drafts; per-field history is not planned.
 - **The effective date is not scheduled**. A future date — the proposal's
   `effective_from` or the applier's `sdm.WithEffectiveDate` — is recorded and
-  read by `AsOf`, but the version becomes `EFFECTIVE` when `Apply` runs, not
-  when the date arrives. Nothing in sdm wakes up, and until then `Get` reports
-  a version `AsOf` says is not in effect yet.
-- **`UNIQUE` and foreign keys are checked at `Apply`, not at `Propose`**. They
-  live on the current tables only — the history table holds many versions of
-  one object, so it cannot carry them — which means a clash surfaces after the
-  whole approval chain has agreed to the version. An advisory check in
-  `Propose` or `RecordFromChain` (query the current table, report a typed
-  error) would catch the common case, and it cannot be made authoritative: the
-  value can be taken between the check and the apply, by another object's
-  proposal that is approved first or by a plain write, so the check would be a
-  hint and the apply would still be the decision. Not built; the trade-off is
-  a friendlier error most of the time against a guarantee that reads like one
-  and is not.
+  read by `AsOf`, but the version becomes `EFFECTIVE` when the finishing step
+  arrives, not when the date does. Nothing in sdm wakes up, and until then
+  `Get` reports a version `AsOf` says is not in effect yet.
+- **`UNIQUE` and foreign keys are checked by the finishing step, not by
+  `ProposeVersion`**. They live on the current table only — the history table
+  holds many versions of one object, so it cannot carry them — which means a
+  clash surfaces after whatever had to agree to the version has. An advisory
+  check in `ProposeVersion` (query the current table, report a typed error)
+  would catch the common case, and it cannot be made authoritative: the value
+  can be taken between the check and the step, by another object's draft that
+  finishes first or by a plain write, so the check would be a hint and the step
+  would still be the decision. Not built; the trade-off is a friendlier error
+  most of the time against a guarantee that reads like one and is not.
 - **An unversioned entity has no history at all**. `(sdm.versioned) = false`
   means `Delete` is a delete and `Update` overwrites: there is nothing to read
   back and no trail of who changed what. It is for the tables where that is
   the point — a cache, a device registry, a lookup list — and switching back
   does not recover what was overwritten while it was off.
-- **The approval flow is the application's**. sdm keeps the status set closed,
-  freezes a snapshot that has left `DRAFT`, keeps `tx_hashes` append-only,
-  allows one open proposal per object, and owns `EFFECTIVE` and `SUPERSEDED`.
-  Which transitions are legal, who may make them and how many approvals a
-  change needs are not sdm's to know.
+- **The workflow is the application's**. sdm keeps `version_status` closed and
+  its transitions enforced, freezes the data of a version that has left
+  `DRAFT`, keeps both trails append-only, and allows one open draft per object.
+  Which of the application's own statuses may follow which, who may set them and
+  how many approvals a change needs are not sdm's to know — it reads the two
+  markers and nothing else.
+- **sdm does not know whether a transaction is in flight**. That is the
+  outbox's, and there is no column for it here. An operator looking at a draft
+  cannot tell from sdm alone whether it has been sent, so a dashboard that
+  wants to show "sent, awaiting confirmation" has to join the application's own
+  outbox to it.
 - **Private values lost with a database do not come back from the chain**. The
   events carry the shared tier, so an organisation that replays them records
-  its own old versions with `NULL` pii and applies them without writing a
-  private row. Restoring the values from a backup afterwards is an upsert into
-  `<name>s_private` on its own — no proposal, no version, and the frozen
-  snapshot in the history table stays as it is, because what it records is
-  true: this organisation did not hold the private data when it recorded that
-  version. There is deliberately no generated method for it: nothing in sdm
-  can check the values against anything, since `NULL` in history is precisely
-  why they are being restored.
+  its own old versions with `NULL` pii. Restoring them from a backup afterwards
+  means writing the current row, and the current-row check refuses a row that
+  does not hold the values of the version it names — so a restore of the
+  private tier alone is not a supported operation under this layout. The route
+  is to restore the database, not to patch a column.
 - **A version's private values live wherever they were proposed**. The history
   table of an organisation that did not propose a version holds `NULL` in its
   pii columns, and nothing reconstructs them later: there is no back-fill, and
   `History` on that organisation answers with the shared half of the old
-  versions. Carry-forward only reaches the versions recorded *after* the
-  private row exists.
-- **`RecordFromChain` trusts the event about the version number**. It checks
-  that the number is the next one it would allocate and that it is based on the
-  version in effect, and refuses otherwise — but it cannot repair a divergence,
-  only report it as `sdm.ErrVersionDrift` for an operator to look at.
+  versions. Carry-forward only reaches the versions recorded *after* this
+  organisation's own current row exists.
+- **`ApplyStep` trusts the event about the version number**. It writes a
+  version it has not seen under the number the event gives it, and checks only
+  that a draft about to take effect is still a change to the version in effect
+  (`sdm.ErrStale`). It cannot tell a gap in the stream from a version it was
+  never told about, so an applier that has skipped events will write them under
+  the numbers it is given and the divergence shows up later as a stale draft
+  rather than at the point it happened.
+- **`ListWithOpen` pages by OFFSET**. Deep pages pay for the rows they skip,
+  and a page boundary can shift under a concurrent write. Keyset paging is not
+  built.
 
 ## Using with buf directly
 

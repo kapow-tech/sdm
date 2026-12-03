@@ -352,17 +352,18 @@ func BenchmarkTypedReads(b *testing.B) {
 //
 // It is three times benchBudget, and the reason is worth writing down. A
 // with-open page costs a page of value lookups — like List — plus one
-// primary-key lookup for every proposal waiting anywhere in the table, which
-// is how the read finds out which of them belong to objects that have never
-// had a version in effect. That is the cost that cannot be indexed away: a
-// proposal's own row does not say whether its object is in effect, and asking
-// the question in bulk means reading the current table whole, which is what
-// this shape exists to avoid.
+// primary-key lookup for every draft open anywhere in the table, which is how
+// the read finds out which of them belong to objects that have never had a
+// version in effect. That is the cost that cannot be indexed away: a draft's
+// own row does not say whether its object is in effect, and asking the
+// question in bulk means reading the current table whole, which is what this
+// shape exists to avoid.
 //
 // So the budget covers the seeded work in progress, and the cost follows the
-// size of the page and the number of proposals waiting — not the number of
-// objects. That is the property the measurement is here to defend: before the
-// filter was pushed into both sources, the same page took around 200ms.
+// size of the page and the number of drafts open — not the number of objects.
+// That is the property the measurement is here to defend. The margin over what
+// it actually measures (~9ms for the sorted first page at 300 open drafts) is
+// there because this is a wall-clock measurement on whatever machine runs it.
 const benchWithOpenBudget = 15 * time.Millisecond
 
 // benchWithOpenReads are the two with-open reads a screen does: narrowing to
