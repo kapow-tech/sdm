@@ -169,7 +169,7 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	// A holds the private values because it is the one making the change. B
 	// records the same steps and holds none: the events carry the shared tier
 	// and there is nothing else for them to carry.
-	v1, err := a.ProposeVersion(ctx, id, m, m)
+	v1, err := a.ProposeVersion(ctx, id, m)
 	if err != nil {
 		t.Fatalf("A proposes v1: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	}
 
 	// ── v2: A proposes a change, the chain refuses it ──────────────────────
-	v2, err := a.ProposeVersion(ctx, id, m, m2)
+	v2, err := a.ProposeVersion(ctx, id, m2)
 	if err != nil {
 		t.Fatalf("A proposes v2: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	// ── v3: a draft of A's that never leaves it ────────────────────────────
 	m3 := proto.Clone(m).(*registry.Invoice)
 	m3.LineCount = 88
-	v3, err := a.ProposeVersion(ctx, id, m, m3)
+	v3, err := a.ProposeVersion(ctx, id, m3)
 	if err != nil {
 		t.Fatalf("A proposes v3: %v", err)
 	}

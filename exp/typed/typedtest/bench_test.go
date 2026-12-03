@@ -292,7 +292,7 @@ func TestStepStatementBudget(t *testing.T) {
 	newInvoice(t, ctx, repo, sampleInvoice(uniqueID("inv"), orgID))
 
 	m := sampleInvoice(uniqueID("inv"), orgID)
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}

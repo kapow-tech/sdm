@@ -42,11 +42,14 @@ type typedQueries struct {
 	// Versioned mirrors typedNames.Versioned: it says which half of this
 	// struct is populated, because an unversioned entity has no lifecycle
 	// statements and a versioned one is never written directly.
-	Versioned bool
-	Get       typedQuery
-	List      typedQuery
-	Count     typedQuery
-	WithOpen  typedQuery
+	Versioned   bool
+	Get         typedQuery
+	GetRejected typedQuery
+	List        typedQuery
+	Count       typedQuery
+	ListAll     typedQuery
+	CountAll    typedQuery
+	WithOpen    typedQuery
 
 	// The lifecycle. A version is proposed as a draft, steps are recorded
 	// against it as its workflow runs, and the step that ends the workflow
@@ -86,7 +89,8 @@ func (q typedQueries) All() []typedQuery {
 		return []typedQuery{q.Get, q.List, q.Count,
 			q.InsertRow, q.UpdateRow, q.UpsertRow, q.DeleteRow}
 	}
-	out := []typedQuery{q.Get, q.List, q.Count, q.WithOpen,
+	out := []typedQuery{q.Get, q.GetRejected, q.List, q.Count,
+		q.ListAll, q.CountAll, q.WithOpen,
 		q.GetVersion, q.CurrentVersion, q.Lock, q.InsertDraft, q.AdoptDraft,
 		q.Probe}
 	if q.UpdateDraftPii != nil {
@@ -120,7 +124,11 @@ func typedCurrentColumns(msg *protogen.Message, n typedNames, alias string) []st
 		return alias + "." + c
 	}
 	if n.Versioned {
-		return append(out, q("version"))
+		// A row read straight from the current table is the version in
+		// effect, by definition. The label is a constant here and a CASE in
+		// the two-source reads, where the row may instead be the last version
+		// rejected on an object that never took effect.
+		return append(out, q("version"), "'EFFECTIVE'::text AS version_status")
 	}
 	// An unversioned row names no history version, so what it knows about
 	// where it came from is on the row itself.
@@ -236,7 +244,8 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Kind: "one",
 			Doc: []string{
 				"Reads the version of one " + n.Model + " that is in effect: " + tierPhrase(n) + ",",
-				"and which version they are.",
+				"which version they are, and the label EFFECTIVE, which is what a row of",
+				"this table always is.",
 			},
 			SQL: w.String(),
 		}
@@ -296,19 +305,61 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 		w.P("SELECT ", typedColumnList(append(cur, hist...)))
 		w.P("  FROM (SELECT $1::", strings.ToLower(typedColumnType(pk)), " AS id) k")
 		w.P("  LEFT JOIN ", n.Table, " s ON s.", n.PKCol, " = k.id")
-		w.P("  LEFT JOIN ", n.History, " h ON h.", n.PKCol, " = k.id")
-		w.P("       AND h.version_status = 'DRAFT';")
+		w.P(typedPendingLateral(n, "k.id"), ";")
 		q.WithOpen = typedQuery{
 			Name: "Get" + n.Model + "WithOpen",
 			Kind: "one",
 			Doc: []string{
-				"The version in effect together with the open draft, if there is one.",
-				"Both sides are optional: an object whose first version is still going",
-				"through its workflow has a draft and no current row, and an object nobody",
-				"is changing has a current row and no draft. At most one draft can be",
-				"open, which is what " + n.OpenIndex() + " enforces — so this join can",
-				"match at most one history row and needs no ordering to choose between",
-				"them.",
+				"The version in effect together with the pending row, if there is one:",
+				"the draft going through its workflow, or the last version rejected on an",
+				"object that never took effect.",
+				"",
+				"Both sides are optional. An object whose first version is still being",
+				"decided on has a pending row and no current row; one nobody is changing",
+				"has a current row and nothing pending. A version rejected on top of one",
+				"that is in effect is not pending — what the object is is the version in",
+				"effect, and the refusal is in its history.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	// ── GetRejected ───────────────────────────────────────────────────────
+	// The fallback behind Get, for an object that never took effect. Its
+	// column list is the current row's, with the label REJECTED in place of
+	// the constant, so one scanner reads either.
+	{
+		cols := []string{typedSelectExpr(pk, "h")}
+		for _, f := range typedSnapshotFields(msg) {
+			cols = append(cols, typedSelectExpr(f, "h"))
+		}
+		cols = append(cols, "h.version", "'REJECTED'::text AS version_status")
+
+		w := &sqlWriter{}
+		w.P("SELECT ", typedColumnList(cols))
+		w.P("  FROM ", n.History, " h")
+		w.P(" WHERE h.", n.PKCol, " = $1")
+		w.P("   AND h.version_status = 'REJECTED'")
+		w.P("   AND NOT EXISTS (")
+		w.P("     SELECT 1 FROM ", n.Table, " c WHERE c.", n.PKCol, " = h.", n.PKCol, ")")
+		w.P("   AND NOT EXISTS (")
+		w.P("     SELECT 1 FROM ", n.History, " d")
+		w.P("      WHERE d.", n.PKCol, " = h.", n.PKCol, " AND d.version_status = 'DRAFT')")
+		w.P(" ORDER BY h.version DESC")
+		w.P(" LIMIT 1;")
+		q.GetRejected = typedQuery{
+			Name: "Get" + n.Model + "Rejected",
+			Kind: "one",
+			Doc: []string{
+				"The last version rejected on " + article(n.Model) + " " + n.Model + " that has nothing in",
+				"effect and nothing under way — the one row Get falls back to, so that an",
+				"object whose only version was refused is an answer rather than a",
+				"missing row.",
+				"",
+				"Both NOT EXISTS clauses matter. With a current row the object is what",
+				"took effect and a refusal on top of it is history; with a draft it is",
+				"still being decided on, and a refused earlier version is not what the",
+				"object is either.",
 			},
 			SQL: w.String(),
 		}

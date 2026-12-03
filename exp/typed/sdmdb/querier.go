@@ -47,9 +47,12 @@ type Querier interface {
 	// narrows it with the same conditions List would apply, so a page and its
 	// total agree.
 	CountInvoices(ctx context.Context) (int64, error)
+	// How many Invoice objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	CountInvoicesIncludingRejected(ctx context.Context) (int64, error)
 	// How many Invoice objects a ListWithOpen with the same filter would
-	// return. It counts through the same subquery, so a page and its total
-	// cannot disagree about which objects exist.
+	// return, ignoring the page.
 	CountInvoicesWithOpen(ctx context.Context) (int64, error)
 	// How many Ledger objects have a version in effect. Repo.Count
 	// narrows it with the same conditions List would apply, so a page and its
@@ -59,25 +62,34 @@ type Querier interface {
 	// narrows it with the same conditions List would apply, so a page and its
 	// total agree.
 	CountMandates(ctx context.Context) (int64, error)
+	// How many Mandate objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	CountMandatesIncludingRejected(ctx context.Context) (int64, error)
 	// How many Mandate objects a ListWithOpen with the same filter would
-	// return. It counts through the same subquery, so a page and its total
-	// cannot disagree about which objects exist.
+	// return, ignoring the page.
 	CountMandatesWithOpen(ctx context.Context) (int64, error)
 	// How many Organisation objects have a version in effect. Repo.Count
 	// narrows it with the same conditions List would apply, so a page and its
 	// total agree.
 	CountOrganisations(ctx context.Context) (int64, error)
+	// How many Organisation objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	CountOrganisationsIncludingRejected(ctx context.Context) (int64, error)
 	// How many Organisation objects a ListWithOpen with the same filter would
-	// return. It counts through the same subquery, so a page and its total
-	// cannot disagree about which objects exist.
+	// return, ignoring the page.
 	CountOrganisationsWithOpen(ctx context.Context) (int64, error)
 	// How many Reminder objects have a version in effect. Repo.Count
 	// narrows it with the same conditions List would apply, so a page and its
 	// total agree.
 	CountReminders(ctx context.Context) (int64, error)
+	// How many Reminder objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	CountRemindersIncludingRejected(ctx context.Context) (int64, error)
 	// How many Reminder objects a ListWithOpen with the same filter would
-	// return. It counts through the same subquery, so a page and its total
-	// cannot disagree about which objects exist.
+	// return, ignoring the page.
 	CountRemindersWithOpen(ctx context.Context) (int64, error)
 	// Deletes one Device. Gone is gone: an unversioned entity keeps no
 	// history, so nothing here can be read back afterwards.
@@ -106,10 +118,12 @@ type Querier interface {
 	// chain will carry. Every version whose workflow ended is kept.
 	DiscardReminderDraft(ctx context.Context, arg DiscardReminderDraftParams) (int64, error)
 	// Reads the version of one Device that is in effect: its typed values,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	GetDevice(ctx context.Context, deviceID string) (Device, error)
 	// Reads the version of one Invoice that is in effect: the typed values of both tiers,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	GetInvoice(ctx context.Context, invoiceID string) (GetInvoiceRow, error)
 	// The version of one Invoice that was in effect on a given date.
 	// Only a version that took effect has a period, so drafts and rejected
@@ -123,22 +137,36 @@ type Querier interface {
 	// deciding that at the same time. No row means the object has no version in
 	// effect yet.
 	GetInvoiceCurrentVersion(ctx context.Context, invoiceID string) (int32, error)
+	// The last version rejected on an Invoice that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	GetInvoiceRejected(ctx context.Context, invoiceID string) (GetInvoiceRejectedRow, error)
 	// One named version of one Invoice, whatever its status.
 	GetInvoiceVersion(ctx context.Context, arg GetInvoiceVersionParams) (GetInvoiceVersionRow, error)
-	// The version in effect together with the open draft, if there is one.
-	// Both sides are optional: an object whose first version is still going
-	// through its workflow has a draft and no current row, and an object nobody
-	// is changing has a current row and no draft. At most one draft can be
-	// open, which is what invoices_history_one_open enforces — so this join can
-	// match at most one history row and needs no ordering to choose between
-	// them.
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
 	GetInvoiceWithOpen(ctx context.Context, dollar_1 string) (GetInvoiceWithOpenRow, error)
 	// Reads the version of one Ledger that is in effect: the typed values of both tiers,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	GetLedger(ctx context.Context, ledgerID string) (GetLedgerRow, error)
 	// Reads the version of one Mandate that is in effect: the typed values of both tiers,
-	// and which version they are.
-	GetMandate(ctx context.Context, mandateID string) (Mandate, error)
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
+	GetMandate(ctx context.Context, mandateID string) (GetMandateRow, error)
 	// The version of one Mandate that was in effect on a given date.
 	// Only a version that took effect has a period, so drafts and rejected
 	// versions are not candidates. The periods abut and do not overlap, so a
@@ -151,18 +179,31 @@ type Querier interface {
 	// deciding that at the same time. No row means the object has no version in
 	// effect yet.
 	GetMandateCurrentVersion(ctx context.Context, mandateID string) (int32, error)
+	// The last version rejected on a Mandate that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	GetMandateRejected(ctx context.Context, mandateID string) (GetMandateRejectedRow, error)
 	// One named version of one Mandate, whatever its status.
 	GetMandateVersion(ctx context.Context, arg GetMandateVersionParams) (MandatesHistory, error)
-	// The version in effect together with the open draft, if there is one.
-	// Both sides are optional: an object whose first version is still going
-	// through its workflow has a draft and no current row, and an object nobody
-	// is changing has a current row and no draft. At most one draft can be
-	// open, which is what mandates_history_one_open enforces — so this join can
-	// match at most one history row and needs no ordering to choose between
-	// them.
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
 	GetMandateWithOpen(ctx context.Context, dollar_1 string) (GetMandateWithOpenRow, error)
 	// Reads the version of one Organisation that is in effect: its typed values,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	GetOrganisation(ctx context.Context, orgID string) (GetOrganisationRow, error)
 	// The version of one Organisation that was in effect on a given date.
 	// Only a version that took effect has a period, so drafts and rejected
@@ -176,19 +217,32 @@ type Querier interface {
 	// deciding that at the same time. No row means the object has no version in
 	// effect yet.
 	GetOrganisationCurrentVersion(ctx context.Context, orgID string) (int32, error)
+	// The last version rejected on an Organisation that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	GetOrganisationRejected(ctx context.Context, orgID string) (GetOrganisationRejectedRow, error)
 	// One named version of one Organisation, whatever its status.
 	GetOrganisationVersion(ctx context.Context, arg GetOrganisationVersionParams) (GetOrganisationVersionRow, error)
-	// The version in effect together with the open draft, if there is one.
-	// Both sides are optional: an object whose first version is still going
-	// through its workflow has a draft and no current row, and an object nobody
-	// is changing has a current row and no draft. At most one draft can be
-	// open, which is what organisations_history_one_open enforces — so this join can
-	// match at most one history row and needs no ordering to choose between
-	// them.
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
 	GetOrganisationWithOpen(ctx context.Context, dollar_1 string) (GetOrganisationWithOpenRow, error)
 	// Reads the version of one Reminder that is in effect: its typed values,
-	// and which version they are.
-	GetReminder(ctx context.Context, reminderID string) (Reminder, error)
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
+	GetReminder(ctx context.Context, reminderID string) (GetReminderRow, error)
 	// The version of one Reminder that was in effect on a given date.
 	// Only a version that took effect has a period, so drafts and rejected
 	// versions are not candidates. The periods abut and do not overlap, so a
@@ -201,15 +255,27 @@ type Querier interface {
 	// deciding that at the same time. No row means the object has no version in
 	// effect yet.
 	GetReminderCurrentVersion(ctx context.Context, reminderID string) (int32, error)
+	// The last version rejected on a Reminder that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	GetReminderRejected(ctx context.Context, reminderID string) (GetReminderRejectedRow, error)
 	// One named version of one Reminder, whatever its status.
 	GetReminderVersion(ctx context.Context, arg GetReminderVersionParams) (RemindersHistory, error)
-	// The version in effect together with the open draft, if there is one.
-	// Both sides are optional: an object whose first version is still going
-	// through its workflow has a draft and no current row, and an object nobody
-	// is changing has a current row and no draft. At most one draft can be
-	// open, which is what reminders_history_one_open enforces — so this join can
-	// match at most one history row and needs no ordering to choose between
-	// them.
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
 	GetReminderWithOpen(ctx context.Context, dollar_1 string) (GetReminderWithOpenRow, error)
 	// Writes one Device. The object must not exist: a second insert of
 	// the same primary key is a unique violation, which is what tells a caller
@@ -257,16 +323,29 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list is the same, so
 	// what a page returns does not depend on how it was narrowed.
 	ListInvoices(ctx context.Context, arg ListInvoicesParams) ([]ListInvoicesRow, error)
+	// One page of Invoice objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	ListInvoicesIncludingRejected(ctx context.Context, arg ListInvoicesIncludingRejectedParams) ([]ListInvoicesIncludingRejectedRow, error)
 	// One page of Invoice objects, in effect or not: the values of the
-	// version in effect where there is one, and of the open draft where there is
-	// not. One row per object either way, carrying both version numbers and the
-	// draft's decision trail and remark.
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
 	//
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
-	// statement: it puts its filter's conditions inside both of the reads the
-	// candidates are made of, and, where the page has a limit to cut at, an
-	// ORDER BY and a LIMIT on each of them — so a first page is two short
-	// indexed reads merged instead of one sort over every object.
+	// statement, the same way Repo.List does.
 	ListInvoicesWithOpen(ctx context.Context, arg ListInvoicesWithOpenParams) ([]ListInvoicesWithOpenRow, error)
 	// One page of the Ledger rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
@@ -281,17 +360,30 @@ type Querier interface {
 	// Repo.List builds on this statement, appending the conditions and the
 	// ORDER BY its filter and order ask for; the column list is the same, so
 	// what a page returns does not depend on how it was narrowed.
-	ListMandates(ctx context.Context, arg ListMandatesParams) ([]Mandate, error)
+	ListMandates(ctx context.Context, arg ListMandatesParams) ([]ListMandatesRow, error)
+	// One page of Mandate objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	ListMandatesIncludingRejected(ctx context.Context, arg ListMandatesIncludingRejectedParams) ([]ListMandatesIncludingRejectedRow, error)
 	// One page of Mandate objects, in effect or not: the values of the
-	// version in effect where there is one, and of the open draft where there is
-	// not. One row per object either way, carrying both version numbers and the
-	// draft's decision trail and remark.
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
 	//
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
-	// statement: it puts its filter's conditions inside both of the reads the
-	// candidates are made of, and, where the page has a limit to cut at, an
-	// ORDER BY and a LIMIT on each of them — so a first page is two short
-	// indexed reads merged instead of one sort over every object.
+	// statement, the same way Repo.List does.
 	ListMandatesWithOpen(ctx context.Context, arg ListMandatesWithOpenParams) ([]ListMandatesWithOpenRow, error)
 	// Every version of one Organisation, oldest first: the ones that were
 	// rejected as well as the ones that took effect. Nothing is ever deleted
@@ -302,16 +394,29 @@ type Querier interface {
 	// ORDER BY its filter and order ask for; the column list is the same, so
 	// what a page returns does not depend on how it was narrowed.
 	ListOrganisations(ctx context.Context, arg ListOrganisationsParams) ([]ListOrganisationsRow, error)
+	// One page of Organisation objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	ListOrganisationsIncludingRejected(ctx context.Context, arg ListOrganisationsIncludingRejectedParams) ([]ListOrganisationsIncludingRejectedRow, error)
 	// One page of Organisation objects, in effect or not: the values of the
-	// version in effect where there is one, and of the open draft where there is
-	// not. One row per object either way, carrying both version numbers and the
-	// draft's decision trail and remark.
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
 	//
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
-	// statement: it puts its filter's conditions inside both of the reads the
-	// candidates are made of, and, where the page has a limit to cut at, an
-	// ORDER BY and a LIMIT on each of them — so a first page is two short
-	// indexed reads merged instead of one sort over every object.
+	// statement, the same way Repo.List does.
 	ListOrganisationsWithOpen(ctx context.Context, arg ListOrganisationsWithOpenParams) ([]ListOrganisationsWithOpenRow, error)
 	// Every version of one Reminder, oldest first: the ones that were
 	// rejected as well as the ones that took effect. Nothing is ever deleted
@@ -321,17 +426,30 @@ type Querier interface {
 	// Repo.List builds on this statement, appending the conditions and the
 	// ORDER BY its filter and order ask for; the column list is the same, so
 	// what a page returns does not depend on how it was narrowed.
-	ListReminders(ctx context.Context, arg ListRemindersParams) ([]Reminder, error)
+	ListReminders(ctx context.Context, arg ListRemindersParams) ([]ListRemindersRow, error)
+	// One page of Reminder objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	ListRemindersIncludingRejected(ctx context.Context, arg ListRemindersIncludingRejectedParams) ([]ListRemindersIncludingRejectedRow, error)
 	// One page of Reminder objects, in effect or not: the values of the
-	// version in effect where there is one, and of the open draft where there is
-	// not. One row per object either way, carrying both version numbers and the
-	// draft's decision trail and remark.
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
 	//
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
-	// statement: it puts its filter's conditions inside both of the reads the
-	// candidates are made of, and, where the page has a limit to cut at, an
-	// ORDER BY and a LIMIT on each of them — so a first page is two short
-	// indexed reads merged instead of one sort over every object.
+	// statement, the same way Repo.List does.
 	ListRemindersWithOpen(ctx context.Context, arg ListRemindersWithOpenParams) ([]ListRemindersWithOpenRow, error)
 	// Takes a row lock on the newest version of one Invoice and returns
 	// its number. ProposeVersion runs this before it allocates the next one, so

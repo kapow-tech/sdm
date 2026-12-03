@@ -25,11 +25,11 @@ func TestOneOpenDraft(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); !errors.Is(err, sdm.ErrDraftOpen) {
+	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m); !errors.Is(err, sdm.ErrDraftOpen) {
 		t.Errorf("a second draft: %v, want ErrDraftOpen", err)
 	}
 
@@ -38,7 +38,7 @@ func TestOneOpenDraft(t *testing.T) {
 		sdm.Action{TxHash: txHash("one-open")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err != nil {
+	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m); err != nil {
 		t.Errorf("a draft after the last one took effect: %v", err)
 	}
 }
@@ -62,7 +62,7 @@ func TestFirstProposalsRace(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+			_, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -95,7 +95,7 @@ func TestUpdateDraftPII(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestFrozenDataRefused(t *testing.T) {
 	sv1 := newInvoice(t, ctx, repo, superseded)
 	next := proto.Clone(superseded).(*registry.Invoice)
 	next.LineCount = 7
-	sv2, err := repo.ProposeVersion(ctx, superseded.InvoiceId, superseded, next)
+	sv2, err := repo.ProposeVersion(ctx, superseded.InvoiceId, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestFrozenDataRefused(t *testing.T) {
 	}
 
 	rejected := sampleInvoice(uniqueID("inv"), org)
-	rv, err := repo.ProposeVersion(ctx, rejected.InvoiceId, rejected, rejected)
+	rv, err := repo.ProposeVersion(ctx, rejected.InvoiceId, rejected)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestTransitionsRefused(t *testing.T) {
 	org := newOrg(t)
 
 	draft := sampleInvoice(uniqueID("inv"), org)
-	dv, err := repo.ProposeVersion(ctx, draft.InvoiceId, draft, draft)
+	dv, err := repo.ProposeVersion(ctx, draft.InvoiceId, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestTransitionsRefused(t *testing.T) {
 	ev := newInvoice(t, ctx, repo, done)
 
 	refused := sampleInvoice(uniqueID("inv"), org)
-	rv, err := repo.ProposeVersion(ctx, refused.InvoiceId, refused, refused)
+	rv, err := repo.ProposeVersion(ctx, refused.InvoiceId, refused)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestTrailsAppendOnly(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,7 +396,7 @@ func TestCurrentRowCannotDrift(t *testing.T) {
 	t.Run("naming a version that is not in effect", func(t *testing.T) {
 		next := proto.Clone(m).(*registry.Invoice)
 		next.LineCount = 5
-		v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+		v2, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -427,7 +427,7 @@ func TestDiscardDraft(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestDiscardDraft(t *testing.T) {
 
 	// The number goes back to the next proposal, so the numbers this
 	// organisation allocates stay the ones the chain will carry.
-	again, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	again, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +474,7 @@ func TestStaleDraft(t *testing.T) {
 
 	next := proto.Clone(m).(*registry.Invoice)
 	next.LineCount = 2
-	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +577,7 @@ func TestMandateLifecycle(t *testing.T) {
 		Holder:     &holder,
 		State:      registry.Mandate_REQUESTED,
 	}
-	v, err := mandates.ProposeVersion(ctx, id, m, m)
+	v, err := mandates.ProposeVersion(ctx, id, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,12 +587,17 @@ func TestMandateLifecycle(t *testing.T) {
 		sdm.Action{TxHash: txHash("mandate-w")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mandates.Get(ctx, id); err == nil {
-		t.Error("a withdrawn mandate has a current row")
+	withdrawn, err := mandates.Get(ctx, id)
+	if err != nil {
+		t.Fatalf("Get after a withdrawal: %v, want the withdrawn version", err)
+	}
+	if withdrawn.VersionStatus != sdm.StatusRejected {
+		t.Errorf("version_status is %q, want REJECTED: WITHDRAWN carries that marker",
+			withdrawn.VersionStatus)
 	}
 
 	// And a second attempt goes through.
-	v2, err := mandates.ProposeVersion(ctx, id, m, m)
+	v2, err := mandates.ProposeVersion(ctx, id, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,10 +609,244 @@ func TestMandateLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cur.VersionStatus != sdm.StatusEffective {
+		t.Errorf("version_status is %q, want EFFECTIVE", cur.VersionStatus)
+	}
 	if cur.Mandate.State != registry.Mandate_ACTIVE {
 		t.Errorf("state is %s, want ACTIVE", cur.Mandate.State)
 	}
 	if cur.Mandate.Holder == nil || *cur.Mandate.Holder != holder {
 		t.Errorf("holder is %v, want %q: the private tier is on the current row", cur.Mandate.Holder, holder)
 	}
+}
+
+// TestMarkedStatusNeedsADraft is the other half of the marker rule: a value
+// that ends a workflow can only end a draft's.
+//
+// Once a version has taken effect there is nothing left to end. A value that
+// would reject it cannot — the object exists, and rows elsewhere may already
+// point at it — and one that would take it effective has nothing to do. The
+// rest of a business flow is unmarked statuses, which is what the test above
+// this one exercises.
+func TestMarkedStatusNeedsADraft(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+	v := newInvoice(t, ctx, repo, m)
+
+	before, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		status registry.Invoice_Status
+	}{
+		{"rejecting the version in effect", registry.Invoice_REFUSED},
+		{"taking the version in effect effective again", registry.Invoice_BUYER_APPROVED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := repo.ApplyStep(ctx, m.InvoiceId, v, tc.status, nil,
+				sdm.Action{Decision: tc.status.String(), TxHash: txHash("marked", tc.name)})
+			if !errors.Is(err, sdm.ErrMarkedNotDraft) {
+				t.Fatalf("err = %v, want ErrMarkedNotDraft", err)
+			}
+			// And nothing was written: not the status, not the trail.
+			after, err := repo.GetVersion(ctx, m.InvoiceId, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.VersionStatus != before.VersionStatus {
+				t.Errorf("version_status became %q, want %q", after.VersionStatus, before.VersionStatus)
+			}
+			if after.Invoice.Status != before.Invoice.Status {
+				t.Errorf("the application's status became %s, want %s",
+					after.Invoice.Status, before.Invoice.Status)
+			}
+			if len(after.Actions) != len(before.Actions) {
+				t.Errorf("%d actions, want the %d there were", len(after.Actions), len(before.Actions))
+			}
+			if len(after.TxHashes) != len(before.TxHashes) {
+				t.Errorf("%d transactions, want the %d there were",
+					len(after.TxHashes), len(before.TxHashes))
+			}
+		})
+	}
+
+	// Replaying the event that did end the workflow is still a no-op, decided
+	// by its hash before any of the above is considered.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{Decision: "APPROVED", TxHash: txHash("inv", m.InvoiceId, v)}); err != nil {
+		t.Errorf("replaying the step that took it effective: %v, want nil", err)
+	}
+}
+
+// TestRejectedStaysVisible is what keeps an object that never took effect from
+// looking like an object that was never proposed.
+//
+// A rejection is an outcome, and an outcome is a thing to show. So every read
+// falls back to the last version rejected on an object that has nothing in
+// effect and nothing under way — labelled REJECTED, so a caller can tell it
+// apart — and Filter.IncludeRejected = false is how a screen that only wants
+// what took effect says so.
+func TestRejectedStaysVisible(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	org := newOrg(t)
+
+	// One object refused outright, and one refused on top of a version that
+	// is in effect.
+	refused := sampleInvoice(uniqueID("inv"), org)
+	refused.LineCount = 7
+	rv, err := repo.ProposeVersion(ctx, refused.InvoiceId, refused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApplyStep(ctx, refused.InvoiceId, rv, registry.Invoice_REFUSED, nil,
+		sdm.Action{Decision: "REFUSED", TxHash: txHash("vis-r1")}); err != nil {
+		t.Fatal(err)
+	}
+
+	settled := sampleInvoice(uniqueID("inv"), org)
+	settled.LineCount = 8
+	sv1 := newInvoice(t, ctx, repo, settled)
+	later := proto.Clone(settled).(*registry.Invoice)
+	later.LineCount = 99
+	sv2, err := repo.ProposeVersion(ctx, settled.InvoiceId, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApplyStep(ctx, settled.InvoiceId, sv2, registry.Invoice_REFUSED, nil,
+		sdm.Action{Decision: "REFUSED", TxHash: txHash("vis-r2")}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("a first version refused outright is shown", func(t *testing.T) {
+		cur, err := repo.Get(ctx, refused.InvoiceId)
+		if err != nil {
+			t.Fatalf("Get: %v, want the refused version", err)
+		}
+		if cur.VersionStatus != sdm.StatusRejected {
+			t.Errorf("version_status is %q, want REJECTED", cur.VersionStatus)
+		}
+		if cur.Version != rv || cur.Invoice.LineCount != 7 {
+			t.Errorf("version %d with line_count %d, want %d and 7", cur.Version, cur.Invoice.LineCount, rv)
+		}
+		if cur.Invoice.SellerGst != refused.SellerGst {
+			t.Errorf("seller_gst is %q, want the private value: it is on the history row too",
+				cur.Invoice.SellerGst)
+		}
+	})
+
+	t.Run("a later version refused shows the one in effect", func(t *testing.T) {
+		cur, err := repo.Get(ctx, settled.InvoiceId)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.VersionStatus != sdm.StatusEffective {
+			t.Errorf("version_status is %q, want EFFECTIVE", cur.VersionStatus)
+		}
+		if cur.Version != sv1 || cur.Invoice.LineCount != 8 {
+			t.Errorf("version %d with line_count %d, want %d and 8", cur.Version, cur.Invoice.LineCount, sv1)
+		}
+		_, open, err := repo.GetWithOpen(ctx, settled.InvoiceId)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if open != nil {
+			t.Errorf("GetWithOpen showed version %d as pending: a refusal on top of the "+
+				"version in effect is history, not something waiting", open.Version)
+		}
+	})
+
+	mine := registry.InvoiceFilter{OrgId: &org}
+	t.Run("list shows both, labelled", func(t *testing.T) {
+		rows, err := repo.List(ctx, mine, registry.InvoiceOrder{}, sdm.Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]sdm.VersionStatus{}
+		for _, row := range rows {
+			got[row.Invoice.InvoiceId] = row.VersionStatus
+		}
+		if got[refused.InvoiceId] != sdm.StatusRejected {
+			t.Errorf("List has %s as %q, want REJECTED", refused.InvoiceId, got[refused.InvoiceId])
+		}
+		if got[settled.InvoiceId] != sdm.StatusEffective {
+			t.Errorf("List has %s as %q, want EFFECTIVE", settled.InvoiceId, got[settled.InvoiceId])
+		}
+		total, err := repo.Count(ctx, mine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int(total) != len(rows) {
+			t.Errorf("Count = %d, List returned %d", total, len(rows))
+		}
+	})
+
+	t.Run("the filter leaves the refused one out", func(t *testing.T) {
+		no := false
+		only := registry.InvoiceFilter{OrgId: &org, IncludeRejected: &no}
+		rows, err := repo.List(ctx, only, registry.InvoiceOrder{}, sdm.Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.Invoice.InvoiceId == refused.InvoiceId {
+				t.Errorf("%s is in a list that asked for only what took effect", refused.InvoiceId)
+			}
+			if row.VersionStatus != sdm.StatusEffective {
+				t.Errorf("%s is %q in that list", row.Invoice.InvoiceId, row.VersionStatus)
+			}
+		}
+		total, err := repo.Count(ctx, only)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int(total) != len(rows) {
+			t.Errorf("Count = %d, List returned %d", total, len(rows))
+		}
+	})
+
+	t.Run("ListWithOpen shows it as a rejection and not as a draft", func(t *testing.T) {
+		rows, err := repo.ListWithOpen(ctx, mine, registry.InvoiceOrder{}, sdm.Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seen bool
+		for _, row := range rows {
+			if row.Invoice.InvoiceId != refused.InvoiceId {
+				continue
+			}
+			seen = true
+			if row.VersionStatus != sdm.StatusRejected || row.OpenStatus != sdm.StatusRejected {
+				t.Errorf("shown as %q / open %q, want REJECTED and REJECTED",
+					row.VersionStatus, row.OpenStatus)
+			}
+			if row.Version != nil {
+				t.Errorf("Version is %d, want nil: nothing is in effect", *row.Version)
+			}
+			if row.OpenVersion == nil || *row.OpenVersion != rv {
+				t.Errorf("OpenVersion is %v, want %d", row.OpenVersion, rv)
+			}
+		}
+		if !seen {
+			t.Errorf("%s is missing from ListWithOpen:\n%s", refused.InvoiceId, listedLines(rows))
+		}
+
+		// And asking for only the work in progress leaves it out: it is not
+		// in progress, it is over.
+		yes := true
+		underWay, err := repo.ListWithOpen(ctx,
+			registry.InvoiceFilter{OrgId: &org, OpenDraft: &yes}, registry.InvoiceOrder{}, sdm.Page{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range underWay {
+			if row.Invoice.InvoiceId == refused.InvoiceId {
+				t.Errorf("%s is in a list of the work in progress", refused.InvoiceId)
+			}
+		}
+	})
 }

@@ -17,16 +17,47 @@
 
 -- name: GetReminder :one
 -- Reads the version of one Reminder that is in effect: its typed values,
--- and which version they are.
+-- which version they are, and the label EFFECTIVE, which is what a row of
+-- this table always is.
 SELECT s.reminder_id,
        s.invoice_id,
        s.body,
        s.priority,
        s.due_at,
        s.payload,
-       s.version
+       s.version,
+       'EFFECTIVE'::text AS version_status
   FROM reminders s
  WHERE s.reminder_id = $1;
+
+-- name: GetReminderRejected :one
+-- The last version rejected on a Reminder that has nothing in
+-- effect and nothing under way — the one row Get falls back to, so that an
+-- object whose only version was refused is an answer rather than a
+-- missing row.
+--
+-- Both NOT EXISTS clauses matter. With a current row the object is what
+-- took effect and a refusal on top of it is history; with a draft it is
+-- still being decided on, and a refused earlier version is not what the
+-- object is either.
+SELECT h.reminder_id,
+       h.invoice_id,
+       h.body,
+       h.priority,
+       h.due_at,
+       h.payload,
+       h.version,
+       'REJECTED'::text AS version_status
+  FROM reminders_history h
+ WHERE h.reminder_id = $1
+   AND h.version_status = 'REJECTED'
+   AND NOT EXISTS (
+     SELECT 1 FROM reminders c WHERE c.reminder_id = h.reminder_id)
+   AND NOT EXISTS (
+     SELECT 1 FROM reminders_history d
+      WHERE d.reminder_id = h.reminder_id AND d.version_status = 'DRAFT')
+ ORDER BY h.version DESC
+ LIMIT 1;
 
 -- name: ListReminders :many
 -- One page of the Reminder rows in effect, ordered by primary key.
@@ -39,7 +70,8 @@ SELECT s.reminder_id,
        s.priority,
        s.due_at,
        s.payload,
-       s.version
+       s.version,
+       'EFFECTIVE'::text AS version_status
   FROM reminders s
  ORDER BY s.reminder_id
  LIMIT $1 OFFSET $2;
@@ -51,14 +83,165 @@ SELECT s.reminder_id,
 SELECT COUNT(*)
   FROM reminders s;
 
+-- name: ListRemindersIncludingRejected :many
+-- One page of Reminder objects as they stand: the version in effect
+-- where there is one, and the last version rejected on the object where the
+-- object never had one. version_status says which it is.
+--
+-- This is what List sends unless the filter asks it not to. An object whose
+-- only version was refused is a real answer to "what is there" — leaving it
+-- out would make it indistinguishable from an object that does not exist —
+-- and Filter.IncludeRejected = false is how a caller asks for only what took
+-- effect, which is then the plain single-table read.
+--
+-- Repo.List builds on these pieces rather than sending this exact statement:
+-- it puts its filter's conditions inside both of the reads the candidates are
+-- made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+-- on each of them.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.version_status, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.reminder_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = p.reminder_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM reminders_history d
+       WHERE d.reminder_id = p.reminder_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT v.reminder_id,
+       v.invoice_id,
+       v.body,
+       v.priority,
+       v.due_at,
+       v.payload,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.reminder_id AS reminder_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.body ELSE s.body END AS body,
+         CASE WHEN s.reminder_id IS NULL THEN h.priority ELSE s.priority END AS priority,
+         CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
+         CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.reminder_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.reminder_id
+ LIMIT $1 OFFSET $2;
+
+-- name: CountRemindersIncludingRejected :one
+-- How many Reminder objects a List with the same filter would return.
+-- It counts through the same subquery, so a page and its total cannot
+-- disagree about which objects exist.
+WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.reminder_id AS reminder_id
+    FROM reminders s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.version_status, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.reminder_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM reminders c
+       WHERE c.reminder_id = p.reminder_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM reminders_history d
+       WHERE d.reminder_id = p.reminder_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.reminder_id AS reminder_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.invoice_id ELSE s.invoice_id END AS invoice_id,
+         CASE WHEN s.reminder_id IS NULL THEN h.body ELSE s.body END AS body,
+         CASE WHEN s.reminder_id IS NULL THEN h.priority ELSE s.priority END AS priority,
+         CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
+         CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.reminder_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;
+
 -- name: GetReminderWithOpen :one
--- The version in effect together with the open draft, if there is one.
--- Both sides are optional: an object whose first version is still going
--- through its workflow has a draft and no current row, and an object nobody
--- is changing has a current row and no draft. At most one draft can be
--- open, which is what reminders_history_one_open enforces — so this join can
--- match at most one history row and needs no ordering to choose between
--- them.
+-- The version in effect together with the pending row, if there is one:
+-- the draft going through its workflow, or the last version rejected on an
+-- object that never took effect.
+--
+-- Both sides are optional. An object whose first version is still being
+-- decided on has a pending row and no current row; one nobody is changing
+-- has a current row and nothing pending. A version rejected on top of one
+-- that is in effect is not pending — what the object is is the version in
+-- effect, and the refusal is in its history.
 SELECT s.reminder_id,
        s.invoice_id,
        s.body,
@@ -66,6 +249,7 @@ SELECT s.reminder_id,
        s.due_at,
        s.payload,
        s.version,
+       'EFFECTIVE'::text AS version_status,
        h.reminder_id AS open_reminder_id,
        h.version AS open_version,
        h.base_version AS open_base_version,
@@ -86,8 +270,14 @@ SELECT s.reminder_id,
        h.remark AS open_remark
   FROM (SELECT $1::text AS id) k
   LEFT JOIN reminders s ON s.reminder_id = k.id
-  LEFT JOIN reminders_history h ON h.reminder_id = k.id
-       AND h.version_status = 'DRAFT';
+  LEFT JOIN LATERAL (
+    SELECT h.* FROM reminders_history h
+     WHERE h.reminder_id = k.id
+       AND h.version_status IN ('DRAFT', 'REJECTED')
+       AND (h.version_status <> 'REJECTED' OR s.reminder_id IS NULL)
+     ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+     LIMIT 1
+  ) h ON true;
 
 -- name: GetReminderVersion :one
 -- One named version of one Reminder, whatever its status.
@@ -356,15 +546,13 @@ SELECT h.reminder_id,
 
 -- name: ListRemindersWithOpen :many
 -- One page of Reminder objects, in effect or not: the values of the
--- version in effect where there is one, and of the open draft where there is
--- not. One row per object either way, carrying both version numbers and the
--- draft's decision trail and remark.
+-- version in effect where there is one, and of the pending row where there is
+-- not — the draft, or the last version rejected on the object. One row per
+-- object either way, carrying both version numbers, what the shown row is,
+-- and the pending row's status, decision trail and remark.
 --
 -- Repo.ListWithOpen builds on these pieces rather than sending this exact
--- statement: it puts its filter's conditions inside both of the reads the
--- candidates are made of, and, where the page has a limit to cut at, an
--- ORDER BY and a LIMIT on each of them — so a first page is two short
--- indexed reads merged instead of one sort over every object.
+-- statement, the same way Repo.List does.
 WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
   -- against the current table's own indexed columns, so this side of the
@@ -377,19 +565,24 @@ WITH candidates AS (
    WHERE true
   )
   UNION ALL
-  -- The objects that have never had a version in effect, shown by the
-  -- draft that is still going through its workflow. One draft per object,
-  -- so the filter here needs no more care than the filter above: there is
-  -- nothing to choose between.
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
   (
-  SELECT d.reminder_id AS reminder_id
-    FROM reminders_history d
+  SELECT p.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.version_status, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.reminder_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM reminders c
-       WHERE c.reminder_id = d.reminder_id LIMIT 1
+       WHERE c.reminder_id = p.reminder_id LIMIT 1
     ) cur ON true
-   WHERE d.version_status = 'DRAFT'
-     AND cur.in_effect IS NULL
+   WHERE cur.in_effect IS NULL
   )
 )
 SELECT v.reminder_id,
@@ -399,7 +592,9 @@ SELECT v.reminder_id,
        v.due_at,
        v.payload,
        v.version,
+       v.version_status,
        v.open_version,
+       v.open_status,
        v.open_actions,
        v.open_remark
   FROM (
@@ -410,13 +605,21 @@ SELECT v.reminder_id,
          CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
          CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
          s.version AS version,
+         CASE WHEN s.reminder_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
          h.version AS open_version,
+         h.version_status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN reminders_history h
-           ON h.reminder_id = k.reminder_id AND h.version_status = 'DRAFT'
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
  WHERE true
    ORDER BY v.reminder_id
@@ -424,8 +627,7 @@ SELECT v.reminder_id,
 
 -- name: CountRemindersWithOpen :one
 -- How many Reminder objects a ListWithOpen with the same filter would
--- return. It counts through the same subquery, so a page and its total
--- cannot disagree about which objects exist.
+-- return, ignoring the page.
 WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
   -- against the current table's own indexed columns, so this side of the
@@ -438,19 +640,24 @@ WITH candidates AS (
    WHERE true
   )
   UNION ALL
-  -- The objects that have never had a version in effect, shown by the
-  -- draft that is still going through its workflow. One draft per object,
-  -- so the filter here needs no more care than the filter above: there is
-  -- nothing to choose between.
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
   (
-  SELECT d.reminder_id AS reminder_id
-    FROM reminders_history d
+  SELECT p.reminder_id AS reminder_id
+    FROM (
+      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.version_status, h.invoice_id, h.due_at
+        FROM reminders_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.reminder_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM reminders c
-       WHERE c.reminder_id = d.reminder_id LIMIT 1
+       WHERE c.reminder_id = p.reminder_id LIMIT 1
     ) cur ON true
-   WHERE d.version_status = 'DRAFT'
-     AND cur.in_effect IS NULL
+   WHERE cur.in_effect IS NULL
   )
 )
 SELECT COUNT(*)
@@ -462,13 +669,21 @@ SELECT COUNT(*)
          CASE WHEN s.reminder_id IS NULL THEN h.due_at ELSE s.due_at END AS due_at,
          CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
          s.version AS version,
+         CASE WHEN s.reminder_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
          h.version AS open_version,
+         h.version_status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN reminders_history h
-           ON h.reminder_id = k.reminder_id AND h.version_status = 'DRAFT'
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM reminders_history h
+       WHERE h.reminder_id = k.reminder_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.reminder_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
  WHERE true
 ;

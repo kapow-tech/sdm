@@ -64,6 +64,16 @@ func sdmTypedOptionalVersion(ctx context.Context, tx pgx.Tx, stmt string, key an
 	return &v, nil
 }
 
+// sdmTypedStatus reads a version_status column back. An absent one is the
+// empty status, which is what a read says when the row it would have
+// described is not there.
+func sdmTypedStatus(s *string) sdm.VersionStatus {
+	if s == nil {
+		return sdm.VersionStatus("")
+	}
+	return sdm.VersionStatus(*s)
+}
+
 // sdmTypedSameVersion reports whether two optional version numbers are the
 // same, counting absent as equal to absent: a draft based on nothing matches
 // an object with nothing in effect.

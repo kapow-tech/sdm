@@ -273,7 +273,7 @@ func TestForeignKeysBothWays(t *testing.T) {
 	holder := "Asha Rao"
 	mandateID := uniqueID("man")
 	good := &registry.Mandate{MandateId: mandateID, LedgerId: ledgerID, StatusNote: "live", Holder: &holder}
-	v, err := mandates.ProposeVersion(ctx, mandateID, good, good)
+	v, err := mandates.ProposeVersion(ctx, mandateID, good)
 	if err != nil {
 		t.Fatalf("propose: %v", err)
 	}
@@ -284,7 +284,7 @@ func TestForeignKeysBothWays(t *testing.T) {
 
 	badID := uniqueID("man")
 	bad := &registry.Mandate{MandateId: badID, LedgerId: uniqueID("nosuchledger"), StatusNote: "live"}
-	bv, err := mandates.ProposeVersion(ctx, badID, bad, bad)
+	bv, err := mandates.ProposeVersion(ctx, badID, bad)
 	if err != nil {
 		t.Fatalf("proposing a Mandate against a Ledger that does not exist should be storable: %v", err)
 	}

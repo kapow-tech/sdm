@@ -248,6 +248,21 @@ var (
 	// a version has taken effect means proposing a new version.
 	ErrStepNotAllowed = errors.New("sdm: a step on an EFFECTIVE version may not change data")
 
+	// ErrMarkedNotDraft means a status marked (sdm.effective) or
+	// (sdm.rejected) was written on a version that is not a draft.
+	//
+	// Those markers end a workflow, and a version has one workflow. Once it
+	// has taken effect there is nothing left to end: a value that would reject
+	// it cannot — the object exists, and other rows may already point at it —
+	// and a value that would take it effective has nothing to do. What a step
+	// on the version in effect may write is an unmarked status, which is how
+	// the rest of a business flow is recorded.
+	//
+	// Nothing is written when this is returned. Replaying an event that was
+	// already recorded is still a no-op, decided by its transaction hash
+	// before this is checked.
+	ErrMarkedNotDraft = errors.New("sdm: a status that ends a workflow can only be written on a DRAFT")
+
 	// ErrActionsAppendOnly means something tried to rewrite or shorten a
 	// version's decision trail. A step may be appended; what was recorded
 	// cannot be edited after the fact. The same holds for tx_hashes.

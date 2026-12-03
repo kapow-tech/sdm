@@ -36,17 +36,20 @@ const (
        s.name,
        s.country::text AS country,
        s.active,
-       s.version
+       s.version,
+       'EFFECTIVE'::text AS version_status
   FROM organisations s`
 
 	organisationCountSelectSQL = `SELECT COUNT(*)
   FROM organisations s`
 
-	// The pieces ListWithOpen and CountWithOpen assemble. Each read's
-	// conditions land inside it, and the limit that cuts it to the rows a
-	// page could contain lands between its ORDER BY and the UNION — so the
-	// statement is built from parts rather than appended to.
-	organisationWithOpenCurrentSQL = `WITH candidates AS (
+	// The pieces the two-source reads assemble. Each read's conditions land
+	// inside it, and the limit that cuts it to the rows a page could contain
+	// lands between its ORDER BY and the UNION — so the statement is built
+	// from parts rather than appended to. The candidate sides are shared:
+	// List and ListWithOpen differ in which objects they take and in what
+	// they return, not in how they find them.
+	organisationCandidateCurrentSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
   -- against the current table's own indexed columns, so this side of the
   -- union is an index read and not a scan. Each side is parenthesised
@@ -57,7 +60,7 @@ const (
     FROM organisations s
    WHERE true
 `
-	organisationWithOpenCurrentDraftedSQL = `WITH candidates AS (
+	organisationCandidateCurrentDraftedSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
   -- against the current table's own indexed columns, so this side of the
   -- union is an index read and not a scan. Each side is parenthesised
@@ -70,31 +73,132 @@ const (
       ON d.org_id = s.org_id AND d.version_status = 'DRAFT'
    WHERE true
 `
-	organisationWithOpenDraftHeadSQL = `  )
+	organisationCandidatePendingSQL = `  )
   UNION ALL
-  -- The objects that have never had a version in effect, shown by the
-  -- draft that is still going through its workflow. One draft per object,
-  -- so the filter here needs no more care than the filter above: there is
-  -- nothing to choose between.
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
   (
-  SELECT d.org_id AS org_id
-    FROM organisations_history d
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.org_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM organisations c
-       WHERE c.org_id = d.org_id LIMIT 1
+       WHERE c.org_id = p.org_id LIMIT 1
     ) cur ON true
-   WHERE d.version_status = 'DRAFT'
-     AND cur.in_effect IS NULL
+   WHERE cur.in_effect IS NULL
 `
-	organisationWithOpenDraftTailSQL = `  )
+	organisationCandidatePendingDraftSQL = `  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('DRAFT')
+       ORDER BY h.org_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM organisations c
+       WHERE c.org_id = p.org_id LIMIT 1
+    ) cur ON true
+   WHERE cur.in_effect IS NULL
+`
+	organisationCandidatePendingRejectedSQL = `  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.org_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM organisations c
+       WHERE c.org_id = p.org_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM organisations_history d
+       WHERE d.org_id = p.org_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+`
+	organisationCandidateTailSQL = `  )
 )
+`
+	organisationListBodySQL = `SELECT v.org_id,
+       v.name,
+       v.country,
+       v.active,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+`
+	organisationListCountBodySQL = `SELECT COUNT(*)
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
 `
 	organisationWithOpenBodySQL = `SELECT v.org_id,
        v.name,
        v.country,
        v.active,
        v.version,
+       v.version_status,
        v.open_version,
+       v.open_status,
        v.open_actions,
        v.open_remark
   FROM (
@@ -103,13 +207,21 @@ const (
          (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
          CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
          s.version AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
          h.version AS open_version,
+         h.version_status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN organisations s ON s.org_id = k.org_id
-    LEFT JOIN organisations_history h
-           ON h.org_id = k.org_id AND h.version_status = 'DRAFT'
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
  WHERE true
 `
@@ -120,26 +232,62 @@ const (
          (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
          CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
          s.version AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
          h.version AS open_version,
+         h.version_status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN organisations s ON s.org_id = k.org_id
-    LEFT JOIN organisations_history h
-           ON h.org_id = k.org_id AND h.version_status = 'DRAFT'
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
  WHERE true
 `
 
 	// Reads the version of one Organisation that is in effect: its typed values,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	getOrganisationSQL = `SELECT s.org_id,
        s.name,
        s.country::text AS country,
        s.active,
-       s.version
+       s.version,
+       'EFFECTIVE'::text AS version_status
   FROM organisations s
  WHERE s.org_id = $1;`
+
+	// The last version rejected on an Organisation that has nothing in
+	// effect and nothing under way — the one row Get falls back to, so that an
+	// object whose only version was refused is an answer rather than a
+	// missing row.
+	//
+	// Both NOT EXISTS clauses matter. With a current row the object is what
+	// took effect and a refusal on top of it is history; with a draft it is
+	// still being decided on, and a refused earlier version is not what the
+	// object is either.
+	getOrganisationRejectedSQL = `SELECT h.org_id,
+       h.name,
+       h.country::text AS country,
+       h.active,
+       h.version,
+       'REJECTED'::text AS version_status
+  FROM organisations_history h
+ WHERE h.org_id = $1
+   AND h.version_status = 'REJECTED'
+   AND NOT EXISTS (
+     SELECT 1 FROM organisations c WHERE c.org_id = h.org_id)
+   AND NOT EXISTS (
+     SELECT 1 FROM organisations_history d
+      WHERE d.org_id = h.org_id AND d.version_status = 'DRAFT')
+ ORDER BY h.version DESC
+ LIMIT 1;`
 
 	// One page of the Organisation rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
@@ -149,7 +297,8 @@ const (
        s.name,
        s.country::text AS country,
        s.active,
-       s.version
+       s.version,
+       'EFFECTIVE'::text AS version_status
   FROM organisations s
  ORDER BY s.org_id
  LIMIT $1 OFFSET $2;`
@@ -160,18 +309,162 @@ const (
 	countOrganisationsSQL = `SELECT COUNT(*)
   FROM organisations s;`
 
-	// The version in effect together with the open draft, if there is one.
-	// Both sides are optional: an object whose first version is still going
-	// through its workflow has a draft and no current row, and an object nobody
-	// is changing has a current row and no draft. At most one draft can be
-	// open, which is what organisations_history_one_open enforces — so this join can
-	// match at most one history row and needs no ordering to choose between
-	// them.
+	// One page of Organisation objects as they stand: the version in effect
+	// where there is one, and the last version rejected on the object where the
+	// object never had one. version_status says which it is.
+	//
+	// This is what List sends unless the filter asks it not to. An object whose
+	// only version was refused is a real answer to "what is there" — leaving it
+	// out would make it indistinguishable from an object that does not exist —
+	// and Filter.IncludeRejected = false is how a caller asks for only what took
+	// effect, which is then the plain single-table read.
+	//
+	// Repo.List builds on these pieces rather than sending this exact statement:
+	// it puts its filter's conditions inside both of the reads the candidates are
+	// made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT
+	// on each of them.
+	listOrganisationsIncludingRejectedSQL = `WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.org_id AS org_id
+    FROM organisations s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.org_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM organisations c
+       WHERE c.org_id = p.org_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM organisations_history d
+       WHERE d.org_id = p.org_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT v.org_id,
+       v.name,
+       v.country,
+       v.active,
+       v.version,
+       v.version_status
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+   ORDER BY v.org_id
+ LIMIT $1 OFFSET $2;`
+
+	// How many Organisation objects a List with the same filter would return.
+	// It counts through the same subquery, so a page and its total cannot
+	// disagree about which objects exist.
+	countOrganisationsIncludingRejectedSQL = `WITH candidates AS (
+  -- The objects with a version in effect. The filter is applied here,
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
+  -- because each one carries its own ORDER BY and LIMIT when the page has
+  -- a limit to cut them to.
+  (
+  SELECT s.org_id AS org_id
+    FROM organisations s
+   WHERE true
+  )
+  UNION ALL
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
+  (
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('REJECTED')
+       ORDER BY h.org_id, h.version DESC
+    ) p
+    LEFT JOIN LATERAL (
+      SELECT 1 AS in_effect FROM organisations c
+       WHERE c.org_id = p.org_id LIMIT 1
+    ) cur ON true
+    LEFT JOIN LATERAL (
+      SELECT 1 AS drafted FROM organisations_history d
+       WHERE d.org_id = p.org_id AND d.version_status = 'DRAFT' LIMIT 1
+    ) dr ON true
+   WHERE cur.in_effect IS NULL
+     AND dr.drafted IS NULL
+  )
+)
+SELECT COUNT(*)
+  FROM (
+  SELECT k.org_id AS org_id,
+         CASE WHEN s.org_id IS NULL THEN h.name ELSE s.name END AS name,
+         (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
+         CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
+         COALESCE(s.version, h.version) AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status
+    FROM candidates k
+    LEFT JOIN organisations s ON s.org_id = k.org_id
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
+  ) v
+ WHERE true
+;`
+
+	// The version in effect together with the pending row, if there is one:
+	// the draft going through its workflow, or the last version rejected on an
+	// object that never took effect.
+	//
+	// Both sides are optional. An object whose first version is still being
+	// decided on has a pending row and no current row; one nobody is changing
+	// has a current row and nothing pending. A version rejected on top of one
+	// that is in effect is not pending — what the object is is the version in
+	// effect, and the refusal is in its history.
 	getOrganisationWithOpenSQL = `SELECT s.org_id,
        s.name,
        s.country::text AS country,
        s.active,
        s.version,
+       'EFFECTIVE'::text AS version_status,
        h.org_id AS open_org_id,
        h.version AS open_version,
        h.base_version AS open_base_version,
@@ -190,8 +483,14 @@ const (
        h.remark AS open_remark
   FROM (SELECT $1::text AS id) k
   LEFT JOIN organisations s ON s.org_id = k.id
-  LEFT JOIN organisations_history h ON h.org_id = k.id
-       AND h.version_status = 'DRAFT';`
+  LEFT JOIN LATERAL (
+    SELECT h.* FROM organisations_history h
+     WHERE h.org_id = k.id
+       AND h.version_status IN ('DRAFT', 'REJECTED')
+       AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+     ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+     LIMIT 1
+  ) h ON true;`
 
 	// One named version of one Organisation, whatever its status.
 	getOrganisationVersionSQL = `SELECT h.org_id,
@@ -433,15 +732,13 @@ SELECT h.org_id, h.name, h.country, h.active, h.version
  LIMIT 1;`
 
 	// One page of Organisation objects, in effect or not: the values of the
-	// version in effect where there is one, and of the open draft where there is
-	// not. One row per object either way, carrying both version numbers and the
-	// draft's decision trail and remark.
+	// version in effect where there is one, and of the pending row where there is
+	// not — the draft, or the last version rejected on the object. One row per
+	// object either way, carrying both version numbers, what the shown row is,
+	// and the pending row's status, decision trail and remark.
 	//
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
-	// statement: it puts its filter's conditions inside both of the reads the
-	// candidates are made of, and, where the page has a limit to cut at, an
-	// ORDER BY and a LIMIT on each of them — so a first page is two short
-	// indexed reads merged instead of one sort over every object.
+	// statement, the same way Repo.List does.
 	listOrganisationsWithOpenSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
   -- against the current table's own indexed columns, so this side of the
@@ -454,19 +751,24 @@ SELECT h.org_id, h.name, h.country, h.active, h.version
    WHERE true
   )
   UNION ALL
-  -- The objects that have never had a version in effect, shown by the
-  -- draft that is still going through its workflow. One draft per object,
-  -- so the filter here needs no more care than the filter above: there is
-  -- nothing to choose between.
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
   (
-  SELECT d.org_id AS org_id
-    FROM organisations_history d
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.org_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM organisations c
-       WHERE c.org_id = d.org_id LIMIT 1
+       WHERE c.org_id = p.org_id LIMIT 1
     ) cur ON true
-   WHERE d.version_status = 'DRAFT'
-     AND cur.in_effect IS NULL
+   WHERE cur.in_effect IS NULL
   )
 )
 SELECT v.org_id,
@@ -474,7 +776,9 @@ SELECT v.org_id,
        v.country,
        v.active,
        v.version,
+       v.version_status,
        v.open_version,
+       v.open_status,
        v.open_actions,
        v.open_remark
   FROM (
@@ -483,21 +787,28 @@ SELECT v.org_id,
          (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
          CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
          s.version AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
          h.version AS open_version,
+         h.version_status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN organisations s ON s.org_id = k.org_id
-    LEFT JOIN organisations_history h
-           ON h.org_id = k.org_id AND h.version_status = 'DRAFT'
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
  WHERE true
    ORDER BY v.org_id
  LIMIT $1 OFFSET $2;`
 
 	// How many Organisation objects a ListWithOpen with the same filter would
-	// return. It counts through the same subquery, so a page and its total
-	// cannot disagree about which objects exist.
+	// return, ignoring the page.
 	countOrganisationsWithOpenSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
   -- against the current table's own indexed columns, so this side of the
@@ -510,19 +821,24 @@ SELECT v.org_id,
    WHERE true
   )
   UNION ALL
-  -- The objects that have never had a version in effect, shown by the
-  -- draft that is still going through its workflow. One draft per object,
-  -- so the filter here needs no more care than the filter above: there is
-  -- nothing to choose between.
+  -- The objects with nothing in effect, each shown by its pending row:
+  -- its draft, or the last version rejected on it. The pick selects the
+  -- primary key and the filterable columns and nothing else — a history
+  -- row is wide, and the values a page shows are read once the page is
+  -- known.
   (
-  SELECT d.org_id AS org_id
-    FROM organisations_history d
+  SELECT p.org_id AS org_id
+    FROM (
+      SELECT DISTINCT ON (h.org_id) h.org_id, h.version_status, h.name
+        FROM organisations_history h
+       WHERE h.version_status IN ('DRAFT', 'REJECTED')
+       ORDER BY h.org_id, (h.version_status = 'REJECTED'), h.version DESC
+    ) p
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM organisations c
-       WHERE c.org_id = d.org_id LIMIT 1
+       WHERE c.org_id = p.org_id LIMIT 1
     ) cur ON true
-   WHERE d.version_status = 'DRAFT'
-     AND cur.in_effect IS NULL
+   WHERE cur.in_effect IS NULL
   )
 )
 SELECT COUNT(*)
@@ -532,13 +848,21 @@ SELECT COUNT(*)
          (CASE WHEN s.org_id IS NULL THEN h.country ELSE s.country END)::text AS country,
          CASE WHEN s.org_id IS NULL THEN h.active ELSE s.active END AS active,
          s.version AS version,
+         CASE WHEN s.org_id IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status,
          h.version AS open_version,
+         h.version_status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN organisations s ON s.org_id = k.org_id
-    LEFT JOIN organisations_history h
-           ON h.org_id = k.org_id AND h.version_status = 'DRAFT'
+    LEFT JOIN LATERAL (
+      SELECT h.* FROM organisations_history h
+       WHERE h.org_id = k.org_id
+         AND h.version_status IN ('DRAFT', 'REJECTED')
+         AND (h.version_status <> 'REJECTED' OR s.org_id IS NULL)
+       ORDER BY (h.version_status = 'REJECTED'), h.version DESC
+       LIMIT 1
+    ) h ON true
   ) v
  WHERE true
 ;`
@@ -550,10 +874,15 @@ SELECT COUNT(*)
 type OrganisationCurrent struct {
 	// Organisation is the object as organisations holds it.
 	Organisation *Organisation
-	// Version is the history version this row holds. The transactions that
+	// Version is the history version these values are. The transactions that
 	// version went through and whatever note travelled with it are on that
 	// history row, not copied here: GetVersion is what reads them.
 	Version int32
+	// VersionStatus is EFFECTIVE for the version in effect, which is what a
+	// row of organisations holds — and REJECTED when these are the values of
+	// the last version rejected on an object that never took effect, which
+	// the reads return rather than leaving the object out.
+	VersionStatus sdm.VersionStatus
 }
 
 // OrganisationVersion is one row of organisations_history: a full typed snapshot of
@@ -602,11 +931,12 @@ type OrganisationVersion struct {
 // reads the current tables through an outer join, where an object that only
 // has an open proposal has no current row at all.
 type organisationCurrentRow struct {
-	orgID   *string
-	name    *string
-	country *string
-	active  *bool
-	version *int32
+	orgID         *string
+	name          *string
+	country       *string
+	active        *bool
+	version       *int32
+	versionStatus *string
 }
 
 // dests returns the scan destinations of organisationCurrentSelectSQL's columns,
@@ -617,7 +947,7 @@ func (r *organisationCurrentRow) dests() []any {
 		&r.name,
 		&r.country,
 		&r.active,
-		&r.version,
+		&r.version, &r.versionStatus,
 	}
 }
 
@@ -642,8 +972,9 @@ func (r *organisationCurrentRow) current() (*OrganisationCurrent, error) {
 		m.Active = *r.active
 	}
 	return &OrganisationCurrent{
-		Organisation: m,
-		Version:      *r.version,
+		Organisation:  m,
+		Version:       *r.version,
+		VersionStatus: sdmTypedStatus(r.versionStatus),
 	}, nil
 }
 
@@ -741,9 +1072,19 @@ type OrganisationFilter struct {
 	// going through its workflow: true shows only the work in progress,
 	// false only what is settled, and nil — the zero value — shows both.
 	//
-	// List and Count ignore it: they read the current table, where no draft
-	// is visible.
+	// List and Count ignore it: what they answer is what is there, and a
+	// draft is not there yet.
 	OpenDraft *bool
+	// IncludeRejected decides whether an object that never took effect is
+	// shown — one whose only outcome was a refusal, which every read
+	// returns labelled REJECTED. Nil, the zero value, means yes.
+	//
+	// Leaving it on is the default because such an object exists and is
+	// findable: a read that dropped it would make it indistinguishable from
+	// one that was never proposed. Setting it to false is how a screen that
+	// only wants what took effect says so — and for List that is then the
+	// plain single-table read, with no second source at all.
+	IncludeRejected *bool
 }
 
 // conditions appends this filter's WHERE clause to b and returns the values to
@@ -770,12 +1111,12 @@ func (f OrganisationFilter) conditions(b *strings.Builder) []any {
 	return args
 }
 
-// The three places a with-open read applies this filter, as the column
-// names each one uses: the current row, the draft the candidates are taken
-// from, and the page itself.
+// The three places a two-source read applies this filter, as the column
+// names each one uses: the current row, the pending row the candidates are
+// taken from, and the page itself.
 func organisationCurrentColumn(col string) string { return "s." + col }
 
-func organisationDraftColumn(col string) string { return "d." + col }
+func organisationPendingColumn(col string) string { return "p." + col }
 
 // withOpenConditions appends this filter's value conditions to b, naming
 // each column the way qual does, and returns args with the values to bind
@@ -803,13 +1144,16 @@ func (f OrganisationFilter) withOpenConditions(b *strings.Builder, args []any, q
 // openConditions is withOpenConditions over the page itself, where the
 // values are the ones shown whichever side they came from, plus the one
 // condition that can only be applied here: whether the object has a draft.
-func (f OrganisationFilter) openConditions(b *strings.Builder, args []any) []any {
+//
+// withOpen says which read is asking. Only ListWithOpen offers OpenDraft,
+// because only it shows a draft at all.
+func (f OrganisationFilter) openConditions(b *strings.Builder, args []any, withOpen bool) []any {
 	args = f.withOpenConditions(b, args, func(col string) string { return "v." + col })
-	if f.OpenDraft != nil {
+	if withOpen && f.OpenDraft != nil {
 		if *f.OpenDraft {
-			b.WriteString("     AND v.open_version IS NOT NULL\n")
+			b.WriteString("     AND v.open_status = 'DRAFT'\n")
 		} else {
-			b.WriteString("     AND v.open_version IS NULL\n")
+			b.WriteString("     AND v.open_status IS DISTINCT FROM 'DRAFT'\n")
 		}
 	}
 	return args
@@ -845,21 +1189,43 @@ func (o OrganisationOrderBy) openColumn() string {
 	return "v.org_id"
 }
 
-// draftColumn is the same column of the open draft a with-open read shows
-// an object by when it has never had a version in effect. Ordering that
-// side of the read by it is ordering it by the values it will show.
-func (o OrganisationOrderBy) draftColumn() string {
+// pendingColumn is the same column of the pending row a two-source read
+// shows an object by when it has nothing in effect. Ordering that side of
+// the read by it is ordering it by the values it will show.
+func (o OrganisationOrderBy) pendingColumn() string {
 	switch o {
 	case OrganisationOrderByName:
-		return "d.name"
+		return "p.name"
 	}
-	return "d.org_id"
+	return "p.org_id"
 }
 
 // OrganisationOrder is how a List is sorted.
 type OrganisationOrder struct {
 	By   OrganisationOrderBy
 	Desc bool
+}
+
+// organisationListEffectiveOnly writes the plain single-table page: the
+// statement a current-row read was before it learned to answer about objects
+// that never took effect, and still is wherever that answer is not wanted.
+func organisationListEffectiveOnly(b *strings.Builder, filter OrganisationFilter, order OrganisationOrder, page sdm.Page) []any {
+	b.WriteString(organisationCurrentSelectSQL)
+	args := filter.conditions(b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(b, " OFFSET $%d", len(args))
+	}
+	return args
 }
 
 // OrganisationRepo is the data-access handle for Organisation. It holds no mutable
@@ -883,12 +1249,23 @@ func NewOrganisationRepo(db SdmDB) *OrganisationRepo {
 // caller who wants the typed methods rather than these ones can have them.
 func (r *OrganisationRepo) Queries() *sdmdb.Queries { return r.q }
 
-// Get reads the version of one Organisation that is in effect. One that has
-// never had a version applied — whose first proposal is still open — is not
-// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+// Get reads one Organisation as it stands: the version in effect, or — for an
+// object that never took effect — the last version rejected on it, with
+// VersionStatus saying which. An object whose first version is still going
+// through its workflow is neither, and reports pgx.ErrNoRows; GetWithOpen is
+// what sees it.
+//
+// The common path is one statement against organisations. The fallback runs
+// only when that found nothing, so an object that is in effect costs exactly
+// what it did before this read learned to answer about refusals.
 func (r *OrganisationRepo) Get(ctx context.Context, orgId string) (*OrganisationCurrent, error) {
 	var raw organisationCurrentRow
-	if err := r.db.QueryRow(ctx, getOrganisationSQL, orgId).Scan(raw.dests()...); err != nil {
+	err := r.db.QueryRow(ctx, getOrganisationSQL, orgId).Scan(raw.dests()...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		raw = organisationCurrentRow{}
+		err = r.db.QueryRow(ctx, getOrganisationRejectedSQL, orgId).Scan(raw.dests()...)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return raw.current()
@@ -924,28 +1301,38 @@ func (r *OrganisationRepo) GetWithOpen(ctx context.Context, orgId string) (*Orga
 	return current, proposal, nil
 }
 
-// List reads one page of the Organisation versions in effect, narrowed by filter
+// List reads one page of Organisation objects as they stand, narrowed by filter
 // and sorted by order. Both are closed sets of indexed columns, so a page is
-// an index scan rather than a sort over the table; the zero OrganisationFilter
+// an index read rather than a sort over the table; the zero OrganisationFilter
 // narrows nothing and the zero OrganisationOrder sorts by primary key.
+//
+// "As they stand" is the version in effect where there is one, and the last
+// version rejected on the object where the object never had one —
+// OrganisationCurrent.VersionStatus says which. An object that was refused
+// exists and is findable, so leaving it out of this read would make it
+// indistinguishable from one that was never proposed. An object whose first
+// version is still going through its workflow is not here: a draft is not
+// what the object is yet, and ListWithOpen is what shows it.
+//
+// OrganisationFilter.IncludeRejected = false asks for only what took effect,
+// and is then the plain single-table read — one statement, one table, no
+// second source to merge.
 //
 // A zero page.Limit returns every matching row.
 func (r *OrganisationRepo) List(ctx context.Context, filter OrganisationFilter, order OrganisationOrder, page sdm.Page) ([]OrganisationCurrent, error) {
 	var b strings.Builder
-	b.WriteString(organisationCurrentSelectSQL)
-	args := filter.conditions(&b)
-	b.WriteString("\n ORDER BY ")
-	b.WriteString(order.By.column())
-	if order.Desc {
-		b.WriteString(" DESC")
-	}
-	if page.Limit > 0 {
-		args = append(args, page.Limit)
-		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
-	}
-	if page.Offset > 0 {
-		args = append(args, page.Offset)
-		fmt.Fprintf(&b, " OFFSET $%d", len(args))
+	var args []any
+	if filter.IncludeRejected != nil && !*filter.IncludeRejected {
+		args = organisationListEffectiveOnly(&b, filter, order, page)
+	} else {
+		side := int32(0)
+		if page.Limit > 0 {
+			side = page.Limit + page.Offset
+		}
+		args = organisationCandidates(&b, filter, order, false, side)
+		b.WriteString(organisationListBodySQL)
+		args = filter.openConditions(&b, args, false)
+		args = organisationPage(&b, args, order, page)
 	}
 	rows, err := r.db.Query(ctx, b.String(), args...)
 	if err != nil {
@@ -968,11 +1355,19 @@ func (r *OrganisationRepo) List(ctx context.Context, filter OrganisationFilter, 
 }
 
 // Count is how many Organisation objects a List with the same filter would
-// return, ignoring the page.
+// return, ignoring the page. It counts through the same sources, so a page
+// and its total cannot disagree about which objects exist.
 func (r *OrganisationRepo) Count(ctx context.Context, filter OrganisationFilter) (int64, error) {
 	var b strings.Builder
-	b.WriteString(organisationCountSelectSQL)
-	args := filter.conditions(&b)
+	var args []any
+	if filter.IncludeRejected != nil && !*filter.IncludeRejected {
+		b.WriteString(organisationCountSelectSQL)
+		args = filter.conditions(&b)
+	} else {
+		args = organisationCandidates(&b, filter, OrganisationOrder{}, false, 0)
+		b.WriteString(organisationListCountBodySQL)
+		args = filter.openConditions(&b, args, false)
+	}
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err
@@ -981,24 +1376,32 @@ func (r *OrganisationRepo) Count(ctx context.Context, filter OrganisationFilter)
 }
 
 // OrganisationListed is one Organisation as ListWithOpen shows it: the values of
-// the version in effect, or of the draft that is going through its workflow
-// where there is no version in effect yet.
+// the version in effect, or of the pending row where there is no version in
+// effect — the draft going through its workflow, or the last version rejected
+// on the object.
 //
-// Which of the two it is, is what the two version numbers say. Version is set
-// when a version is in effect and OpenVersion when a draft is open; both are
-// set for an object with a change under way, and the values shown are then
-// the ones in effect rather than the proposed ones.
+// VersionStatus says which of the three it is, and the two version numbers
+// say the rest. Version is set when a version is in effect and OpenVersion
+// when there is a pending row; both are set for an object in effect with a
+// change under way, and the values shown are then the ones in effect.
 type OrganisationListed struct {
 	// Organisation holds the values shown.
 	Organisation *Organisation
+	// VersionStatus is what the shown values are: EFFECTIVE, DRAFT or
+	// REJECTED.
+	VersionStatus sdm.VersionStatus
 	// Version is the version in effect, nil for an object that has none.
 	Version *int32
-	// OpenVersion is the draft going through its workflow, nil where there is
-	// none. A version that was rejected is not one: it is kept in the history
-	// and nothing about it is open.
+	// OpenVersion is the pending row: the draft, or the last version rejected
+	// on an object that never took effect. Nil where there is neither, and nil
+	// for a version rejected on top of one that is in effect — what the object
+	// is is the version in effect, and the refusal is in its history.
 	OpenVersion *int32
-	// OpenActions is the draft's decision trail, and OpenRemark the note it
-	// carries. A decision's own note is on its action, not here.
+	// OpenStatus is that row's own status, DRAFT or REJECTED, empty when
+	// there is no pending row.
+	OpenStatus sdm.VersionStatus
+	// OpenActions is its decision trail, and OpenRemark the note it carries.
+	// A decision's own note is on its action, not here.
 	OpenActions []sdm.Action
 	OpenRemark  *string
 }
@@ -1007,14 +1410,16 @@ type OrganisationListed struct {
 // nullable: the values come from whichever side of the read has them, and both
 // sides are optional.
 type organisationListedRow struct {
-	orgID       *string
-	name        *string
-	country     *string
-	active      *bool
-	version     *int32
-	openVersion *int32
-	openActions []byte
-	openRemark  *string
+	orgID         *string
+	name          *string
+	country       *string
+	active        *bool
+	version       *int32
+	versionStatus *string
+	openVersion   *int32
+	openStatus    *string
+	openActions   []byte
+	openRemark    *string
 }
 
 // dests returns the scan destinations of organisationWithOpenBodySQL's
@@ -1025,11 +1430,12 @@ func (r *organisationListedRow) dests() []any {
 		&r.name,
 		&r.country,
 		&r.active,
-		&r.version, &r.openVersion, &r.openActions, &r.openRemark,
+		&r.version, &r.versionStatus,
+		&r.openVersion, &r.openStatus, &r.openActions, &r.openRemark,
 	}
 }
 
-// listed rebuilds the Organisation and its two version numbers.
+// listed rebuilds the Organisation and its bookkeeping.
 func (r *organisationListedRow) listed() (*OrganisationListed, error) {
 	m := &Organisation{}
 	if r.orgID != nil {
@@ -1049,54 +1455,68 @@ func (r *organisationListedRow) listed() (*OrganisationListed, error) {
 		return nil, err
 	}
 	return &OrganisationListed{
-		Organisation: m,
-		Version:      r.version,
-		OpenVersion:  r.openVersion,
-		OpenActions:  actions,
-		OpenRemark:   r.openRemark,
+		Organisation:  m,
+		VersionStatus: sdmTypedStatus(r.versionStatus),
+		Version:       r.version,
+		OpenVersion:   r.openVersion,
+		OpenStatus:    sdmTypedStatus(r.openStatus),
+		OpenActions:   actions,
+		OpenRemark:    r.openRemark,
 	}, nil
 }
 
-// organisationWithOpenCandidates writes the two reads a with-open reader takes
-// its objects from and returns the values to bind. side is how many rows each
-// read may return; 0 leaves both uncut, which is what a read without a limit
-// and a read narrowing on whether there is a draft both need.
-func organisationWithOpenCandidates(b *strings.Builder, filter OrganisationFilter, order OrganisationOrder, side int32) []any {
+// organisationCandidates writes the two reads a two-source reader takes its
+// objects from and returns the values to bind.
+//
+// withOpen is true for ListWithOpen, which takes every object with a pending
+// row, and false for List, which takes only the ones whose pending row is a
+// rejection — a draft is work in progress, and what List answers is what is
+// there. side is how many rows each read may return; 0 leaves both uncut.
+func organisationCandidates(b *strings.Builder, filter OrganisationFilter, order OrganisationOrder, withOpen bool, side int32) []any {
 	var args []any
 	// A read showing only the objects with a draft is answered entirely by
 	// objects that have one, so the current side is joined against the drafts
 	// rather than read whole. It cannot be cut to a page, though: whether an
 	// object has a draft is not on the current row, so which of these objects
-	// the filter keeps is not known until the drafts are joined on.
-	if filter.OpenDraft != nil && *filter.OpenDraft {
-		b.WriteString(organisationWithOpenCurrentDraftedSQL)
+	// the filter keeps is not known until the pending rows are joined on.
+	if withOpen && filter.OpenDraft != nil && *filter.OpenDraft {
+		b.WriteString(organisationCandidateCurrentDraftedSQL)
 	} else {
-		b.WriteString(organisationWithOpenCurrentSQL)
+		b.WriteString(organisationCandidateCurrentSQL)
 	}
 	args = filter.withOpenConditions(b, args, organisationCurrentColumn)
 	if side > 0 {
-		organisationWithOpenCut(b, order, order.By.column(), "s.org_id")
+		organisationCut(b, order, order.By.column(), "s.org_id")
 		args = append(args, side)
 		fmt.Fprintf(b, " LIMIT $%d\n", len(args))
 	}
 
-	b.WriteString(organisationWithOpenDraftHeadSQL)
-	args = filter.withOpenConditions(b, args, organisationDraftColumn)
+	// The pending side, with the pick narrowed to the statuses this reader
+	// shows. That is a condition on the row the pick returned, which is why
+	// it can be applied at all.
+	switch {
+	case !withOpen:
+		b.WriteString(organisationCandidatePendingRejectedSQL)
+	case filter.IncludeRejected != nil && !*filter.IncludeRejected:
+		b.WriteString(organisationCandidatePendingDraftSQL)
+	default:
+		b.WriteString(organisationCandidatePendingSQL)
+	}
+	args = filter.withOpenConditions(b, args, organisationPendingColumn)
 	if side > 0 {
-		organisationWithOpenCut(b, order, order.By.draftColumn(), "d.org_id")
+		organisationCut(b, order, order.By.pendingColumn(), "p.org_id")
 		args = append(args, side)
 		fmt.Fprintf(b, " LIMIT $%d\n", len(args))
 	}
-	b.WriteString(organisationWithOpenDraftTailSQL)
+	b.WriteString(organisationCandidateTailSQL)
 	return args
 }
 
-// organisationWithOpenCut writes one side's ORDER BY. The primary key breaks a
-// tie, in the same direction, so that the two sides and the merge over them
-// agree on the order completely: without it, rows with equal sort keys could
-// be cut from one side and kept by the merge, and a full page would come back
-// short.
-func organisationWithOpenCut(b *strings.Builder, order OrganisationOrder, col, pk string) {
+// organisationCut writes one side's ORDER BY. The primary key breaks a tie, in
+// the same direction, so that the two sides and the merge over them agree on
+// the order completely: without it, rows with equal sort keys could be cut
+// from one side and kept by the merge, and a full page would come back short.
+func organisationCut(b *strings.Builder, order OrganisationOrder, col, pk string) {
 	dir := ""
 	if order.Desc {
 		dir = " DESC"
@@ -1111,25 +1531,38 @@ func organisationWithOpenCut(b *strings.Builder, order OrganisationOrder, col, p
 	}
 }
 
+// organisationPage writes the ORDER BY, LIMIT and OFFSET of a two-source read's
+// outer query onto b.
+func organisationPage(b *strings.Builder, args []any, order OrganisationOrder, page sdm.Page) []any {
+	organisationCut(b, order, order.By.openColumn(), "v.org_id")
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(b, " OFFSET $%d", len(args))
+	}
+	return args
+}
+
 // ListWithOpen reads one page of Organisation objects whether or not they have a
-// version in effect — which List cannot do, because it reads the current
-// table and an object whose first version is still going through its workflow
-// has no row there yet.
+// version in effect, with the pending row alongside: the draft going through
+// its workflow, or the last version rejected on an object that never took
+// effect.
 //
-// The values shown are the ones in effect where a version is, and the open
-// draft's where none is. An object whose only version was rejected is in
-// neither: nothing is in effect and nothing is under way. The filter and the
-// order apply to the values as shown, so a page reads the same way whichever
-// side a given row's values came from.
+// The values shown are the ones in effect where a version is and the pending
+// row's where none is, and OrganisationListed.VersionStatus says which. The
+// filter and the order apply to the values as shown, so a page reads the same
+// way whichever side a given row's values came from.
 //
-// OrganisationFilter.OpenDraft narrows on whether there is a draft at all,
-// which is how a caller shows only the work in progress, or only what is
-// settled.
+// OrganisationFilter.OpenDraft narrows on whether there is a draft, which is how
+// a caller shows only the work in progress; IncludeRejected = false leaves out
+// the objects that never took effect.
 //
-// A page with a limit that does not narrow on that is read as two indexed,
-// ordered, limited reads merged — the objects in effect and the objects that
-// have never been — so its cost follows the size of the page and the number
-// of drafts, not the size of the table.
+// A page with a limit that narrows on neither is read as two indexed, ordered,
+// limited reads merged, so its cost follows the size of the page and the
+// amount of work in progress, not the size of the table.
 func (r *OrganisationRepo) ListWithOpen(ctx context.Context, filter OrganisationFilter, order OrganisationOrder, page sdm.Page) ([]OrganisationListed, error) {
 	var b strings.Builder
 	// Each side has to carry the rows this page skips as well as the ones it
@@ -1138,18 +1571,10 @@ func (r *OrganisationRepo) ListWithOpen(ctx context.Context, filter Organisation
 	if page.Limit > 0 && filter.OpenDraft == nil {
 		side = page.Limit + page.Offset
 	}
-	args := organisationWithOpenCandidates(&b, filter, order, side)
+	args := organisationCandidates(&b, filter, order, true, side)
 	b.WriteString(organisationWithOpenBodySQL)
-	args = filter.openConditions(&b, args)
-	organisationWithOpenCut(&b, order, order.By.openColumn(), "v.org_id")
-	if page.Limit > 0 {
-		args = append(args, page.Limit)
-		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
-	}
-	if page.Offset > 0 {
-		args = append(args, page.Offset)
-		fmt.Fprintf(&b, " OFFSET $%d", len(args))
-	}
+	args = filter.openConditions(&b, args, true)
+	args = organisationPage(&b, args, order, page)
 	rows, err := r.db.Query(ctx, b.String(), args...)
 	if err != nil {
 		return nil, err
@@ -1177,9 +1602,9 @@ func (r *OrganisationRepo) ListWithOpen(ctx context.Context, filter Organisation
 // narrows both, so counting a narrowed set costs what reading it costs.
 func (r *OrganisationRepo) CountWithOpen(ctx context.Context, filter OrganisationFilter) (int64, error) {
 	var b strings.Builder
-	args := organisationWithOpenCandidates(&b, filter, OrganisationOrder{}, 0)
+	args := organisationCandidates(&b, filter, OrganisationOrder{}, true, 0)
 	b.WriteString(organisationCountWithOpenBodySQL)
-	args = filter.openConditions(&b, args)
+	args = filter.openConditions(&b, args, true)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err
@@ -1187,20 +1612,21 @@ func (r *OrganisationRepo) CountWithOpen(ctx context.Context, filter Organisatio
 	return total, nil
 }
 
-// organisationProposed copies the proposed values into a fresh Organisation with
-// the identity from the parameter, so the proposal is written against the
-// object the caller named whatever the message says.
+// organisationProposed copies the proposed values into a fresh Organisation whose
+// identity is the one the caller named, so a proposal is written against the
+// object the parameter says and not whatever the message happens to hold.
 //
 // Field by field, and not by copying the message: a proto message carries
 // state of its own that must not be duplicated.
-func organisationProposed(orgId string, proposedShared *Organisation) *Organisation {
+func organisationProposed(orgId string, model *Organisation) *Organisation {
 	m := &Organisation{}
 	m.OrgId = orgId
-	if proposedShared != nil {
-		m.Name = proposedShared.Name
-		m.Country = proposedShared.Country
-		m.Active = proposedShared.Active
+	if model == nil {
+		return m
 	}
+	m.Name = model.Name
+	m.Country = model.Country
+	m.Active = model.Active
 	return m
 }
 
@@ -1232,9 +1658,13 @@ func organisationDraftArgs(m *Organisation, version int32, base *int32, actor, o
 // It reports sdm.ErrDraftOpen when the object already has a draft going
 // through its workflow. One at a time: finish the one that is there, or
 // discard it.
-func (r *OrganisationRepo) ProposeVersion(ctx context.Context, orgId string, proposedShared *Organisation, opts ...sdm.WriteOption) (int32, error) {
+//
+// The identity comes from the orgId parameter. Whatever model says in that
+// field is ignored, so a caller cannot propose a change to one object out of a
+// message it read for another.
+func (r *OrganisationRepo) ProposeVersion(ctx context.Context, orgId string, model *Organisation, opts ...sdm.WriteOption) (int32, error) {
 	o := sdm.ApplyWriteOptions(opts)
-	m := organisationProposed(orgId, proposedShared)
+	m := organisationProposed(orgId, model)
 	var version int32
 	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
 		// The lock serialises two proposals of the same object, so they cannot
@@ -1325,6 +1755,10 @@ func organisationAdoptArgs(orgId string, version int32, base *int32, outcome sdm
 // ends it the other way: the draft becomes REJECTED and the current row is
 // untouched. sdm.StepOngoing leaves the version where it is.
 //
+// Either of the first two on a version that is not a draft is
+// sdm.ErrMarkedNotDraft, and nothing is written: a version has one
+// workflow, and once it has taken effect there is nothing left to end.
+//
 // Where the status comes from is the application's business. ApplyStep takes
 // it as an argument and never reads it out of an event, because an
 // application's own statuses and the chain's need not be the same set — and
@@ -1401,8 +1835,22 @@ func (r *OrganisationRepo) ApplyStep(ctx context.Context, orgId string, version 
 		// The same event again. Not an error — a replayed stream and a retried
 		// handler both reach it — but there is nothing left to do, and
 		// appending a second identical decision would be a lie about the trail.
+		//
+		// This is decided before anything below, so replaying an event that
+		// ended a workflow is still a no-op rather than an error about
+		// ending it twice.
 		if replay {
 			return nil
+		}
+
+		// A status that ends a workflow can only end a draft's. On a version
+		// that is already in effect there is nothing to end: a value that would
+		// reject it cannot, because the object exists and other rows may
+		// already point at it, and one that would take it effective has nothing
+		// to do. The rest of a business flow is unmarked statuses.
+		if outcome != sdm.StepOngoing && sdm.VersionStatus(vs) != sdm.StatusDraft {
+			return fmt.Errorf("%w: organisations_history %v version %d is %s, and %s ends a workflow",
+				sdm.ErrMarkedNotDraft, orgId, version, vs, string(outcome))
 		}
 
 		stmt, withData := stepOrganisationDraftSQL, false
@@ -1433,12 +1881,6 @@ func (r *OrganisationRepo) ApplyStep(ctx context.Context, orgId string, version 
 
 		switch outcome {
 		case sdm.StepEffective:
-			if sdm.VersionStatus(vs) == sdm.StatusEffective {
-				// Already in effect: the step moved the application's status and
-				// nothing else, so the current row only has to follow.
-				_, err := tx.Exec(ctx, upsertOrganisationCurrentSQL, key, version)
-				return err
-			}
 			// The draft is about to take effect, so it must still be a change to
 			// the version that is in effect now. If another version took effect
 			// while this one was being decided on, applying it would discard
@@ -1462,10 +1904,6 @@ func (r *OrganisationRepo) ApplyStep(ctx context.Context, orgId string, version 
 				return err
 			}
 		case sdm.StepRejected:
-			if sdm.VersionStatus(vs) != sdm.StatusDraft {
-				return fmt.Errorf("%w: organisations_history %v version %d is in effect and cannot be rejected",
-					sdm.ErrBadTransition, orgId, version)
-			}
 			if _, err := tx.Exec(ctx, rejectOrganisationVersionSQL, key, version); err != nil {
 				return err
 			}
@@ -1581,7 +2019,8 @@ const (
   FROM ledgers s`
 
 	// Reads the version of one Ledger that is in effect: the typed values of both tiers,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	getLedgerSQL = `SELECT s.ledger_id,
        s.account_ref,
        s.org_id,
@@ -1823,6 +2262,28 @@ type LedgerOrder struct {
 	Desc bool
 }
 
+// ledgerListEffectiveOnly writes the plain single-table page: the
+// statement a current-row read was before it learned to answer about objects
+// that never took effect, and still is wherever that answer is not wanted.
+func ledgerListEffectiveOnly(b *strings.Builder, filter LedgerFilter, order LedgerOrder, page sdm.Page) []any {
+	b.WriteString(ledgerCurrentSelectSQL)
+	args := filter.conditions(b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(b, " OFFSET $%d", len(args))
+	}
+	return args
+}
+
 // LedgerRepo is the data-access handle for Ledger. It holds no mutable
 // state and is safe for concurrent use; who is acting travels on the ctx (see
 // sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
@@ -1844,9 +2305,7 @@ func NewLedgerRepo(db SdmDB) *LedgerRepo {
 // caller who wants the typed methods rather than these ones can have them.
 func (r *LedgerRepo) Queries() *sdmdb.Queries { return r.q }
 
-// Get reads the version of one Ledger that is in effect. One that has
-// never had a version applied — whose first proposal is still open — is not
-// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+// Get reads one Ledger, reporting pgx.ErrNoRows when there is no such row.
 func (r *LedgerRepo) Get(ctx context.Context, ledgerId string) (*LedgerCurrent, error) {
 	var raw ledgerCurrentRow
 	if err := r.db.QueryRow(ctx, getLedgerSQL, ledgerId).Scan(raw.dests()...); err != nil {
@@ -1855,29 +2314,16 @@ func (r *LedgerRepo) Get(ctx context.Context, ledgerId string) (*LedgerCurrent, 
 	return raw.current()
 }
 
-// List reads one page of the Ledger versions in effect, narrowed by filter
+// List reads one page of Ledger objects as they stand, narrowed by filter
 // and sorted by order. Both are closed sets of indexed columns, so a page is
-// an index scan rather than a sort over the table; the zero LedgerFilter
+// an index read rather than a sort over the table; the zero LedgerFilter
 // narrows nothing and the zero LedgerOrder sorts by primary key.
 //
 // A zero page.Limit returns every matching row.
 func (r *LedgerRepo) List(ctx context.Context, filter LedgerFilter, order LedgerOrder, page sdm.Page) ([]LedgerCurrent, error) {
 	var b strings.Builder
-	b.WriteString(ledgerCurrentSelectSQL)
-	args := filter.conditions(&b)
-	b.WriteString("\n ORDER BY ")
-	b.WriteString(order.By.column())
-	if order.Desc {
-		b.WriteString(" DESC")
-	}
-	if page.Limit > 0 {
-		args = append(args, page.Limit)
-		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
-	}
-	if page.Offset > 0 {
-		args = append(args, page.Offset)
-		fmt.Fprintf(&b, " OFFSET $%d", len(args))
-	}
+	var args []any
+	args = ledgerListEffectiveOnly(&b, filter, order, page)
 	rows, err := r.db.Query(ctx, b.String(), args...)
 	if err != nil {
 		return nil, err
@@ -1899,11 +2345,13 @@ func (r *LedgerRepo) List(ctx context.Context, filter LedgerFilter, order Ledger
 }
 
 // Count is how many Ledger objects a List with the same filter would
-// return, ignoring the page.
+// return, ignoring the page. It counts through the same sources, so a page
+// and its total cannot disagree about which objects exist.
 func (r *LedgerRepo) Count(ctx context.Context, filter LedgerFilter) (int64, error) {
 	var b strings.Builder
+	var args []any
 	b.WriteString(ledgerCountSelectSQL)
-	args := filter.conditions(&b)
+	args = filter.conditions(&b)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err
@@ -2024,7 +2472,8 @@ const (
   FROM devices s`
 
 	// Reads the version of one Device that is in effect: its typed values,
-	// and which version they are.
+	// which version they are, and the label EFFECTIVE, which is what a row of
+	// this table always is.
 	getDeviceSQL = `SELECT s.device_id,
        s.owner,
        s.label,
@@ -2232,6 +2681,28 @@ type DeviceOrder struct {
 	Desc bool
 }
 
+// deviceListEffectiveOnly writes the plain single-table page: the
+// statement a current-row read was before it learned to answer about objects
+// that never took effect, and still is wherever that answer is not wanted.
+func deviceListEffectiveOnly(b *strings.Builder, filter DeviceFilter, order DeviceOrder, page sdm.Page) []any {
+	b.WriteString(deviceCurrentSelectSQL)
+	args := filter.conditions(b)
+	b.WriteString("\n ORDER BY ")
+	b.WriteString(order.By.column())
+	if order.Desc {
+		b.WriteString(" DESC")
+	}
+	if page.Limit > 0 {
+		args = append(args, page.Limit)
+		fmt.Fprintf(b, "\n LIMIT $%d", len(args))
+	}
+	if page.Offset > 0 {
+		args = append(args, page.Offset)
+		fmt.Fprintf(b, " OFFSET $%d", len(args))
+	}
+	return args
+}
+
 // DeviceRepo is the data-access handle for Device. It holds no mutable
 // state and is safe for concurrent use; who is acting travels on the ctx (see
 // sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.
@@ -2253,9 +2724,7 @@ func NewDeviceRepo(db SdmDB) *DeviceRepo {
 // caller who wants the typed methods rather than these ones can have them.
 func (r *DeviceRepo) Queries() *sdmdb.Queries { return r.q }
 
-// Get reads the version of one Device that is in effect. One that has
-// never had a version applied — whose first proposal is still open — is not
-// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.
+// Get reads one Device, reporting pgx.ErrNoRows when there is no such row.
 func (r *DeviceRepo) Get(ctx context.Context, deviceId string) (*DeviceCurrent, error) {
 	var raw deviceCurrentRow
 	if err := r.db.QueryRow(ctx, getDeviceSQL, deviceId).Scan(raw.dests()...); err != nil {
@@ -2264,29 +2733,16 @@ func (r *DeviceRepo) Get(ctx context.Context, deviceId string) (*DeviceCurrent, 
 	return raw.current()
 }
 
-// List reads one page of the Device versions in effect, narrowed by filter
+// List reads one page of Device objects as they stand, narrowed by filter
 // and sorted by order. Both are closed sets of indexed columns, so a page is
-// an index scan rather than a sort over the table; the zero DeviceFilter
+// an index read rather than a sort over the table; the zero DeviceFilter
 // narrows nothing and the zero DeviceOrder sorts by primary key.
 //
 // A zero page.Limit returns every matching row.
 func (r *DeviceRepo) List(ctx context.Context, filter DeviceFilter, order DeviceOrder, page sdm.Page) ([]DeviceCurrent, error) {
 	var b strings.Builder
-	b.WriteString(deviceCurrentSelectSQL)
-	args := filter.conditions(&b)
-	b.WriteString("\n ORDER BY ")
-	b.WriteString(order.By.column())
-	if order.Desc {
-		b.WriteString(" DESC")
-	}
-	if page.Limit > 0 {
-		args = append(args, page.Limit)
-		fmt.Fprintf(&b, "\n LIMIT $%d", len(args))
-	}
-	if page.Offset > 0 {
-		args = append(args, page.Offset)
-		fmt.Fprintf(&b, " OFFSET $%d", len(args))
-	}
+	var args []any
+	args = deviceListEffectiveOnly(&b, filter, order, page)
 	rows, err := r.db.Query(ctx, b.String(), args...)
 	if err != nil {
 		return nil, err
@@ -2308,11 +2764,13 @@ func (r *DeviceRepo) List(ctx context.Context, filter DeviceFilter, order Device
 }
 
 // Count is how many Device objects a List with the same filter would
-// return, ignoring the page.
+// return, ignoring the page. It counts through the same sources, so a page
+// and its total cannot disagree about which objects exist.
 func (r *DeviceRepo) Count(ctx context.Context, filter DeviceFilter) (int64, error) {
 	var b strings.Builder
+	var args []any
 	b.WriteString(deviceCountSelectSQL)
-	args := filter.conditions(&b)
+	args = filter.conditions(&b)
 	var total int64
 	if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil {
 		return 0, err

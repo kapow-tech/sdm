@@ -177,12 +177,12 @@ func TestConstraints(t *testing.T) {
 	t.Run("check", func(t *testing.T) {
 		m := sampleInvoice(uniqueID("inv"), orgID)
 		m.Currency = "inr" // (sdm.check) = "currency = upper(currency)"
-		if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err == nil {
+		if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m); err == nil {
 			t.Error("a lower-case currency was accepted; the CHECK constraint should refuse it")
 		}
 		m2 := sampleInvoice(uniqueID("inv"), orgID)
 		m2.LineCount = -1 // (sdm.check) = "line_count >= 0"
-		if _, err := repo.ProposeVersion(ctx, m2.InvoiceId, m2, m2); err == nil {
+		if _, err := repo.ProposeVersion(ctx, m2.InvoiceId, m2); err == nil {
 			t.Error("a negative line_count was accepted; the CHECK constraint should refuse it")
 		}
 	})
@@ -190,14 +190,14 @@ func TestConstraints(t *testing.T) {
 	t.Run("not null", func(t *testing.T) {
 		m := sampleInvoice(uniqueID("inv"), orgID)
 		m.Metadata = "" // (sdm.json), declared without optional, so NOT NULL
-		if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err == nil {
+		if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m); err == nil {
 			t.Error("an absent metadata document was accepted; the column is NOT NULL")
 		}
 	})
 
 	t.Run("foreign key", func(t *testing.T) {
 		m := sampleInvoice(uniqueID("inv"), "no-such-org")
-		v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+		v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 		if err != nil {
 			// The history table carries no foreign keys — a version naming a
 			// party that does not exist has to be storable so it can be
@@ -360,7 +360,7 @@ func TestGetWithOpen(t *testing.T) {
 
 	m2 := proto.Clone(m).(*registry.Invoice)
 	m2.LineCount = 9
-	v2, err := repo.ProposeVersion(ctx, id, m, m2)
+	v2, err := repo.ProposeVersion(ctx, id, m2)
 	if err != nil {
 		t.Fatal(err)
 	}

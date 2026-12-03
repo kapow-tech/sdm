@@ -144,6 +144,19 @@ func (n typedNames) OpenIndex() string { return n.History + "_one_open" }
 // AsOfIndex backs AsOf: the as-of-date lookup over the closed version periods.
 func (n typedNames) AsOfIndex() string { return n.History + "_effective_idx" }
 
+// PendingIndex backs the pending row — the one version a read shows an object
+// by when it has nothing in effect: its draft, or the last version rejected on
+// it. Partial on exactly those two statuses, and in the order the pick is
+// made, so the pick is a scan of this index rather than a sort.
+func (n typedNames) PendingIndex() string { return n.History + "_pending_idx" }
+
+// RejectedIndex backs the one pick that reads only rejections: the objects
+// List adds to the current table, the ones whose outcome was a refusal. The
+// pending index cannot serve it — its predicate covers drafts as well, so
+// narrowing to rejections inside it is a filter and not a seek, and Postgres
+// reaches for a scan of the whole history instead.
+func (n typedNames) RejectedIndex() string { return n.History + "_rejected_idx" }
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Field partitions
 // ─────────────────────────────────────────────────────────────────────────────

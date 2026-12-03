@@ -22,7 +22,7 @@ func TestApplyStepIsSafeTwice(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,8 +81,9 @@ func TestApplyStepIsSafeTwice(t *testing.T) {
 	}
 
 	// A step with no transaction hash at all is never a replay: there is
-	// nothing to recognise it by, so it is recorded.
-	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+	// nothing to recognise it by, so it is recorded. An unmarked status,
+	// because the version has taken effect and its workflow is over.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_SELLER_APPROVED, nil,
 		sdm.Action{Decision: "LOCAL"}); err != nil {
 		t.Fatal(err)
 	}
@@ -198,8 +199,25 @@ func TestRecoveryIntoEmptyDatabase(t *testing.T) {
 			sdm.Action{Decision: "REFUSED", TxHash: txHash("rec-rej", m.InvoiceId)}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := repo.Get(ctx, m.InvoiceId); err == nil {
-			t.Error("a rejected first version left a current row")
+		// Nothing is in effect, and Get says so by labelling what it returns.
+		cur, err := repo.Get(ctx, m.InvoiceId)
+		if err != nil {
+			t.Fatalf("Get after a refused first version: %v, want the refused version", err)
+		}
+		if cur.VersionStatus != sdm.StatusRejected {
+			t.Errorf("Get returned version_status %q, want REJECTED", cur.VersionStatus)
+		}
+		if cur.Version != 1 || cur.Invoice.LineCount != m.LineCount {
+			t.Errorf("Get returned version %d with line_count %d, want 1 and %d",
+				cur.Version, cur.Invoice.LineCount, m.LineCount)
+		}
+		var live int
+		if err := pool.QueryRow(ctx,
+			`SELECT count(*) FROM invoices WHERE invoice_id = $1`, m.InvoiceId).Scan(&live); err != nil {
+			t.Fatal(err)
+		}
+		if live != 0 {
+			t.Errorf("a refused first version left %d current row(s)", live)
 		}
 		v, err := repo.GetVersion(ctx, m.InvoiceId, 1)
 		if err != nil {
@@ -209,7 +227,7 @@ func TestRecoveryIntoEmptyDatabase(t *testing.T) {
 			t.Errorf("version_status is %q, want REJECTED", v.VersionStatus)
 		}
 		// The number is kept, so the next proposal is 2.
-		next, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+		next, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -239,7 +257,7 @@ func TestEffectiveDateFromTheApplier(t *testing.T) {
 	// A date that is not today, so "the day it ran" and "the date it carries"
 	// cannot be confused.
 	first := day(time.Now().UTC().AddDate(0, 0, -30))
-	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +269,7 @@ func TestEffectiveDateFromTheApplier(t *testing.T) {
 	second := day(time.Now().UTC().AddDate(0, 0, -10))
 	next := proto.Clone(m).(*registry.Invoice)
 	next.LineCount = 8
-	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
 	if err != nil {
 		t.Fatal(err)
 	}

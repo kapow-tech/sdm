@@ -38,9 +38,13 @@ CREATE INDEX IF NOT EXISTS organisations_history_effective_idx
   ON organisations_history (org_id, effective_from DESC)
   WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
 
-CREATE INDEX IF NOT EXISTS organisations_history_name_idx
-  ON organisations_history (name)
-  WHERE version_status = 'DRAFT';
+CREATE INDEX IF NOT EXISTS organisations_history_pending_idx
+  ON organisations_history (org_id, (version_status = 'REJECTED'), version DESC)
+  WHERE version_status IN ('DRAFT', 'REJECTED');
+
+CREATE INDEX IF NOT EXISTS organisations_history_rejected_idx
+  ON organisations_history (org_id, version DESC)
+  WHERE version_status = 'REJECTED';
 
 CREATE OR REPLACE FUNCTION organisations_history_guard()
 RETURNS TRIGGER AS $$
@@ -228,17 +232,13 @@ CREATE INDEX IF NOT EXISTS invoices_history_effective_idx
   ON invoices_history (invoice_id, effective_from DESC)
   WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
 
-CREATE INDEX IF NOT EXISTS invoices_history_seller_gst_idx
-  ON invoices_history (seller_gst)
-  WHERE version_status = 'DRAFT';
+CREATE INDEX IF NOT EXISTS invoices_history_pending_idx
+  ON invoices_history (invoice_id, (version_status = 'REJECTED'), version DESC)
+  WHERE version_status IN ('DRAFT', 'REJECTED');
 
-CREATE INDEX IF NOT EXISTS invoices_history_org_id_idx
-  ON invoices_history (org_id)
-  WHERE version_status = 'DRAFT';
-
-CREATE INDEX IF NOT EXISTS invoices_history_issued_at_idx
-  ON invoices_history (issued_at)
-  WHERE version_status = 'DRAFT';
+CREATE INDEX IF NOT EXISTS invoices_history_rejected_idx
+  ON invoices_history (invoice_id, version DESC)
+  WHERE version_status = 'REJECTED';
 
 CREATE OR REPLACE FUNCTION invoices_history_guard()
 RETURNS TRIGGER AS $$
@@ -400,13 +400,13 @@ CREATE INDEX IF NOT EXISTS reminders_history_effective_idx
   ON reminders_history (reminder_id, effective_from DESC)
   WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
 
-CREATE INDEX IF NOT EXISTS reminders_history_invoice_id_idx
-  ON reminders_history (invoice_id)
-  WHERE version_status = 'DRAFT';
+CREATE INDEX IF NOT EXISTS reminders_history_pending_idx
+  ON reminders_history (reminder_id, (version_status = 'REJECTED'), version DESC)
+  WHERE version_status IN ('DRAFT', 'REJECTED');
 
-CREATE INDEX IF NOT EXISTS reminders_history_due_at_idx
-  ON reminders_history (due_at)
-  WHERE version_status = 'DRAFT';
+CREATE INDEX IF NOT EXISTS reminders_history_rejected_idx
+  ON reminders_history (reminder_id, version DESC)
+  WHERE version_status = 'REJECTED';
 
 CREATE OR REPLACE FUNCTION reminders_history_guard()
 RETURNS TRIGGER AS $$
@@ -596,9 +596,13 @@ CREATE INDEX IF NOT EXISTS mandates_history_effective_idx
   ON mandates_history (mandate_id, effective_from DESC)
   WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
 
-CREATE INDEX IF NOT EXISTS mandates_history_ledger_id_idx
-  ON mandates_history (ledger_id)
-  WHERE version_status = 'DRAFT';
+CREATE INDEX IF NOT EXISTS mandates_history_pending_idx
+  ON mandates_history (mandate_id, (version_status = 'REJECTED'), version DESC)
+  WHERE version_status IN ('DRAFT', 'REJECTED');
+
+CREATE INDEX IF NOT EXISTS mandates_history_rejected_idx
+  ON mandates_history (mandate_id, version DESC)
+  WHERE version_status = 'REJECTED';
 
 CREATE OR REPLACE FUNCTION mandates_history_guard()
 RETURNS TRIGGER AS $$

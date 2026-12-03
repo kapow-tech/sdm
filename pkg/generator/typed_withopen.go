@@ -7,105 +7,109 @@ import (
 	"google.golang.org/protobuf/compiler/protogen"
 )
 
-// ListWithOpen and CountWithOpen: one row per object, whether or not it has a
-// version in effect.
+// The reads that answer about an object with nothing in effect.
 //
-// List reads the current table, so an object whose first version is still
-// going through its workflow is not in it — there is no current row yet. That
-// is right for "what is in effect" and wrong for a screen that has to show
-// work in progress, which is most screens. GetWithOpen answers it for one
-// object; these two answer it for a page.
+// The current table holds one row per object that has a version in effect, so
+// a read of it alone cannot see an object whose first version is still going
+// through its workflow, nor one whose only version was refused. Both are
+// things a screen has to show, so every list read here has two sources: the
+// current table, and the one history row an object is shown by when it has
+// nothing in effect.
 //
-// The values shown come from the current row where a version is in effect, and
-// from the open draft where none is. Each row also carries the version in
-// effect and the draft's number, decision trail and remark, all of which may
-// be absent.
+// # The pending row
 //
-// A version that was rejected is not shown. It is kept in the history — a
-// change that was proposed and refused is part of the record — but it is not
-// an open draft and there is nothing in progress about it. An object whose
-// only version was rejected therefore appears in neither read, which is the
-// same thing as saying it has nothing in effect and nothing under way.
+// That row is: **the draft if there is one, else the last version rejected on
+// the object**. One definition, used by every read, and it decides what an
+// object looks like when the current table has nothing for it:
+//
+//	a current row          → the values in effect, version_status EFFECTIVE
+//	no current row, draft  → the draft's values, version_status DRAFT
+//	no current row, refused→ the rejected version's values, status REJECTED
+//
+// A rejected version counts only while the object has nothing in effect. Once
+// a version is in effect, a later version rejected on top of it is not shown:
+// what the object is is the version in effect, and the refusal is in its
+// history. `<history>_one_open` makes the draft unique, so the pick is
+// unambiguous whenever a draft exists.
+//
+// # Which objects each read shows
+//
+// Both reads take the current rows and add objects that have none:
+//
+//	List / Count              the ones whose pending row is REJECTED — so an
+//	                          object that never took effect is visible rather
+//	                          than missing, labelled REJECTED
+//	ListWithOpen / CountWithOpen  all of them, with the pending row's number,
+//	                          status, trail and remark alongside
+//
+// `Filter.IncludeRejected = false` drops the rejected ones from either, which
+// for List means the plain single-table read it was before.
 //
 // # Reading two sources without reading all of both
 //
-// The read has two sources — the current table and the open drafts — and the
-// shape it is assembled in is what keeps it off the rows a page cannot
-// contain:
+//   - the candidates are a `UNION ALL` of two narrowed reads, not of two whole
+//     tables. The current side narrows on the current table's own indexed
+//     columns; the pending side narrows the row it picked.
 //
-//   - candidates is a UNION ALL of two narrowed reads, not of two whole
-//     tables. The filter is pushed into both: the current side narrows on the
-//     current table's own indexed columns, the draft side on the same columns
-//     of the draft. Either side alone is an index read.
+//   - the pending side looks only at DRAFT and REJECTED rows, which
+//     `<history>_pending_idx` is partial on and ordered for, so the pick is a
+//     scan of that index and never touches a version whose outcome is already
+//     in the current table.
 //
-//   - the draft side reads only DRAFT rows, which <history>_one_open is
-//     partial on, so it never touches a version whose workflow is over — and
-//     those are all but a handful of the history table.
+//   - where a page has a limit, each side is ordered and cut to the rows the
+//     page could contain before the two are merged, with the primary key
+//     breaking a tie on both sides and on the merge.
 //
-//   - where a page has a limit and does not narrow on whether there is a
-//     draft, each side is ordered and cut to the rows the page could contain
-//     before the two are merged. A first page is then two short indexed reads
-//     and a merge of them, rather than one sort over every object.
-//
-// That one draft per object is unique — <history>_one_open enforces it — is
-// what makes the draft side a plain join and a plain filter. There is no
-// choosing between candidate rows, so no row can be picked by a filter that
-// the unfiltered read would not have picked.
+// The filter is applied to the row the pick returned, not to the rows it chose
+// between. Narrowing first would be an index lookup rather than a scan, and it
+// would be wrong: it could pick a rejection where the unfiltered read picks the
+// draft, and then a page would hold a row that is not the one the object is
+// shown by. So the pending side's cost follows the work in progress — drafts
+// plus objects that were refused — and not the size of the table.
 
-// typedWithOpenParts are the pieces of a with-open statement. ListWithOpen and
-// CountWithOpen assemble them with their filter's conditions, their order and
-// their limit in between, which is why they are pieces and not one string: the
-// conditions have to land inside the two reads that produce the candidates,
-// and the limits between each read's ORDER BY and the UNION.
+// typedCandidateParts are the pieces every two-source read shares: the two
+// narrowed reads that say which objects a page is about. Only the body differs
+// between List and ListWithOpen, because only what they return differs.
 //
-// Every piece ends in a newline and every WHERE it opens is `WHERE true`, so
+// Every piece ends in a newline and every WHERE it opens is already open, so
 // the pieces concatenate in any combination and a condition written between
 // two of them is always an AND on a line of its own.
-type typedWithOpenParts struct {
+type typedCandidateParts struct {
 	// Current opens the statement and the current side, up to its WHERE.
 	Current string
 	// CurrentDrafted is Current with the current side restricted to the
-	// objects that have an open draft — what a read showing only work in
-	// progress is answered from, and small enough to be worth joining
-	// against.
+	// objects that have a draft — what a read showing only work in progress
+	// is answered from, and small enough to be worth joining against.
 	CurrentDrafted string
-	// DraftHead opens the draft side, up to its WHERE.
-	DraftHead string
-	// DraftTail closes the candidates.
-	DraftTail string
-	// Body is the values of one page, as a subquery whose columns the filter
-	// and the order can name, up to its WHERE.
-	Body string
-	// CountBody is the same subquery, counted.
-	CountBody string
+	// Pending opens the pending side, up to its WHERE. The three variants are
+	// the same read with the pick restricted to the statuses that reader
+	// wants.
+	Pending         string
+	PendingDraft    string
+	PendingRejected string
+	// Tail closes the candidates.
+	Tail string
 }
 
-// typedWithOpenBuild assembles the parts into one statement, with no
-// conditions and no limits on either side: the general form, which is what
-// sqlc type-checks and what a read without a limit sends.
-func typedWithOpenBuild(p typedWithOpenParts, body string, tail ...string) string {
-	return p.Current + p.DraftHead + p.DraftTail + body + strings.Join(tail, "")
-}
-
-// typedWithOpenSQL builds the parts for one entity.
-func typedWithOpenSQL(msg *protogen.Message, n typedNames) typedWithOpenParts {
-	return typedWithOpenParts{
-		Current:        typedWithOpenCurrentSide(n, false),
-		CurrentDrafted: typedWithOpenCurrentSide(n, true),
-		DraftHead:      typedWithOpenDraftHead(msg, n),
-		DraftTail:      typedWithOpenDraftTail(),
-		Body:           typedWithOpenBody(msg, n),
-		CountBody:      typedWithOpenCountBody(msg, n),
+// typedTwoSourceSQL builds the shared candidate pieces for one entity.
+func typedTwoSourceSQL(msg *protogen.Message, n typedNames) typedCandidateParts {
+	return typedCandidateParts{
+		Current:         typedCandidateCurrent(n, false),
+		CurrentDrafted:  typedCandidateCurrent(n, true),
+		Pending:         typedCandidatePending(msg, n, ""),
+		PendingDraft:    typedCandidatePending(msg, n, "DRAFT"),
+		PendingRejected: typedCandidatePending(msg, n, "REJECTED"),
+		Tail:            typedCandidateTail(),
 	}
 }
 
-// typedWithOpenCurrentSide opens the statement with the first of the two reads
-// that make up the candidates: the objects that have a version in effect.
+// typedCandidateCurrent opens the statement with the first of the two reads:
+// the objects that have a version in effect.
 //
-// drafted adds the join that keeps it to the objects with an open draft. That
-// is only worth doing for a read showing nothing else, where every answer has
+// drafted adds the join that keeps it to the objects with a draft. That is
+// only worth doing for a read showing nothing else, where every answer has
 // one: the join's inner side is every draft there is, which is small.
-func typedWithOpenCurrentSide(n typedNames, drafted bool) string {
+func typedCandidateCurrent(n typedNames, drafted bool) string {
 	w := &sqlWriter{}
 	w.P("WITH candidates AS (")
 	w.P("  -- The objects with a version in effect. The filter is applied here,")
@@ -124,123 +128,119 @@ func typedWithOpenCurrentSide(n typedNames, drafted bool) string {
 	return w.String() + "\n"
 }
 
-// typedWithOpenDraftHead opens the second read: the objects that have never
-// had a version in effect, each shown by the draft that is still going through
-// its workflow.
+// typedCandidatePending opens the second read: the objects that have no
+// version in effect, each shown by its pending row.
 //
-// The status is written out rather than bound, so <history>_one_open answers
-// the read: a unique partial index on exactly these rows.
+// only narrows which objects it is about, and it does so by narrowing the scan
+// rather than the result — which is only sound because each variant's
+// condition is equivalent to one on the row the pick returns:
 //
-// The test for "has no current row" is a LATERAL rather than a NOT EXISTS,
-// because both of the other shapes ask whether one set of rows is in another
-// and Postgres answers that by hashing the whole current table — one scan of
-// every object, which is the thing this statement exists to avoid. A LATERAL
-// asks the question once per draft instead, so a page costs as many
-// primary-key lookups as there are drafts, and nothing per object in effect.
-func typedWithOpenDraftHead(msg *protogen.Message, n typedNames) string {
+//	""         every object with a pending row. The pick is the draft before a
+//	           rejection, which is the definition.
+//	"DRAFT"    the objects whose pending row is their draft. An object has at
+//	           most one, so having a draft and being shown by it are the same
+//	           thing.
+//	"REJECTED" the objects whose pending row is a rejection — which is a
+//	           rejection and no draft, so the draft is tested for here.
+//
+// Narrowing the scan matters: the rejected variant is what List adds to the
+// current table, and it reads the rejections rather than every pending row.
+//
+// The tests for "has no current row" and "has no draft" are LATERALs rather
+// than NOT EXISTS clauses, because both of the other shapes ask whether one
+// set of rows is in another and Postgres answers that by hashing the whole
+// current table — one scan of every object, which is the thing this statement
+// exists to avoid. A LATERAL asks the question once per pending row instead.
+func typedCandidatePending(msg *protogen.Message, n typedNames, only string) string {
+	cols := []string{"h." + n.PKCol, "h.version_status"}
+	for _, f := range typedFilterFields(msg) {
+		if f == typedPKField(msg) {
+			continue
+		}
+		cols = append(cols, "h."+string(f.Desc.Name()))
+	}
+	statuses := sqlList(typedPendingStatuses)
+	order := "h." + n.PKCol + ", (h.version_status = 'REJECTED'), h.version DESC"
+	if only != "" {
+		statuses = "'" + only + "'"
+		order = "h." + n.PKCol + ", h.version DESC"
+	}
+
 	w := &sqlWriter{}
 	w.P("  )")
 	// UNION ALL rather than UNION: the second side requires the object to have
 	// no current row, so no object can be on both and there is nothing to
-	// deduplicate. The with-open read budget test checks that, by refusing a
-	// page that holds an object twice.
+	// deduplicate. The read budget test checks that, by refusing a page that
+	// holds an object twice.
 	w.P("  UNION ALL")
-	w.P("  -- The objects that have never had a version in effect, shown by the")
-	w.P("  -- draft that is still going through its workflow. One draft per object,")
-	w.P("  -- so the filter here needs no more care than the filter above: there is")
-	w.P("  -- nothing to choose between.")
+	w.P("  -- The objects with nothing in effect, each shown by its pending row:")
+	w.P("  -- its draft, or the last version rejected on it. The pick selects the")
+	w.P("  -- primary key and the filterable columns and nothing else — a history")
+	w.P("  -- row is wide, and the values a page shows are read once the page is")
+	w.P("  -- known.")
 	w.P("  (")
-	w.P("  SELECT d.", n.PKCol, " AS ", n.PKCol)
-	w.P("    FROM ", n.History, " d")
+	w.P("  SELECT p.", n.PKCol, " AS ", n.PKCol)
+	w.P("    FROM (")
+	w.P("      SELECT DISTINCT ON (h.", n.PKCol, ") ", strings.Join(cols, ", "))
+	w.P("        FROM ", n.History, " h")
+	w.P("       WHERE h.version_status IN (", statuses, ")")
+	w.P("       ORDER BY ", order)
+	w.P("    ) p")
 	w.P("    LEFT JOIN LATERAL (")
 	w.P("      SELECT 1 AS in_effect FROM ", n.Table, " c")
-	w.P("       WHERE c.", n.PKCol, " = d.", n.PKCol, " LIMIT 1")
+	w.P("       WHERE c.", n.PKCol, " = p.", n.PKCol, " LIMIT 1")
 	w.P("    ) cur ON true")
-	w.P("   WHERE d.version_status = 'DRAFT'")
-	w.P("     AND cur.in_effect IS NULL")
+	if only == "REJECTED" {
+		w.P("    LEFT JOIN LATERAL (")
+		w.P("      SELECT 1 AS drafted FROM ", n.History, " d")
+		w.P("       WHERE d.", n.PKCol, " = p.", n.PKCol, " AND d.version_status = 'DRAFT' LIMIT 1")
+		w.P("    ) dr ON true")
+	}
+	w.P("   WHERE cur.in_effect IS NULL")
+	if only == "REJECTED" {
+		w.P("     AND dr.drafted IS NULL")
+	}
 	return w.String() + "\n"
 }
 
-// typedWithOpenDraftTail closes the candidates.
-func typedWithOpenDraftTail() string {
+// typedCandidateTail closes the candidates.
+func typedCandidateTail() string {
 	w := &sqlWriter{}
 	w.P("  )")
 	w.P(")")
 	return w.String() + "\n"
 }
 
-// typedWithOpenBody is the page itself: one row per candidate, each value
-// taken from the current row or from the open draft.
+// typedPendingLateral is the body's lookup of the pending row, per object.
 //
-// The computed values are wrapped in a subquery because a WHERE cannot name a
-// column the same statement is computing. The outer query selects them by
-// name under the alias v, which is what the filter and the order qualify with.
-func typedWithOpenBody(msg *protogen.Message, n typedNames) string {
-	w := &sqlWriter{}
-	w.P("SELECT ", typedColumnList(typedWithOpenOuterColumns(msg, n)))
-	w.P("  FROM (")
-	for _, line := range strings.Split(typedWithOpenInner(msg, n), "\n") {
-		w.P("  ", line)
-	}
-	w.P("  ) v")
-	w.P(" WHERE true")
-	return w.String() + "\n"
-}
-
-// typedWithOpenCountBody counts the same rows, through the same subquery, so a
-// page and its total cannot disagree about which objects exist.
-func typedWithOpenCountBody(msg *protogen.Message, n typedNames) string {
-	w := &sqlWriter{}
-	w.P("SELECT COUNT(*)")
-	w.P("  FROM (")
-	for _, line := range strings.Split(typedWithOpenInner(msg, n), "\n") {
-		w.P("  ", line)
-	}
-	w.P("  ) v")
-	w.P(" WHERE true")
-	return w.String() + "\n"
-}
-
-// typedWithOpenInner is the subquery: one row per candidate object.
+// It is a LATERAL rather than a join against the pick above because the
+// candidates are already a page: this is one index lookup each, and the ORDER
+// BY is the pending index's column list, so the lookup stops at the first row.
 //
-// The draft is joined on by status alone, with no ordering and no lateral:
-// <history>_one_open makes it unique per object, so this join matches at most
-// one row.
-func typedWithOpenInner(msg *protogen.Message, n typedNames) string {
+// A rejected version is only shown while the object has nothing in effect,
+// which is the condition on s — and the reason the current table is joined
+// before this one.
+func typedPendingLateral(n typedNames, keyRef string) string {
 	w := &sqlWriter{}
-	w.P("SELECT ", typedColumnList(typedWithOpenInnerColumns(msg, n)))
-	w.P("  FROM candidates k")
-	w.P("  LEFT JOIN ", n.Table, " s ON s.", n.PKCol, " = k.", n.PKCol)
-	w.P("  LEFT JOIN ", n.History, " h")
-	w.P("         ON h.", n.PKCol, " = k.", n.PKCol, " AND h.version_status = 'DRAFT'")
+	w.P("  LEFT JOIN LATERAL (")
+	w.P("    SELECT h.* FROM ", n.History, " h")
+	w.P("     WHERE h.", n.PKCol, " = ", keyRef)
+	w.P("       AND h.version_status IN (", sqlList(typedPendingStatuses), ")")
+	w.P("       AND (h.version_status <> 'REJECTED' OR s.", n.PKCol, " IS NULL)")
+	w.P("     ORDER BY (h.version_status = 'REJECTED'), h.version DESC")
+	w.P("     LIMIT 1")
+	w.P("  ) h ON true")
 	return strings.TrimRight(w.String(), "\n")
 }
 
-// typedWithOpenValueColumns names the value columns of a with-open row, in
-// proto declaration order: the primary key and then every snapshot field.
-func typedWithOpenValueColumns(msg *protogen.Message) []string {
-	out := []string{string(typedPKField(msg).Desc.Name())}
-	for _, f := range typedSnapshotFields(msg) {
-		out = append(out, string(f.Desc.Name()))
-	}
-	return out
-}
-
-// typedWithOpenBookkeeping names the columns after the values: which version
-// is in effect, and the open draft's own.
-var typedWithOpenBookkeeping = []string{
-	"version", "open_version", "open_actions", "open_remark",
-}
-
-// typedWithOpenInnerColumns is the subquery's select list: each value picked
-// from the current row or from the open draft, then the bookkeeping.
-func typedWithOpenInnerColumns(msg *protogen.Message, n typedNames) []string {
-	// The current row's own presence decides where the values come from. A
-	// CASE and not a COALESCE: a column may legitimately be NULL in the row
-	// that is in effect, and falling through to the draft there would show a
-	// value nobody has agreed to.
+// typedShownValueColumns picks each value from the current row or from the
+// pending row, in proto declaration order.
+//
+// A CASE and not a COALESCE: a column may legitimately be NULL in the row that
+// is in effect, and falling through to the pending row there would show a
+// value that is not the one in effect.
+func typedShownValueColumns(msg *protogen.Message, n typedNames) []string {
 	inEffect := fmt.Sprintf("s.%s IS NULL", n.PKCol)
-
 	out := []string{fmt.Sprintf("k.%s AS %s", n.PKCol, n.PKCol)}
 	for _, f := range typedSnapshotFields(msg) {
 		col := string(f.Desc.Name())
@@ -253,46 +253,161 @@ func typedWithOpenInnerColumns(msg *protogen.Message, n typedNames) []string {
 		}
 		out = append(out, fmt.Sprintf("%s AS %s", expr, col))
 	}
-	return append(out,
-		"s.version AS version",
-		"h.version AS open_version",
-		"h.actions AS open_actions",
-		"h.remark AS open_remark")
+	return out
 }
 
-// typedWithOpenOuterColumns selects the subquery's columns by name, so the
-// result's column names are the table's own and sqlc derives a row struct
-// from it the same way it does for a plain read.
-func typedWithOpenOuterColumns(msg *protogen.Message, n typedNames) []string {
-	var out []string
-	for _, c := range append(typedWithOpenValueColumns(msg), typedWithOpenBookkeeping...) {
-		out = append(out, "v."+c)
+// typedShownStatusColumn labels the row a read is showing: EFFECTIVE where it
+// came from the current table, and the pending row's own status — DRAFT or
+// REJECTED — where it did not. It is what lets a caller tell an object that
+// never took effect from one that did.
+func typedShownStatusColumn(n typedNames) string {
+	return fmt.Sprintf(
+		"CASE WHEN s.%s IS NULL THEN h.version_status ELSE 'EFFECTIVE' END AS version_status",
+		n.PKCol)
+}
+
+// typedListBody is List's and Count's body: one row per candidate, shaped
+// exactly like a plain current-row read so one scanner reads both.
+func typedListBody(msg *protogen.Message, n typedNames, count bool) string {
+	cols := append(typedShownValueColumns(msg, n),
+		fmt.Sprintf("COALESCE(s.version, h.version) AS version"),
+		typedShownStatusColumn(n))
+
+	inner := &sqlWriter{}
+	inner.P("SELECT ", typedColumnList(cols))
+	inner.P("  FROM candidates k")
+	inner.P("  LEFT JOIN ", n.Table, " s ON s.", n.PKCol, " = k.", n.PKCol)
+	inner.P(typedPendingLateral(n, "k."+n.PKCol))
+
+	w := &sqlWriter{}
+	if count {
+		w.P("SELECT COUNT(*)")
+	} else {
+		var outer []string
+		for _, c := range append(typedWithOpenValueColumns(msg), "version", "version_status") {
+			outer = append(outer, "v."+c)
+		}
+		w.P("SELECT ", typedColumnList(outer))
+	}
+	w.P("  FROM (")
+	for _, line := range strings.Split(strings.TrimRight(inner.String(), "\n"), "\n") {
+		w.P("  ", line)
+	}
+	w.P("  ) v")
+	w.P(" WHERE true")
+	return w.String() + "\n"
+}
+
+// typedWithOpenBody is ListWithOpen's and CountWithOpen's body: the same row,
+// plus which version is in effect and what the pending row is.
+func typedWithOpenBody(msg *protogen.Message, n typedNames, count bool) string {
+	cols := append(typedShownValueColumns(msg, n),
+		"s.version AS version",
+		typedShownStatusColumn(n),
+		"h.version AS open_version",
+		"h.version_status AS open_status",
+		"h.actions AS open_actions",
+		"h.remark AS open_remark")
+
+	inner := &sqlWriter{}
+	inner.P("SELECT ", typedColumnList(cols))
+	inner.P("  FROM candidates k")
+	inner.P("  LEFT JOIN ", n.Table, " s ON s.", n.PKCol, " = k.", n.PKCol)
+	inner.P(typedPendingLateral(n, "k."+n.PKCol))
+
+	w := &sqlWriter{}
+	if count {
+		w.P("SELECT COUNT(*)")
+	} else {
+		var outer []string
+		for _, c := range append(typedWithOpenValueColumns(msg), typedWithOpenBookkeeping...) {
+			outer = append(outer, "v."+c)
+		}
+		w.P("SELECT ", typedColumnList(outer))
+	}
+	w.P("  FROM (")
+	for _, line := range strings.Split(strings.TrimRight(inner.String(), "\n"), "\n") {
+		w.P("  ", line)
+	}
+	w.P("  ) v")
+	w.P(" WHERE true")
+	return w.String() + "\n"
+}
+
+// typedWithOpenValueColumns names the value columns of a shown row, in proto
+// declaration order: the primary key and then every snapshot field.
+func typedWithOpenValueColumns(msg *protogen.Message) []string {
+	out := []string{string(typedPKField(msg).Desc.Name())}
+	for _, f := range typedSnapshotFields(msg) {
+		out = append(out, string(f.Desc.Name()))
 	}
 	return out
 }
 
-// buildTypedWithOpenQueries adds the two statements to the set, in the general
-// form: no conditions, and no limit on either side of the union. That is the
-// statement sqlc type-checks, and the one a read without a limit sends.
+// typedWithOpenBookkeeping names the columns after the values: which version
+// is in effect, what the shown row is, and the pending row's own.
+var typedWithOpenBookkeeping = []string{
+	"version", "version_status",
+	"open_version", "open_status", "open_actions", "open_remark",
+}
+
+// buildTypedWithOpenQueries adds the four two-source statements to the set, in
+// the general form: no conditions, and no limit on either side of the union.
+// That is what sqlc type-checks, and what a read without a limit sends.
 func buildTypedWithOpenQueries(msg *protogen.Message, n typedNames, q *typedQueries) {
-	p := typedWithOpenSQL(msg, n)
+	p := typedTwoSourceSQL(msg, n)
+	general := func(pending, body string, tail ...string) string {
+		return p.Current + pending + p.Tail + body + strings.Join(tail, "")
+	}
+
+	q.ListAll = typedQuery{
+		Name: "List" + n.Model + "sIncludingRejected",
+		Kind: "many",
+		Doc: []string{
+			"One page of " + n.Model + " objects as they stand: the version in effect",
+			"where there is one, and the last version rejected on the object where the",
+			"object never had one. version_status says which it is.",
+			"",
+			"This is what List sends unless the filter asks it not to. An object whose",
+			"only version was refused is a real answer to \"what is there\" — leaving it",
+			"out would make it indistinguishable from an object that does not exist —",
+			"and Filter.IncludeRejected = false is how a caller asks for only what took",
+			"effect, which is then the plain single-table read.",
+			"",
+			"Repo.List builds on these pieces rather than sending this exact statement:",
+			"it puts its filter's conditions inside both of the reads the candidates are",
+			"made of, and, where the page has a limit to cut at, an ORDER BY and a LIMIT",
+			"on each of them.",
+		},
+		SQL: general(p.PendingRejected, typedListBody(msg, n, false),
+			"   ORDER BY v."+n.PKCol+"\n", " LIMIT $1 OFFSET $2;"),
+	}
+
+	q.CountAll = typedQuery{
+		Name: "Count" + n.Model + "sIncludingRejected",
+		Kind: "one",
+		Doc: []string{
+			"How many " + n.Model + " objects a List with the same filter would return.",
+			"It counts through the same subquery, so a page and its total cannot",
+			"disagree about which objects exist.",
+		},
+		SQL: general(p.PendingRejected, typedListBody(msg, n, true), ";"),
+	}
 
 	q.WithOpenList = typedQuery{
 		Name: "List" + n.Model + "sWithOpen",
 		Kind: "many",
 		Doc: []string{
 			"One page of " + n.Model + " objects, in effect or not: the values of the",
-			"version in effect where there is one, and of the open draft where there is",
-			"not. One row per object either way, carrying both version numbers and the",
-			"draft's decision trail and remark.",
+			"version in effect where there is one, and of the pending row where there is",
+			"not — the draft, or the last version rejected on the object. One row per",
+			"object either way, carrying both version numbers, what the shown row is,",
+			"and the pending row's status, decision trail and remark.",
 			"",
 			"Repo.ListWithOpen builds on these pieces rather than sending this exact",
-			"statement: it puts its filter's conditions inside both of the reads the",
-			"candidates are made of, and, where the page has a limit to cut at, an",
-			"ORDER BY and a LIMIT on each of them — so a first page is two short",
-			"indexed reads merged instead of one sort over every object.",
+			"statement, the same way Repo.List does.",
 		},
-		SQL: typedWithOpenBuild(p, p.Body,
+		SQL: general(p.Pending, typedWithOpenBody(msg, n, false),
 			"   ORDER BY v."+n.PKCol+"\n", " LIMIT $1 OFFSET $2;"),
 	}
 
@@ -301,10 +416,9 @@ func buildTypedWithOpenQueries(msg *protogen.Message, n typedNames, q *typedQuer
 		Kind: "one",
 		Doc: []string{
 			"How many " + n.Model + " objects a ListWithOpen with the same filter would",
-			"return. It counts through the same subquery, so a page and its total",
-			"cannot disagree about which objects exist.",
+			"return, ignoring the page.",
 		},
-		SQL: typedWithOpenBuild(p, p.CountBody, ";"),
+		SQL: general(p.Pending, typedWithOpenBody(msg, n, true), ";"),
 	}
 }
 
@@ -315,51 +429,66 @@ func buildTypedWithOpenQueries(msg *protogen.Message, n typedNames, q *typedQuer
 // generateTypedWithOpenSQL emits the statement pieces as Go constants.
 func generateTypedWithOpenSQL(g *protogen.GeneratedFile, msg *protogen.Message, n typedNames) {
 	lower := lowerFirst(n.Model)
-	p := typedWithOpenSQL(msg, n)
+	p := typedTwoSourceSQL(msg, n)
 
-	g.P("  // The pieces ListWithOpen and CountWithOpen assemble. Each read's")
-	g.P("  // conditions land inside it, and the limit that cuts it to the rows a")
-	g.P("  // page could contain lands between its ORDER BY and the UNION — so the")
-	g.P("  // statement is built from parts rather than appended to.")
+	g.P("  // The pieces the two-source reads assemble. Each read's conditions land")
+	g.P("  // inside it, and the limit that cuts it to the rows a page could contain")
+	g.P("  // lands between its ORDER BY and the UNION — so the statement is built")
+	g.P("  // from parts rather than appended to. The candidate sides are shared:")
+	g.P("  // List and ListWithOpen differ in which objects they take and in what")
+	g.P("  // they return, not in how they find them.")
 	for _, part := range []struct {
 		name, sql string
 	}{
-		{"WithOpenCurrentSQL", p.Current},
-		{"WithOpenCurrentDraftedSQL", p.CurrentDrafted},
-		{"WithOpenDraftHeadSQL", p.DraftHead},
-		{"WithOpenDraftTailSQL", p.DraftTail},
-		{"WithOpenBodySQL", p.Body},
-		{"CountWithOpenBodySQL", p.CountBody},
+		{"CandidateCurrentSQL", p.Current},
+		{"CandidateCurrentDraftedSQL", p.CurrentDrafted},
+		{"CandidatePendingSQL", p.Pending},
+		{"CandidatePendingDraftSQL", p.PendingDraft},
+		{"CandidatePendingRejectedSQL", p.PendingRejected},
+		{"CandidateTailSQL", p.Tail},
+		{"ListBodySQL", typedListBody(msg, n, false)},
+		{"ListCountBodySQL", typedListBody(msg, n, true)},
+		{"WithOpenBodySQL", typedWithOpenBody(msg, n, false)},
+		{"CountWithOpenBodySQL", typedWithOpenBody(msg, n, true)},
 	} {
 		g.P("  ", lower, part.name, " = ", goStringLit(part.sql))
 	}
 }
 
-// generateTypedWithOpen emits the row type, its scanner and the two methods.
+// generateTypedWithOpen emits the row type, its scanner, the shared assembly
+// and the two with-open methods.
 func generateTypedWithOpen(g *protogen.GeneratedFile, msg *protogen.Message, n typedNames, pk *protogen.Field) {
 	model := n.Model
 	lower := lowerFirst(model)
 
 	// ── Row type ────────────────────────────────────────────────────────────
 	g.P("// ", model, "Listed is one ", model, " as ListWithOpen shows it: the values of")
-	g.P("// the version in effect, or of the draft that is going through its workflow")
-	g.P("// where there is no version in effect yet.")
+	g.P("// the version in effect, or of the pending row where there is no version in")
+	g.P("// effect — the draft going through its workflow, or the last version rejected")
+	g.P("// on the object.")
 	g.P("//")
-	g.P("// Which of the two it is, is what the two version numbers say. Version is set")
-	g.P("// when a version is in effect and OpenVersion when a draft is open; both are")
-	g.P("// set for an object with a change under way, and the values shown are then")
-	g.P("// the ones in effect rather than the proposed ones.")
+	g.P("// VersionStatus says which of the three it is, and the two version numbers")
+	g.P("// say the rest. Version is set when a version is in effect and OpenVersion")
+	g.P("// when there is a pending row; both are set for an object in effect with a")
+	g.P("// change under way, and the values shown are then the ones in effect.")
 	g.P("type ", model, "Listed struct {")
 	g.P("  // ", model, " holds the values shown.")
 	g.P("  ", model, " *", model)
+	g.P("  // VersionStatus is what the shown values are: EFFECTIVE, DRAFT or")
+	g.P("  // REJECTED.")
+	g.P("  VersionStatus sdm.VersionStatus")
 	g.P("  // Version is the version in effect, nil for an object that has none.")
 	g.P("  Version *int32")
-	g.P("  // OpenVersion is the draft going through its workflow, nil where there is")
-	g.P("  // none. A version that was rejected is not one: it is kept in the history")
-	g.P("  // and nothing about it is open.")
+	g.P("  // OpenVersion is the pending row: the draft, or the last version rejected")
+	g.P("  // on an object that never took effect. Nil where there is neither, and nil")
+	g.P("  // for a version rejected on top of one that is in effect — what the object")
+	g.P("  // is is the version in effect, and the refusal is in its history.")
 	g.P("  OpenVersion *int32")
-	g.P("  // OpenActions is the draft's decision trail, and OpenRemark the note it")
-	g.P("  // carries. A decision's own note is on its action, not here.")
+	g.P("  // OpenStatus is that row's own status, DRAFT or REJECTED, empty when")
+	g.P("  // there is no pending row.")
+	g.P("  OpenStatus sdm.VersionStatus")
+	g.P("  // OpenActions is its decision trail, and OpenRemark the note it carries.")
+	g.P("  // A decision's own note is on its action, not here.")
 	g.P("  OpenActions []sdm.Action")
 	g.P("  OpenRemark  *string")
 	g.P("}")
@@ -374,10 +503,12 @@ func generateTypedWithOpen(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	for _, f := range typedSnapshotFields(msg) {
 		g.P("  ", typedRawFieldName(f), " ", typedRawGoType(f))
 	}
-	g.P("  version     *int32")
-	g.P("  openVersion *int32")
-	g.P("  openActions []byte")
-	g.P("  openRemark  *string")
+	g.P("  version       *int32")
+	g.P("  versionStatus *string")
+	g.P("  openVersion   *int32")
+	g.P("  openStatus    *string")
+	g.P("  openActions   []byte")
+	g.P("  openRemark    *string")
 	g.P("}")
 	g.P()
 	g.P("// dests returns the scan destinations of ", lower, "WithOpenBodySQL's")
@@ -388,11 +519,12 @@ func generateTypedWithOpen(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	for _, f := range typedSnapshotFields(msg) {
 		g.P("    &r.", typedRawFieldName(f), ",")
 	}
-	g.P("    &r.version, &r.openVersion, &r.openActions, &r.openRemark,")
+	g.P("    &r.version, &r.versionStatus,")
+	g.P("    &r.openVersion, &r.openStatus, &r.openActions, &r.openRemark,")
 	g.P("  }")
 	g.P("}")
 	g.P()
-	g.P("// listed rebuilds the ", model, " and its two version numbers.")
+	g.P("// listed rebuilds the ", model, " and its bookkeeping.")
 	g.P("func (r *", lower, "ListedRow) listed() (*", model, "Listed, error) {")
 	g.P("  m := &", model, "{}")
 	typedAssign(g, pk, "r", "m")
@@ -402,56 +534,70 @@ func generateTypedWithOpen(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	g.P("  actions, err := sdmTypedActions(r.openActions)")
 	g.P("  if err != nil { return nil, err }")
 	g.P("  return &", model, "Listed{")
-	g.P("    ", model, ": m,")
-	g.P("    Version:     r.version,")
-	g.P("    OpenVersion: r.openVersion,")
-	g.P("    OpenActions: actions,")
-	g.P("    OpenRemark:  r.openRemark,")
+	g.P("    ", model, ":  m,")
+	g.P("    VersionStatus: sdmTypedStatus(r.versionStatus),")
+	g.P("    Version:       r.version,")
+	g.P("    OpenVersion:   r.openVersion,")
+	g.P("    OpenStatus:    sdmTypedStatus(r.openStatus),")
+	g.P("    OpenActions:   actions,")
+	g.P("    OpenRemark:    r.openRemark,")
 	g.P("  }, nil")
 	g.P("}")
 	g.P()
 
 	// ── Assembly ────────────────────────────────────────────────────────────
-	g.P("// ", lower, "WithOpenCandidates writes the two reads a with-open reader takes")
-	g.P("// its objects from and returns the values to bind. side is how many rows each")
-	g.P("// read may return; 0 leaves both uncut, which is what a read without a limit")
-	g.P("// and a read narrowing on whether there is a draft both need.")
-	g.P("func ", lower, "WithOpenCandidates(b *strings.Builder, filter ", model, "Filter, order ", model, "Order, side int32) []any {")
+	g.P("// ", lower, "Candidates writes the two reads a two-source reader takes its")
+	g.P("// objects from and returns the values to bind.")
+	g.P("//")
+	g.P("// withOpen is true for ListWithOpen, which takes every object with a pending")
+	g.P("// row, and false for List, which takes only the ones whose pending row is a")
+	g.P("// rejection — a draft is work in progress, and what List answers is what is")
+	g.P("// there. side is how many rows each read may return; 0 leaves both uncut.")
+	g.P("func ", lower, "Candidates(b *strings.Builder, filter ", model, "Filter, order ", model, "Order, withOpen bool, side int32) []any {")
 	g.P("  var args []any")
 	g.P("  // A read showing only the objects with a draft is answered entirely by")
 	g.P("  // objects that have one, so the current side is joined against the drafts")
 	g.P("  // rather than read whole. It cannot be cut to a page, though: whether an")
 	g.P("  // object has a draft is not on the current row, so which of these objects")
-	g.P("  // the filter keeps is not known until the drafts are joined on.")
-	g.P("  if filter.OpenDraft != nil && *filter.OpenDraft {")
-	g.P("    b.WriteString(", lower, "WithOpenCurrentDraftedSQL)")
+	g.P("  // the filter keeps is not known until the pending rows are joined on.")
+	g.P("  if withOpen && filter.OpenDraft != nil && *filter.OpenDraft {")
+	g.P("    b.WriteString(", lower, "CandidateCurrentDraftedSQL)")
 	g.P("  } else {")
-	g.P("    b.WriteString(", lower, "WithOpenCurrentSQL)")
+	g.P("    b.WriteString(", lower, "CandidateCurrentSQL)")
 	g.P("  }")
 	g.P("  args = filter.withOpenConditions(b, args, ", lower, "CurrentColumn)")
 	g.P("  if side > 0 {")
-	g.P("    ", lower, "WithOpenCut(b, order, order.By.column(), \"s.", n.PKCol, "\")")
+	g.P("    ", lower, "Cut(b, order, order.By.column(), \"s.", n.PKCol, "\")")
 	g.P("    args = append(args, side)")
 	g.P("    fmt.Fprintf(b, \" LIMIT $%d\\n\", len(args))")
 	g.P("  }")
 	g.P()
-	g.P("  b.WriteString(", lower, "WithOpenDraftHeadSQL)")
-	g.P("  args = filter.withOpenConditions(b, args, ", lower, "DraftColumn)")
+	g.P("  // The pending side, with the pick narrowed to the statuses this reader")
+	g.P("  // shows. That is a condition on the row the pick returned, which is why")
+	g.P("  // it can be applied at all.")
+	g.P("  switch {")
+	g.P("  case !withOpen:")
+	g.P("    b.WriteString(", lower, "CandidatePendingRejectedSQL)")
+	g.P("  case filter.IncludeRejected != nil && !*filter.IncludeRejected:")
+	g.P("    b.WriteString(", lower, "CandidatePendingDraftSQL)")
+	g.P("  default:")
+	g.P("    b.WriteString(", lower, "CandidatePendingSQL)")
+	g.P("  }")
+	g.P("  args = filter.withOpenConditions(b, args, ", lower, "PendingColumn)")
 	g.P("  if side > 0 {")
-	g.P("    ", lower, "WithOpenCut(b, order, order.By.draftColumn(), \"d.", n.PKCol, "\")")
+	g.P("    ", lower, "Cut(b, order, order.By.pendingColumn(), \"p.", n.PKCol, "\")")
 	g.P("    args = append(args, side)")
 	g.P("    fmt.Fprintf(b, \" LIMIT $%d\\n\", len(args))")
 	g.P("  }")
-	g.P("  b.WriteString(", lower, "WithOpenDraftTailSQL)")
+	g.P("  b.WriteString(", lower, "CandidateTailSQL)")
 	g.P("  return args")
 	g.P("}")
 	g.P()
-	g.P("// ", lower, "WithOpenCut writes one side's ORDER BY. The primary key breaks a")
-	g.P("// tie, in the same direction, so that the two sides and the merge over them")
-	g.P("// agree on the order completely: without it, rows with equal sort keys could")
-	g.P("// be cut from one side and kept by the merge, and a full page would come back")
-	g.P("// short.")
-	g.P("func ", lower, "WithOpenCut(b *strings.Builder, order ", model, "Order, col, pk string) {")
+	g.P("// ", lower, "Cut writes one side's ORDER BY. The primary key breaks a tie, in")
+	g.P("// the same direction, so that the two sides and the merge over them agree on")
+	g.P("// the order completely: without it, rows with equal sort keys could be cut")
+	g.P("// from one side and kept by the merge, and a full page would come back short.")
+	g.P("func ", lower, "Cut(b *strings.Builder, order ", model, "Order, col, pk string) {")
 	g.P("  dir := \"\"")
 	g.P("  if order.Desc { dir = \" DESC\" }")
 	g.P("  b.WriteString(\"   ORDER BY \")")
@@ -464,45 +610,50 @@ func generateTypedWithOpen(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	g.P("  }")
 	g.P("}")
 	g.P()
+	g.P("// ", lower, "Page writes the ORDER BY, LIMIT and OFFSET of a two-source read's")
+	g.P("// outer query onto b.")
+	g.P("func ", lower, "Page(b *strings.Builder, args []any, order ", model, "Order, page sdm.Page) []any {")
+	g.P("  ", lower, "Cut(b, order, order.By.openColumn(), \"v.", n.PKCol, "\")")
+	g.P("  if page.Limit > 0 {")
+	g.P("    args = append(args, page.Limit)")
+	g.P("    fmt.Fprintf(b, \"\\n LIMIT $%d\", len(args))")
+	g.P("  }")
+	g.P("  if page.Offset > 0 {")
+	g.P("    args = append(args, page.Offset)")
+	g.P("    fmt.Fprintf(b, \" OFFSET $%d\", len(args))")
+	g.P("  }")
+	g.P("  return args")
+	g.P("}")
+	g.P()
 
 	// ── Methods ─────────────────────────────────────────────────────────────
 	g.P("// ListWithOpen reads one page of ", model, " objects whether or not they have a")
-	g.P("// version in effect — which List cannot do, because it reads the current")
-	g.P("// table and an object whose first version is still going through its workflow")
-	g.P("// has no row there yet.")
+	g.P("// version in effect, with the pending row alongside: the draft going through")
+	g.P("// its workflow, or the last version rejected on an object that never took")
+	g.P("// effect.")
 	g.P("//")
-	g.P("// The values shown are the ones in effect where a version is, and the open")
-	g.P("// draft's where none is. An object whose only version was rejected is in")
-	g.P("// neither: nothing is in effect and nothing is under way. The filter and the")
-	g.P("// order apply to the values as shown, so a page reads the same way whichever")
-	g.P("// side a given row's values came from.")
+	g.P("// The values shown are the ones in effect where a version is and the pending")
+	g.P("// row's where none is, and ", model, "Listed.VersionStatus says which. The")
+	g.P("// filter and the order apply to the values as shown, so a page reads the same")
+	g.P("// way whichever side a given row's values came from.")
 	g.P("//")
-	g.P("// ", model, "Filter.OpenDraft narrows on whether there is a draft at all,")
-	g.P("// which is how a caller shows only the work in progress, or only what is")
-	g.P("// settled.")
+	g.P("// ", model, "Filter.OpenDraft narrows on whether there is a draft, which is how")
+	g.P("// a caller shows only the work in progress; IncludeRejected = false leaves out")
+	g.P("// the objects that never took effect.")
 	g.P("//")
-	g.P("// A page with a limit that does not narrow on that is read as two indexed,")
-	g.P("// ordered, limited reads merged — the objects in effect and the objects that")
-	g.P("// have never been — so its cost follows the size of the page and the number")
-	g.P("// of drafts, not the size of the table.")
+	g.P("// A page with a limit that narrows on neither is read as two indexed, ordered,")
+	g.P("// limited reads merged, so its cost follows the size of the page and the")
+	g.P("// amount of work in progress, not the size of the table.")
 	g.P("func (r *", model, "Repo) ListWithOpen(ctx context.Context, filter ", model, "Filter, order ", model, "Order, page sdm.Page) ([]", model, "Listed, error) {")
 	g.P("  var b strings.Builder")
 	g.P("  // Each side has to carry the rows this page skips as well as the ones it")
 	g.P("  // shows: the merge cannot know which are which until it has both.")
 	g.P("  side := int32(0)")
 	g.P("  if page.Limit > 0 && filter.OpenDraft == nil { side = page.Limit + page.Offset }")
-	g.P("  args := ", lower, "WithOpenCandidates(&b, filter, order, side)")
+	g.P("  args := ", lower, "Candidates(&b, filter, order, true, side)")
 	g.P("  b.WriteString(", lower, "WithOpenBodySQL)")
-	g.P("  args = filter.openConditions(&b, args)")
-	g.P("  ", lower, "WithOpenCut(&b, order, order.By.openColumn(), \"v.", n.PKCol, "\")")
-	g.P("  if page.Limit > 0 {")
-	g.P("    args = append(args, page.Limit)")
-	g.P("    fmt.Fprintf(&b, \"\\n LIMIT $%d\", len(args))")
-	g.P("  }")
-	g.P("  if page.Offset > 0 {")
-	g.P("    args = append(args, page.Offset)")
-	g.P("    fmt.Fprintf(&b, \" OFFSET $%d\", len(args))")
-	g.P("  }")
+	g.P("  args = filter.openConditions(&b, args, true)")
+	g.P("  args = ", lower, "Page(&b, args, order, page)")
 	g.P("  rows, err := r.db.Query(ctx, b.String(), args...)")
 	g.P("  if err != nil { return nil, err }")
 	g.P("  defer rows.Close()")
@@ -524,9 +675,9 @@ func generateTypedWithOpen(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	g.P("// narrows both, so counting a narrowed set costs what reading it costs.")
 	g.P("func (r *", model, "Repo) CountWithOpen(ctx context.Context, filter ", model, "Filter) (int64, error) {")
 	g.P("  var b strings.Builder")
-	g.P("  args := ", lower, "WithOpenCandidates(&b, filter, ", model, "Order{}, 0)")
+	g.P("  args := ", lower, "Candidates(&b, filter, ", model, "Order{}, true, 0)")
 	g.P("  b.WriteString(", lower, "CountWithOpenBodySQL)")
-	g.P("  args = filter.openConditions(&b, args)")
+	g.P("  args = filter.openConditions(&b, args, true)")
 	g.P("  var total int64")
 	g.P("  if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil { return 0, err }")
 	g.P("  return total, nil")

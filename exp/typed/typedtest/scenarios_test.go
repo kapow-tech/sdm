@@ -28,7 +28,7 @@ func TestScenarioCreateObject(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestScenarioWorkflowStep(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestScenarioTakesEffect(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestScenarioChangeAfterEffect(t *testing.T) {
 
 	next := proto.Clone(m).(*registry.Invoice)
 	next.LineCount = 9
-	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestScenarioRejectedChange(t *testing.T) {
 
 	next := proto.Clone(m).(*registry.Invoice)
 	next.LineCount = 99
-	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestScenarioRejectedChange(t *testing.T) {
 	}
 
 	// And the number is not reused: the next proposal is v3.
-	v3, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	v3, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +373,7 @@ func TestScenarioTransactionFails(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestScenarioTransactionFails(t *testing.T) {
 	}
 
 	// A second proposal is refused: the draft is still the open one.
-	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); !errors.Is(err, sdm.ErrDraftOpen) {
+	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m); !errors.Is(err, sdm.ErrDraftOpen) {
 		t.Errorf("a second proposal while the first is open: %v, want ErrDraftOpen", err)
 	}
 

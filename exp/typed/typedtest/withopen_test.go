@@ -35,7 +35,7 @@ func TestListWithOpen(t *testing.T) {
 	v1b := newInvoice(t, ctx, repo, b)
 	bOpen := proto.Clone(b).(*registry.Invoice)
 	bOpen.LineCount = 22
-	v2b, err := repo.ProposeVersion(ctx, id(2), b, bOpen)
+	v2b, err := repo.ProposeVersion(ctx, id(2), bOpen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,16 +43,17 @@ func TestListWithOpen(t *testing.T) {
 	// 3 — never in effect: its first version is still a draft.
 	c := sampleInvoice(id(3), org)
 	c.LineCount = 31
-	v1c, err := repo.ProposeVersion(ctx, id(3), c, c)
+	v1c, err := repo.ProposeVersion(ctx, id(3), c)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 4 — never in effect, and never will be: its only version was refused.
-	// It is in neither read — nothing is in effect and nothing is under way.
+	// Shown by that version, labelled REJECTED, because an object that was
+	// refused is an outcome rather than an absence.
 	d := sampleInvoice(id(4), org)
 	d.LineCount = 41
-	v1d, err := repo.ProposeVersion(ctx, id(4), d, d)
+	v1d, err := repo.ProposeVersion(ctx, id(4), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +66,7 @@ func TestListWithOpen(t *testing.T) {
 	// 5 — a draft nobody has stepped on yet.
 	e := sampleInvoice(id(5), org)
 	e.LineCount = 51
-	v1e, err := repo.ProposeVersion(ctx, id(5), e, e)
+	v1e, err := repo.ProposeVersion(ctx, id(5), e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,35 +84,47 @@ func TestListWithOpen(t *testing.T) {
 	mine := registry.InvoiceFilter{OrgId: &org}
 	byID := registry.InvoiceOrder{By: registry.InvoiceOrderByInvoiceId}
 
-	// List sees only the two with a version in effect.
+	// List sees the two with a version in effect, plus the one that was
+	// refused: those are the objects that are something rather than pending.
 	inEffect, err := repo.List(ctx, mine, byID, sdm.Page{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(inEffect) != 2 {
-		t.Errorf("List returned %d rows, want the 2 with a version in effect", len(inEffect))
+	if len(inEffect) != 3 {
+		t.Errorf("List returned %d rows, want 2 in effect and 1 refused", len(inEffect))
+	}
+	// And only the two when the refused one is not wanted.
+	no := false
+	onlyEffective, err := repo.List(ctx,
+		registry.InvoiceFilter{OrgId: &org, IncludeRejected: &no}, byID, sdm.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(onlyEffective) != 2 {
+		t.Errorf("List without the refused: %d rows, want 2", len(onlyEffective))
 	}
 
 	got, err := repo.ListWithOpen(ctx, mine, byID, sdm.Page{})
 	if err != nil {
 		t.Fatalf("ListWithOpen: %v", err)
 	}
-	if len(got) != 5 {
-		t.Fatalf("ListWithOpen returned %d rows, want 5 — the refused one is in neither read:\n%s",
-			len(got), listedLines(got))
+	if len(got) != 6 {
+		t.Fatalf("ListWithOpen returned %d rows, want 6:\n%s", len(got), listedLines(got))
 	}
 	total, err := repo.CountWithOpen(ctx, mine)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if total != 5 {
-		t.Errorf("CountWithOpen = %d, want 5", total)
+	if total != 6 {
+		t.Errorf("CountWithOpen = %d, want 6", total)
 	}
 
 	type want struct {
 		line        int64
+		shown       sdm.VersionStatus
 		version     *int32
 		openVersion *int32
+		openStatus  sdm.VersionStatus
 		remark      string
 		pii         string
 		// actions is how many decisions the shown version should carry.
@@ -120,11 +133,15 @@ func TestListWithOpen(t *testing.T) {
 		actions int
 	}
 	wants := []want{
-		{line: 11, version: &v1a},
-		{line: 21, version: &v1b, openVersion: &v2b},
-		{line: 31, openVersion: &v1c},
-		{line: 51, openVersion: &v1e},
-		{line: 61, openVersion: ptr32(1), pii: "-", actions: 1},
+		{line: 11, shown: sdm.StatusEffective, version: &v1a},
+		{line: 21, shown: sdm.StatusEffective, version: &v1b,
+			openVersion: &v2b, openStatus: sdm.StatusDraft},
+		{line: 31, shown: sdm.StatusDraft, openVersion: &v1c, openStatus: sdm.StatusDraft},
+		{line: 41, shown: sdm.StatusRejected, openVersion: &v1d, openStatus: sdm.StatusRejected,
+			remark: "outside the mandate", actions: 1},
+		{line: 51, shown: sdm.StatusDraft, openVersion: &v1e, openStatus: sdm.StatusDraft},
+		{line: 61, shown: sdm.StatusDraft, openVersion: ptr32(1), openStatus: sdm.StatusDraft,
+			pii: "-", actions: 1},
 	}
 	for i, w := range wants {
 		g := got[i]
@@ -138,8 +155,19 @@ func TestListWithOpen(t *testing.T) {
 		if !equal32(g.OpenVersion, w.openVersion) {
 			t.Errorf("row %d: OpenVersion %v, want %v", i+1, show32(g.OpenVersion), show32(w.openVersion))
 		}
-		if w.remark != "" && (g.OpenRemark == nil || *g.OpenRemark != w.remark) {
-			t.Errorf("row %d: OpenRemark %v, want %q", i+1, g.OpenRemark, w.remark)
+		if g.VersionStatus != w.shown {
+			t.Errorf("row %d: VersionStatus %q, want %q", i+1, g.VersionStatus, w.shown)
+		}
+		if g.OpenStatus != w.openStatus {
+			t.Errorf("row %d: OpenStatus %q, want %q", i+1, g.OpenStatus, w.openStatus)
+		}
+		if w.remark != "" {
+			// On the decision, not on the version: a note about a decision is
+			// not data about the object, which is why recording one never
+			// produces a version.
+			if len(g.OpenActions) == 0 || g.OpenActions[0].Remark != w.remark {
+				t.Errorf("row %d: the decision's remark is %+v, want %q", i+1, g.OpenActions, w.remark)
+			}
 		}
 		if len(g.OpenActions) != w.actions {
 			t.Errorf("row %d: %d OpenActions, want %d", i+1, len(g.OpenActions), w.actions)
@@ -158,8 +186,9 @@ func TestListWithOpen(t *testing.T) {
 	}
 
 	// OpenDraft is how a caller decides what to show. Asking for the work in
-	// progress leaves out the object that is settled.
-	yes, no := true, false
+	// progress leaves out the object that is settled and the one that was
+	// refused: neither has anything under way.
+	yes := true
 	underWay, err := repo.ListWithOpen(ctx,
 		registry.InvoiceFilter{OrgId: &org, OpenDraft: &yes}, byID, sdm.Page{})
 	if err != nil {
@@ -182,14 +211,30 @@ func TestListWithOpen(t *testing.T) {
 		t.Errorf("CountWithOpen = %d, ListWithOpen returned %d", underWayTotal, len(underWay))
 	}
 
-	// And the other way round: only what is settled.
+	// And the other way round: what has no draft — the settled object and the
+	// refused one.
 	settled, err := repo.ListWithOpen(ctx,
 		registry.InvoiceFilter{OrgId: &org, OpenDraft: &no}, byID, sdm.Page{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(settled) != 1 || settled[0].Invoice.InvoiceId != id(1) {
-		t.Errorf("without a draft: %d rows, want just %s:\n%s", len(settled), id(1), listedLines(settled))
+	if len(settled) != 2 {
+		t.Errorf("without a draft: %d rows, want 2:\n%s", len(settled), listedLines(settled))
+	}
+	// Narrowing to what took effect leaves the refused one out of this read
+	// too.
+	effective, err := repo.ListWithOpen(ctx,
+		registry.InvoiceFilter{OrgId: &org, IncludeRejected: &no}, byID, sdm.Page{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(effective) != 5 {
+		t.Errorf("without the refused: %d rows, want 5:\n%s", len(effective), listedLines(effective))
+	}
+	for _, row := range effective {
+		if row.OpenStatus == sdm.StatusRejected {
+			t.Errorf("%s is shown by a rejection in that read", row.Invoice.InvoiceId)
+		}
 	}
 
 	// Paging and ordering run over the mix, on the values as shown.
@@ -246,16 +291,16 @@ func TestWithOpenMergedMatchesUnmerged(t *testing.T) {
 			v := newInvoice(t, ctx, repo, m)
 			next := proto.Clone(m).(*registry.Invoice)
 			next.LineCount = 20
-			if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next); err != nil {
+			if _, err := repo.ProposeVersion(ctx, m.InvoiceId, next); err != nil {
 				t.Fatal(err)
 			}
 			_ = v
 		case 3, 4:
-			if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err != nil {
+			if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m); err != nil {
 				t.Fatal(err)
 			}
 		case 5:
-			v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+			v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -332,8 +377,9 @@ func show32(v *int32) string {
 func listedLines(rows []registry.InvoiceListed) string {
 	out := ""
 	for _, r := range rows {
-		out += fmt.Sprintf("    %s line=%d version=%s open=%s\n",
-			r.Invoice.InvoiceId, r.Invoice.LineCount, show32(r.Version), show32(r.OpenVersion))
+		out += fmt.Sprintf("    %s line=%d shown=%s version=%s open=%s/%s\n",
+			r.Invoice.InvoiceId, r.Invoice.LineCount, r.VersionStatus,
+			show32(r.Version), show32(r.OpenVersion), r.OpenStatus)
 	}
 	return out
 }

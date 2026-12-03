@@ -183,10 +183,15 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	}
 	g.P("  ", model, " *", model)
 	if n.Versioned {
-		g.P("  // Version is the history version this row holds. The transactions that")
+		g.P("  // Version is the history version these values are. The transactions that")
 		g.P("  // version went through and whatever note travelled with it are on that")
 		g.P("  // history row, not copied here: GetVersion is what reads them.")
 		g.P("  Version int32")
+		g.P("  // VersionStatus is EFFECTIVE for the version in effect, which is what a")
+		g.P("  // row of ", n.Table, " holds — and REJECTED when these are the values of")
+		g.P("  // the last version rejected on an object that never took effect, which")
+		g.P("  // the reads return rather than leaving the object out.")
+		g.P("  VersionStatus sdm.VersionStatus")
 	} else {
 		if n.Kind == typedLocal {
 			g.P("  // TxHash is always nil for ", model, ": (sdm.local) means the object never")
@@ -260,6 +265,26 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	generateTypedFilter(g, msg, n)
 
 	// ── Repo ────────────────────────────────────────────────────────────────
+	g.P("// ", lower, "ListEffectiveOnly writes the plain single-table page: the")
+	g.P("// statement a current-row read was before it learned to answer about objects")
+	g.P("// that never took effect, and still is wherever that answer is not wanted.")
+	g.P("func ", lower, "ListEffectiveOnly(b *strings.Builder, filter ", model, "Filter, order ", model, "Order, page sdm.Page) []any {")
+	g.P("  b.WriteString(", lower, "CurrentSelectSQL)")
+	g.P("  args := filter.conditions(b)")
+	g.P("  b.WriteString(\"\\n ORDER BY \")")
+	g.P("  b.WriteString(order.By.column())")
+	g.P("  if order.Desc { b.WriteString(\" DESC\") }")
+	g.P("  if page.Limit > 0 {")
+	g.P("    args = append(args, page.Limit)")
+	g.P("    fmt.Fprintf(b, \"\\n LIMIT $%d\", len(args))")
+	g.P("  }")
+	g.P("  if page.Offset > 0 {")
+	g.P("    args = append(args, page.Offset)")
+	g.P("    fmt.Fprintf(b, \" OFFSET $%d\", len(args))")
+	g.P("  }")
+	g.P("  return args")
+	g.P("}")
+	g.P()
 	g.P("// ", model, "Repo is the data-access handle for ", model, ". It holds no mutable")
 	g.P("// state and is safe for concurrent use; who is acting travels on the ctx (see")
 	g.P("// sdm.CtxWithActor and sdm.CtxWithActorOrg), not on the repo.")
@@ -283,17 +308,38 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P()
 
 	// ── Get ─────────────────────────────────────────────────────────────────
-	g.P("// Get reads the version of one ", model, " that is in effect. One that has")
-	g.P("// never had a version applied — whose first proposal is still open — is not")
-	g.P("// here yet: that reports pgx.ErrNoRows, and GetWithOpen is what sees it.")
-	g.P("func (r *", model, "Repo) Get(ctx context.Context, ", keyParam, " ", keyType, ") (*", model, "Current, error) {")
-	g.P("  var raw ", lower, "CurrentRow")
-	g.P("  if err := r.db.QueryRow(ctx, ", q.Get.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ").Scan(raw.dests()...); err != nil {")
-	g.P("    return nil, err")
-	g.P("  }")
-	g.P("  return raw.current()")
-	g.P("}")
-	g.P()
+	if n.Versioned {
+		g.P("// Get reads one ", model, " as it stands: the version in effect, or — for an")
+		g.P("// object that never took effect — the last version rejected on it, with")
+		g.P("// VersionStatus saying which. An object whose first version is still going")
+		g.P("// through its workflow is neither, and reports pgx.ErrNoRows; GetWithOpen is")
+		g.P("// what sees it.")
+		g.P("//")
+		g.P("// The common path is one statement against ", n.Table, ". The fallback runs")
+		g.P("// only when that found nothing, so an object that is in effect costs exactly")
+		g.P("// what it did before this read learned to answer about refusals.")
+		g.P("func (r *", model, "Repo) Get(ctx context.Context, ", keyParam, " ", keyType, ") (*", model, "Current, error) {")
+		g.P("  var raw ", lower, "CurrentRow")
+		g.P("  err := r.db.QueryRow(ctx, ", q.Get.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ").Scan(raw.dests()...)")
+		g.P("  if errors.Is(err, pgx.ErrNoRows) {")
+		g.P("    raw = ", lower, "CurrentRow{}")
+		g.P("    err = r.db.QueryRow(ctx, ", q.GetRejected.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ").Scan(raw.dests()...)")
+		g.P("  }")
+		g.P("  if err != nil { return nil, err }")
+		g.P("  return raw.current()")
+		g.P("}")
+		g.P()
+	} else {
+		g.P("// Get reads one ", model, ", reporting pgx.ErrNoRows when there is no such row.")
+		g.P("func (r *", model, "Repo) Get(ctx context.Context, ", keyParam, " ", keyType, ") (*", model, "Current, error) {")
+		g.P("  var raw ", lower, "CurrentRow")
+		g.P("  if err := r.db.QueryRow(ctx, ", q.Get.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ").Scan(raw.dests()...); err != nil {")
+		g.P("    return nil, err")
+		g.P("  }")
+		g.P("  return raw.current()")
+		g.P("}")
+		g.P()
+	}
 
 	if n.Versioned {
 		// ── GetWithOpen ─────────────────────────────────────────────────────────
@@ -323,27 +369,43 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	}
 
 	// ── List / Count ────────────────────────────────────────────────────────
-	g.P("// List reads one page of the ", model, " versions in effect, narrowed by filter")
+	g.P("// List reads one page of ", model, " objects as they stand, narrowed by filter")
 	g.P("// and sorted by order. Both are closed sets of indexed columns, so a page is")
-	g.P("// an index scan rather than a sort over the table; the zero ", model, "Filter")
+	g.P("// an index read rather than a sort over the table; the zero ", model, "Filter")
 	g.P("// narrows nothing and the zero ", model, "Order sorts by primary key.")
 	g.P("//")
+	if n.Versioned {
+		g.P("// \"As they stand\" is the version in effect where there is one, and the last")
+		g.P("// version rejected on the object where the object never had one —")
+		g.P("// ", model, "Current.VersionStatus says which. An object that was refused")
+		g.P("// exists and is findable, so leaving it out of this read would make it")
+		g.P("// indistinguishable from one that was never proposed. An object whose first")
+		g.P("// version is still going through its workflow is not here: a draft is not")
+		g.P("// what the object is yet, and ListWithOpen is what shows it.")
+		g.P("//")
+		g.P("// ", model, "Filter.IncludeRejected = false asks for only what took effect,")
+		g.P("// and is then the plain single-table read — one statement, one table, no")
+		g.P("// second source to merge.")
+		g.P("//")
+	}
 	g.P("// A zero page.Limit returns every matching row.")
 	g.P("func (r *", model, "Repo) List(ctx context.Context, filter ", model, "Filter, order ", model, "Order, page sdm.Page) ([]", model, "Current, error) {")
 	g.P("  var b strings.Builder")
-	g.P("  b.WriteString(", lower, "CurrentSelectSQL)")
-	g.P("  args := filter.conditions(&b)")
-	g.P("  b.WriteString(\"\\n ORDER BY \")")
-	g.P("  b.WriteString(order.By.column())")
-	g.P("  if order.Desc { b.WriteString(\" DESC\") }")
-	g.P("  if page.Limit > 0 {")
-	g.P("    args = append(args, page.Limit)")
-	g.P("    fmt.Fprintf(&b, \"\\n LIMIT $%d\", len(args))")
-	g.P("  }")
-	g.P("  if page.Offset > 0 {")
-	g.P("    args = append(args, page.Offset)")
-	g.P("    fmt.Fprintf(&b, \" OFFSET $%d\", len(args))")
-	g.P("  }")
+	g.P("  var args []any")
+	if n.Versioned {
+		g.P("  if filter.IncludeRejected != nil && !*filter.IncludeRejected {")
+		g.P("    args = ", lower, "ListEffectiveOnly(&b, filter, order, page)")
+		g.P("  } else {")
+		g.P("    side := int32(0)")
+		g.P("    if page.Limit > 0 { side = page.Limit + page.Offset }")
+		g.P("    args = ", lower, "Candidates(&b, filter, order, false, side)")
+		g.P("    b.WriteString(", lower, "ListBodySQL)")
+		g.P("    args = filter.openConditions(&b, args, false)")
+		g.P("    args = ", lower, "Page(&b, args, order, page)")
+		g.P("  }")
+	} else {
+		g.P("  args = ", lower, "ListEffectiveOnly(&b, filter, order, page)")
+	}
 	g.P("  rows, err := r.db.Query(ctx, b.String(), args...)")
 	g.P("  if err != nil { return nil, err }")
 	g.P("  defer rows.Close()")
@@ -359,11 +421,24 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("}")
 	g.P()
 	g.P("// Count is how many ", model, " objects a List with the same filter would")
-	g.P("// return, ignoring the page.")
+	g.P("// return, ignoring the page. It counts through the same sources, so a page")
+	g.P("// and its total cannot disagree about which objects exist.")
 	g.P("func (r *", model, "Repo) Count(ctx context.Context, filter ", model, "Filter) (int64, error) {")
 	g.P("  var b strings.Builder")
-	g.P("  b.WriteString(", lower, "CountSelectSQL)")
-	g.P("  args := filter.conditions(&b)")
+	g.P("  var args []any")
+	if n.Versioned {
+		g.P("  if filter.IncludeRejected != nil && !*filter.IncludeRejected {")
+		g.P("    b.WriteString(", lower, "CountSelectSQL)")
+		g.P("    args = filter.conditions(&b)")
+		g.P("  } else {")
+		g.P("    args = ", lower, "Candidates(&b, filter, ", model, "Order{}, false, 0)")
+		g.P("    b.WriteString(", lower, "ListCountBodySQL)")
+		g.P("    args = filter.openConditions(&b, args, false)")
+		g.P("  }")
+	} else {
+		g.P("  b.WriteString(", lower, "CountSelectSQL)")
+		g.P("  args = filter.conditions(&b)")
+	}
 	g.P("  var total int64")
 	g.P("  if err := r.db.QueryRow(ctx, b.String(), args...).Scan(&total); err != nil { return 0, err }")
 	g.P("  return total, nil")
@@ -371,8 +446,8 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P()
 
 	if !n.Versioned {
-		// No proposal, no approval, no apply: the four direct writes are the
-		// whole write surface of an unversioned entity.
+		// No lifecycle: the four direct writes are the whole write surface of
+		// an unversioned entity.
 		generateTypedPlainWrites(g, msg, n, pk)
 		return
 	}
@@ -478,7 +553,8 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 		g.P("  ", typedRawFieldName(f), " ", typedRawGoType(f))
 	}
 	if n.Versioned {
-		g.P("  version *int32")
+		g.P("  version       *int32")
+		g.P("  versionStatus *string")
 	} else {
 		g.P("  txHash  []byte")
 		g.P("  remark  *string")
@@ -494,7 +570,7 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 		g.P("    &r.", typedRawFieldName(f), ",")
 	}
 	if n.Versioned {
-		g.P("    &r.version,")
+		g.P("    &r.version, &r.versionStatus,")
 	} else {
 		g.P("    &r.txHash, &r.remark,")
 	}
@@ -523,7 +599,8 @@ func generateTypedScanners(g *protogen.GeneratedFile, msg *protogen.Message, n t
 	g.P("  return &", model, "Current{")
 	g.P("    ", model, ": m,")
 	if n.Versioned {
-		g.P("    Version: *r.version,")
+		g.P("    Version:       *r.version,")
+		g.P("    VersionStatus: sdmTypedStatus(r.versionStatus),")
 	} else {
 		g.P("    TxHash:  r.txHash,")
 		g.P("    Remark:  r.remark,")
@@ -627,9 +704,19 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 		g.P("  // going through its workflow: true shows only the work in progress,")
 		g.P("  // false only what is settled, and nil — the zero value — shows both.")
 		g.P("  //")
-		g.P("  // List and Count ignore it: they read the current table, where no draft")
-		g.P("  // is visible.")
+		g.P("  // List and Count ignore it: what they answer is what is there, and a")
+		g.P("  // draft is not there yet.")
 		g.P("  OpenDraft *bool")
+		g.P("  // IncludeRejected decides whether an object that never took effect is")
+		g.P("  // shown — one whose only outcome was a refusal, which every read")
+		g.P("  // returns labelled REJECTED. Nil, the zero value, means yes.")
+		g.P("  //")
+		g.P("  // Leaving it on is the default because such an object exists and is")
+		g.P("  // findable: a read that dropped it would make it indistinguishable from")
+		g.P("  // one that was never proposed. Setting it to false is how a screen that")
+		g.P("  // only wants what took effect says so — and for List that is then the")
+		g.P("  // plain single-table read, with no second source at all.")
+		g.P("  IncludeRejected *bool")
 	} else if len(fields) == 0 {
 		g.P("  // This entity has no indexed column besides none at all, so there is")
 		g.P("  // nothing to narrow on.")
@@ -663,12 +750,12 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 	g.P()
 
 	if n.Versioned {
-		g.P("// The three places a with-open read applies this filter, as the column")
-		g.P("// names each one uses: the current row, the draft the candidates are taken")
-		g.P("// from, and the page itself.")
+		g.P("// The three places a two-source read applies this filter, as the column")
+		g.P("// names each one uses: the current row, the pending row the candidates are")
+		g.P("// taken from, and the page itself.")
 		g.P("func ", lower, "CurrentColumn(col string) string { return \"s.\" + col }")
 		g.P()
-		g.P("func ", lower, "DraftColumn(col string) string { return \"d.\" + col }")
+		g.P("func ", lower, "PendingColumn(col string) string { return \"p.\" + col }")
 		g.P()
 		g.P("// withOpenConditions appends this filter's value conditions to b, naming")
 		g.P("// each column the way qual does, and returns args with the values to bind")
@@ -696,13 +783,16 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 		g.P("// openConditions is withOpenConditions over the page itself, where the")
 		g.P("// values are the ones shown whichever side they came from, plus the one")
 		g.P("// condition that can only be applied here: whether the object has a draft.")
-		g.P("func (f ", model, "Filter) openConditions(b *strings.Builder, args []any) []any {")
+		g.P("//")
+		g.P("// withOpen says which read is asking. Only ListWithOpen offers OpenDraft,")
+		g.P("// because only it shows a draft at all.")
+		g.P("func (f ", model, "Filter) openConditions(b *strings.Builder, args []any, withOpen bool) []any {")
 		g.P("  args = f.withOpenConditions(b, args, func(col string) string { return \"v.\" + col })")
-		g.P("  if f.OpenDraft != nil {")
+		g.P("  if withOpen && f.OpenDraft != nil {")
 		g.P("    if *f.OpenDraft {")
-		g.P("      b.WriteString(\"     AND v.open_version IS NOT NULL\\n\")")
+		g.P("      b.WriteString(\"     AND v.open_status = 'DRAFT'\\n\")")
 		g.P("    } else {")
-		g.P("      b.WriteString(\"     AND v.open_version IS NULL\\n\")")
+		g.P("      b.WriteString(\"     AND v.open_status IS DISTINCT FROM 'DRAFT'\\n\")")
 		g.P("    }")
 		g.P("  }")
 		g.P("  return args")
@@ -755,20 +845,20 @@ func generateTypedFilter(g *protogen.GeneratedFile, msg *protogen.Message, n typ
 		g.P("  return \"v.", n.PKCol, "\"")
 		g.P("}")
 		g.P()
-		g.P("// draftColumn is the same column of the open draft a with-open read shows")
-		g.P("// an object by when it has never had a version in effect. Ordering that")
-		g.P("// side of the read by it is ordering it by the values it will show.")
-		g.P("func (o ", model, "OrderBy) draftColumn() string {")
+		g.P("// pendingColumn is the same column of the pending row a two-source read")
+		g.P("// shows an object by when it has nothing in effect. Ordering that side of")
+		g.P("// the read by it is ordering it by the values it will show.")
+		g.P("func (o ", model, "OrderBy) pendingColumn() string {")
 		g.P("  switch o {")
 		for _, f := range fields {
 			if f == pk {
 				continue
 			}
 			g.P("  case ", typedOrderConstName(n, f), ":")
-			g.P("    return \"d.", f.Desc.Name(), "\"")
+			g.P("    return \"p.", f.Desc.Name(), "\"")
 		}
 		g.P("  }")
-		g.P("  return \"d.", n.PKCol, "\"")
+		g.P("  return \"p.", n.PKCol, "\"")
 		g.P("}")
 		g.P()
 	}

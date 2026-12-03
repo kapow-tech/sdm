@@ -89,35 +89,35 @@ func generateTypedProposeVersion(g *protogen.GeneratedFile, msg *protogen.Messag
 	pii := typedPiiSnapshotFields(msg)
 	shared := typedSharedSnapshotFields(msg)
 
-	// ── merge ───────────────────────────────────────────────────────────────
-	if len(pii) > 0 {
-		g.P("// ", lower, "Proposed merges the two halves of a proposal into one ", model, ":")
-		g.P("// the private values this organisation holds and the shared values it is")
-		g.P("// proposing. Only the private fields are read from pii and only the shared")
-		g.P("// ones from proposedShared, so neither argument can reach past its half, and")
-		g.P("// the primary key comes from the parameter rather than from either of them.")
-	} else {
-		g.P("// ", lower, "Proposed copies the proposed values into a fresh ", model, " with")
-		g.P("// the identity from the parameter, so the proposal is written against the")
-		g.P("// object the caller named whatever the message says.")
-	}
+	// ── copy ────────────────────────────────────────────────────────────────
+	g.P("// ", lower, "Proposed copies the proposed values into a fresh ", model, " whose")
+	g.P("// identity is the one the caller named, so a proposal is written against the")
+	g.P("// object the parameter says and not whatever the message happens to hold.")
 	g.P("//")
+	if len(pii) > 0 {
+		g.P("// The two tiers are read from the one struct and split by their")
+		g.P("// annotations: the (sdm.pii) fields are this organisation's own and the")
+		g.P("// rest are what everybody will see. Which is which is in the proto, so a")
+		g.P("// caller does not have to keep the halves apart itself.")
+		g.P("//")
+	}
 	g.P("// Field by field, and not by copying the message: a proto message carries")
 	g.P("// state of its own that must not be duplicated.")
-	g.P("func ", lower, "Proposed(", keyParam, " ", keyType, args(len(pii) > 0, ", pii *"+model), ", proposedShared *", model, ") *", model, " {")
+	g.P("func ", lower, "Proposed(", keyParam, " ", keyType, ", model *", model, ") *", model, " {")
 	g.P("  m := &", model, "{}")
 	g.P("  m.", pk.GoName, " = ", typedKeyFieldExpr(g, pk, keyParam))
-	g.P("  if proposedShared != nil {")
-	for _, f := range shared {
-		g.P("    m.", f.GoName, " = proposedShared.", f.GoName)
-	}
-	g.P("  }")
+	g.P("  if model == nil { return m }")
 	if len(pii) > 0 {
-		g.P("  if pii != nil {")
+		g.P("  // The shared tier: on every chain event, held by every organisation.")
+	}
+	for _, f := range shared {
+		g.P("  m.", f.GoName, " = model.", f.GoName)
+	}
+	if len(pii) > 0 {
+		g.P("  // The private tier: on no event, held only here.")
 		for _, f := range pii {
-			g.P("    m.", f.GoName, " = pii.", f.GoName)
+			g.P("  m.", f.GoName, " = model.", f.GoName)
 		}
-		g.P("  }")
 	}
 	g.P("  return m")
 	g.P("}")
@@ -140,11 +140,6 @@ func generateTypedProposeVersion(g *protogen.GeneratedFile, msg *protogen.Messag
 	g.P()
 
 	// ── method ──────────────────────────────────────────────────────────────
-	sig := keyParam + " " + keyType + ", proposedShared *" + model
-	if len(pii) > 0 {
-		sig = keyParam + " " + keyType + ", pii *" + model + ", proposedShared *" + model
-	}
-
 	g.P("// ProposeVersion writes a new draft of one ", model, " and returns its version")
 	g.P("// number. It is what the API calls when a user asks for a change.")
 	g.P("//")
@@ -164,18 +159,19 @@ func generateTypedProposeVersion(g *protogen.GeneratedFile, msg *protogen.Messag
 	g.P("// discard it.")
 	if len(pii) > 0 {
 		g.P("//")
-		g.P("// pii carries the values only this organisation holds and proposedShared the")
-		g.P("// ones everybody will see; the fields of the other half are ignored on each.")
-		g.P("// A nil pii writes none, which is what an organisation recording a change it")
-		g.P("// holds no private data for does.")
+		g.P("// model carries both tiers, and sdm splits them by their annotations: the")
+		g.P("// (sdm.pii) fields are the ones only this organisation holds, and the rest")
+		g.P("// are what everybody will see. Leaving the private fields unset writes none,")
+		g.P("// which is what an organisation recording a change it holds no private data")
+		g.P("// for does.")
 	}
-	g.P("func (r *", model, "Repo) ProposeVersion(ctx context.Context, ", sig, ", opts ...sdm.WriteOption) (int32, error) {")
+	g.P("//")
+	g.P("// The identity comes from the ", keyParam, " parameter. Whatever model says in that")
+	g.P("// field is ignored, so a caller cannot propose a change to one object out of a")
+	g.P("// message it read for another.")
+	g.P("func (r *", model, "Repo) ProposeVersion(ctx context.Context, ", keyParam, " ", keyType, ", model *", model, ", opts ...sdm.WriteOption) (int32, error) {")
 	g.P("  o := sdm.ApplyWriteOptions(opts)")
-	if len(pii) > 0 {
-		g.P("  m := ", lower, "Proposed(", keyParam, ", pii, proposedShared)")
-	} else {
-		g.P("  m := ", lower, "Proposed(", keyParam, ", proposedShared)")
-	}
+	g.P("  m := ", lower, "Proposed(", keyParam, ", model)")
 	g.P("  var version int32")
 	g.P("  err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {")
 	g.P("    // The lock serialises two proposals of the same object, so they cannot")
@@ -353,6 +349,11 @@ func generateTypedApplyStep(g *protogen.GeneratedFile, msg *protogen.Message, n 
 		g.P("// opens, and the current row is written from the version. A value marked")
 		g.P("// (sdm.rejected) ends it the other way: the draft becomes REJECTED and the")
 		g.P("// current row is untouched. Any other value leaves the version where it is.")
+		g.P("//")
+		g.P("// Either marker on a version that is not a draft is sdm.ErrMarkedNotDraft,")
+		g.P("// and nothing is written: a version has one workflow, and once it has")
+		g.P("// taken effect there is nothing left to end. What the rest of a business")
+		g.P("// flow is recorded with is unmarked statuses.")
 	} else {
 		g.P("// Then the outcome decides the rest. sdm.StepEffective finishes the")
 		g.P("// workflow: in one transaction the draft becomes EFFECTIVE, the version it")
@@ -360,6 +361,10 @@ func generateTypedApplyStep(g *protogen.GeneratedFile, msg *protogen.Message, n 
 		g.P("// opens, and the current row is written from the version. sdm.StepRejected")
 		g.P("// ends it the other way: the draft becomes REJECTED and the current row is")
 		g.P("// untouched. sdm.StepOngoing leaves the version where it is.")
+		g.P("//")
+		g.P("// Either of the first two on a version that is not a draft is")
+		g.P("// sdm.ErrMarkedNotDraft, and nothing is written: a version has one")
+		g.P("// workflow, and once it has taken effect there is nothing left to end.")
 	}
 	g.P("//")
 	g.P("// Where the status comes from is the application's business. ApplyStep takes")
@@ -430,7 +435,21 @@ func generateTypedApplyStep(g *protogen.GeneratedFile, msg *protogen.Message, n 
 	g.P("    // The same event again. Not an error — a replayed stream and a retried")
 	g.P("    // handler both reach it — but there is nothing left to do, and")
 	g.P("    // appending a second identical decision would be a lie about the trail.")
+	g.P("    //")
+	g.P("    // This is decided before anything below, so replaying an event that")
+	g.P("    // ended a workflow is still a no-op rather than an error about")
+	g.P("    // ending it twice.")
 	g.P("    if replay { return nil }")
+	g.P()
+	g.P("    // A status that ends a workflow can only end a draft's. On a version")
+	g.P("    // that is already in effect there is nothing to end: a value that would")
+	g.P("    // reject it cannot, because the object exists and other rows may")
+	g.P("    // already point at it, and one that would take it effective has nothing")
+	g.P("    // to do. The rest of a business flow is unmarked statuses.")
+	g.P("    if outcome != sdm.StepOngoing && sdm.VersionStatus(vs) != sdm.StatusDraft {")
+	g.P("      return fmt.Errorf(\"%w: ", n.History, " %v version %d is %s, and %s ends a workflow\",")
+	g.P("        sdm.ErrMarkedNotDraft, ", keyParam, ", version, vs, ", statusText, ")")
+	g.P("    }")
 	g.P()
 	g.P("    stmt, withData := ", q.StepDraft.GoConst(), ", false")
 	g.P("    switch sdm.VersionStatus(vs) {")
@@ -454,12 +473,6 @@ func generateTypedApplyStep(g *protogen.GeneratedFile, msg *protogen.Message, n 
 	g.P()
 	g.P("    switch outcome {")
 	g.P("    case sdm.StepEffective:")
-	g.P("      if sdm.VersionStatus(vs) == sdm.StatusEffective {")
-	g.P("        // Already in effect: the step moved the application's status and")
-	g.P("        // nothing else, so the current row only has to follow.")
-	g.P("        _, err := tx.Exec(ctx, ", q.UpsertCurrent.GoConst(), ", key, version)")
-	g.P("        return err")
-	g.P("      }")
 	g.P("      // The draft is about to take effect, so it must still be a change to")
 	g.P("      // the version that is in effect now. If another version took effect")
 	g.P("      // while this one was being decided on, applying it would discard")
@@ -477,10 +490,6 @@ func generateTypedApplyStep(g *protogen.GeneratedFile, msg *protogen.Message, n 
 	g.P("      if _, err := tx.Exec(ctx, ", q.Supersede.GoConst(), ", key, version, effFrom); err != nil { return err }")
 	g.P("      if _, err := tx.Exec(ctx, ", q.UpsertCurrent.GoConst(), ", key, version); err != nil { return err }")
 	g.P("    case sdm.StepRejected:")
-	g.P("      if sdm.VersionStatus(vs) != sdm.StatusDraft {")
-	g.P("        return fmt.Errorf(\"%w: ", n.History, " %v version %d is in effect and cannot be rejected\",")
-	g.P("          sdm.ErrBadTransition, ", keyParam, ", version)")
-	g.P("      }")
 	g.P("      if _, err := tx.Exec(ctx, ", q.Reject.GoConst(), ", key, version); err != nil { return err }")
 	g.P("    default:")
 	g.P("      // An ordinary step. On the version in effect the current row carries")

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "last_number": 1,
+  "last_number": 3,
   "protos": [
     {
       "name": "registry",
@@ -129,10 +129,17 @@
         },
         {
           "kind": "index",
-          "name": "organisations_history_name_idx",
+          "name": "organisations_history_pending_idx",
           "table": "organisations_history",
-          "create": "CREATE INDEX IF NOT EXISTS organisations_history_name_idx\n  ON organisations_history (name)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS organisations_history_name_idx;"
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_pending_idx\n  ON organisations_history (org_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS organisations_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_rejected_idx",
+          "table": "organisations_history",
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_rejected_idx\n  ON organisations_history (org_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS organisations_history_rejected_idx;"
         },
         {
           "kind": "function",
@@ -416,24 +423,17 @@
         },
         {
           "kind": "index",
-          "name": "invoices_history_seller_gst_idx",
+          "name": "invoices_history_pending_idx",
           "table": "invoices_history",
-          "create": "CREATE INDEX IF NOT EXISTS invoices_history_seller_gst_idx\n  ON invoices_history (seller_gst)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS invoices_history_seller_gst_idx;"
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_pending_idx\n  ON invoices_history (invoice_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_pending_idx;"
         },
         {
           "kind": "index",
-          "name": "invoices_history_org_id_idx",
+          "name": "invoices_history_rejected_idx",
           "table": "invoices_history",
-          "create": "CREATE INDEX IF NOT EXISTS invoices_history_org_id_idx\n  ON invoices_history (org_id)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS invoices_history_org_id_idx;"
-        },
-        {
-          "kind": "index",
-          "name": "invoices_history_issued_at_idx",
-          "table": "invoices_history",
-          "create": "CREATE INDEX IF NOT EXISTS invoices_history_issued_at_idx\n  ON invoices_history (issued_at)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS invoices_history_issued_at_idx;"
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_rejected_idx\n  ON invoices_history (invoice_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS invoices_history_rejected_idx;"
         },
         {
           "kind": "function",
@@ -614,17 +614,17 @@
         },
         {
           "kind": "index",
-          "name": "reminders_history_invoice_id_idx",
+          "name": "reminders_history_pending_idx",
           "table": "reminders_history",
-          "create": "CREATE INDEX IF NOT EXISTS reminders_history_invoice_id_idx\n  ON reminders_history (invoice_id)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS reminders_history_invoice_id_idx;"
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_pending_idx\n  ON reminders_history (reminder_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS reminders_history_pending_idx;"
         },
         {
           "kind": "index",
-          "name": "reminders_history_due_at_idx",
+          "name": "reminders_history_rejected_idx",
           "table": "reminders_history",
-          "create": "CREATE INDEX IF NOT EXISTS reminders_history_due_at_idx\n  ON reminders_history (due_at)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS reminders_history_due_at_idx;"
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_rejected_idx\n  ON reminders_history (reminder_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS reminders_history_rejected_idx;"
         },
         {
           "kind": "function",
@@ -896,10 +896,17 @@
         },
         {
           "kind": "index",
-          "name": "mandates_history_ledger_id_idx",
+          "name": "mandates_history_pending_idx",
           "table": "mandates_history",
-          "create": "CREATE INDEX IF NOT EXISTS mandates_history_ledger_id_idx\n  ON mandates_history (ledger_id)\n  WHERE version_status = 'DRAFT';",
-          "drop": "DROP INDEX IF EXISTS mandates_history_ledger_id_idx;"
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_pending_idx\n  ON mandates_history (mandate_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS mandates_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_rejected_idx",
+          "table": "mandates_history",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_rejected_idx\n  ON mandates_history (mandate_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS mandates_history_rejected_idx;"
         },
         {
           "kind": "function",

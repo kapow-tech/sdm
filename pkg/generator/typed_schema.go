@@ -37,6 +37,15 @@ import (
 // (sdm.app_status) column.
 var typedStatuses = []string{"DRAFT", "EFFECTIVE", "SUPERSEDED", "REJECTED"}
 
+// typedPendingStatuses are the two statuses a version can be in while the
+// object has nothing in effect: DRAFT, and REJECTED for the version that was
+// the last thing to happen to an object that never took effect.
+//
+// They are what the pending pick looks at — the draft first, else the latest
+// rejection — and the predicate of the partial index that makes that pick an
+// index read rather than a scan of the whole history.
+var typedPendingStatuses = []string{"DRAFT", "REJECTED"}
+
 // typedTransitions are the only version_status changes the guard permits, as
 // (from, to) pairs. Everything else — including every move out of SUPERSEDED
 // or REJECTED — is refused.
@@ -138,23 +147,33 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 	w.P("  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');")
 	objs = append(objs, indexObject(n.AsOfIndex(), n.History, w.String()))
 
-	// One per filterable column, for the draft side of a with-open read: the
-	// same narrowing the current table's own index answers, over the objects
-	// that have no current row yet. Partial on DRAFT, so the read never looks
-	// at a version whose workflow is over — and those are all but a handful
-	// of the table.
-	for _, field := range typedFilterFields(msg) {
-		if field == pk {
-			continue
-		}
-		col := string(field.Desc.Name())
-		name := fmt.Sprintf("%s_%s_idx", n.History, col)
-		w = &sqlWriter{}
-		w.P("CREATE INDEX IF NOT EXISTS ", name)
-		w.P("  ON ", n.History, " (", col, ")")
-		w.P("  WHERE version_status = 'DRAFT';")
-		objs = append(objs, indexObject(name, n.History, w.String()))
-	}
+	// Backs the pending row: the one version a read shows an object by when it
+	// has nothing in effect. The column list is the order the pick is made in
+	// — the draft before a rejection, the latest rejection first — so the pick
+	// is a scan of this index and not a sort, and the predicate keeps it off
+	// every version whose outcome is already in the current table.
+	//
+	// There are no per-column indexes beside it. The pick is made before the
+	// filter is applied, on purpose: narrowing first could pick a rejection
+	// where the unfiltered read would have picked the draft, and then a page
+	// would hold a row that is not the one the object is shown by. So the
+	// filter is applied to the row that was picked, and the set it runs over
+	// is the work in progress — bounded by that, not by the size of the table.
+	w = &sqlWriter{}
+	w.P("CREATE INDEX IF NOT EXISTS ", n.PendingIndex())
+	w.P("  ON ", n.History, " (", n.PKCol, ", (version_status = 'REJECTED'), version DESC)")
+	w.P("  WHERE version_status IN (", sqlList(typedPendingStatuses), ");")
+	objs = append(objs, indexObject(n.PendingIndex(), n.History, w.String()))
+
+	// And the rejections on their own, for the pick List adds to the current
+	// table. Its predicate is the narrower one on purpose: a read looking only
+	// for refusals has to seek them, not filter a wider set, or it ends up
+	// scanning every version there is.
+	w = &sqlWriter{}
+	w.P("CREATE INDEX IF NOT EXISTS ", n.RejectedIndex())
+	w.P("  ON ", n.History, " (", n.PKCol, ", version DESC)")
+	w.P("  WHERE version_status = 'REJECTED';")
+	objs = append(objs, indexObject(n.RejectedIndex(), n.History, w.String()))
 
 	// ── Triggers ──────────────────────────────────────────────────────────
 	objs = append(objs, typedGuardFunction(msg, n, pk))

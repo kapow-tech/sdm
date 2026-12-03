@@ -232,7 +232,7 @@ func txHash(parts ...any) []byte {
 // which is the value Invoice.Status marks (sdm.effective).
 func newInvoice(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *registry.Invoice) int32 {
 	t.Helper()
-	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatalf("propose: %v", err)
 	}
