@@ -311,6 +311,23 @@ func typedKeyGoType(field *protogen.Field) string {
 	return typedScalarGoType(field)
 }
 
+// typedKeyFieldExpr converts a primary-key parameter back into the value the
+// proto field holds, for the one place that assigns it rather than binds it:
+// building the message a proposal is written from, where the identity comes
+// from the parameter and not from either half the caller passed.
+func typedKeyFieldExpr(g *protogen.GeneratedFile, field *protogen.Field, name string) string {
+	if field.Desc.Kind() == protoreflect.EnumKind {
+		// An enum key travels as the value's proto name, which is how it is
+		// stored; the generated name-to-value map is what turns it back.
+		enum := g.QualifiedGoIdent(field.Enum.GoIdent)
+		return enum + "(" + enum + "_value[" + name + "])"
+	}
+	if typedScalarGoType(field) != typedKeyGoType(field) {
+		return typedScalarGoType(field) + "(" + name + ")"
+	}
+	return name
+}
+
 // typedKeyArgExpr binds a primary-key parameter.
 func typedKeyArgExpr(field *protogen.Field, name string) string {
 	if typedScalarGoType(field) != typedRawScalarGoType(field) {
@@ -367,9 +384,9 @@ func typedFilterBind(field *protogen.Field, recv string) (set, bind string) {
 // typedQualifiedColumn names a field's column with the alias of the table it
 // lives on, as every current-row statement aliases them.
 func typedQualifiedColumn(n typedNames, field *protogen.Field) string {
-	if typedIsPrivateField(n.Kind, field) {
-		return "p." + string(field.Desc.Name())
-	}
+	// One current table, so one alias. The (sdm.pii) tier is columns of it
+	// like any other: what makes them private is who holds a value there, not
+	// where the column lives.
 	return "s." + string(field.Desc.Name())
 }
 
@@ -400,18 +417,4 @@ func goStringLit(s string) string {
 		return "`" + s + "`"
 	}
 	return fmt.Sprintf("%q", s)
-}
-
-// typedPrivateFilterColumns names the filterable columns a two-tier entity
-// keeps in its private table, as Go string literals: the ones a with-open
-// read has to look for under p rather than s. Empty for an entity with no
-// private tier, and for one whose private columns are none of them indexed.
-func typedPrivateFilterColumns(msg *protogen.Message, n typedNames) []string {
-	var out []string
-	for _, f := range typedFilterFields(msg) {
-		if typedIsPrivateField(n.Kind, f) {
-			out = append(out, `"`+string(f.Desc.Name())+`"`)
-		}
-	}
-	return out
 }

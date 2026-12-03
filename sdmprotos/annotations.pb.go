@@ -119,6 +119,30 @@ var file_sdmprotos_annotations_proto_extTypes = []protoimpl.ExtensionInfo{
 		Filename:      "sdmprotos/annotations.proto",
 	},
 	{
+		ExtendedType:  (*descriptorpb.FieldOptions)(nil),
+		ExtensionType: (*bool)(nil),
+		Field:         50012,
+		Name:          "sdm.app_status",
+		Tag:           "varint,50012,opt,name=app_status",
+		Filename:      "sdmprotos/annotations.proto",
+	},
+	{
+		ExtendedType:  (*descriptorpb.EnumValueOptions)(nil),
+		ExtensionType: (*bool)(nil),
+		Field:         50200,
+		Name:          "sdm.effective",
+		Tag:           "varint,50200,opt,name=effective",
+		Filename:      "sdmprotos/annotations.proto",
+	},
+	{
+		ExtendedType:  (*descriptorpb.EnumValueOptions)(nil),
+		ExtensionType: (*bool)(nil),
+		Field:         50201,
+		Name:          "sdm.rejected",
+		Tag:           "varint,50201,opt,name=rejected",
+		Filename:      "sdmprotos/annotations.proto",
+	},
+	{
 		ExtendedType:  (*descriptorpb.MessageOptions)(nil),
 		ExtensionType: (*bool)(nil),
 		Field:         50100,
@@ -177,6 +201,40 @@ var (
 	//
 	// optional string field_group = 50011;
 	E_FieldGroup = &file_sdmprotos_annotations_proto_extTypes[11]
+	// app_status marks the enum field that holds the application's own status —
+	// what an invoice or a mandate is doing, as the application understands it.
+	// It is the application's column: sdm neither defines its values nor
+	// enforces an order between them.
+	//
+	// At most one field per entity may carry it, it must be an enum field, and
+	// the entity must be versioned. What sdm reads is the two markers on that
+	// enum's values, (sdm.effective) and (sdm.rejected): they are how a step
+	// arriving from the chain says that a version's workflow has finished.
+	//
+	// Read only by the typed-versioned storage mode.
+	//
+	// optional bool app_status = 50012;
+	E_AppStatus = &file_sdmprotos_annotations_proto_extTypes[12]
+)
+
+// Extension fields to descriptorpb.EnumValueOptions.
+var (
+	// effective marks a value of an (sdm.app_status) enum as one that finishes a
+	// workflow successfully. When ApplyStep writes it, the draft becomes
+	// EFFECTIVE, the version it replaces becomes SUPERSEDED, and the current row
+	// is written from the version — all in one transaction.
+	//
+	// optional bool effective = 50200;
+	E_Effective = &file_sdmprotos_annotations_proto_extTypes[13]
+	// rejected marks a value that ends a workflow without the version taking
+	// effect. When ApplyStep writes it, the draft becomes REJECTED and the
+	// current row is left alone.
+	//
+	// A value may carry one marker or neither. Carrying both, or carrying either
+	// on an enum no (sdm.app_status) field uses, fails generation.
+	//
+	// optional bool rejected = 50201;
+	E_Rejected = &file_sdmprotos_annotations_proto_extTypes[14]
 )
 
 // Extension fields to descriptorpb.MessageOptions.
@@ -189,7 +247,7 @@ var (
 	// other unless (sdm.versioned) turns that off.
 	//
 	// optional bool local = 50100;
-	E_Local = &file_sdmprotos_annotations_proto_extTypes[12]
+	E_Local = &file_sdmprotos_annotations_proto_extTypes[15]
 	// versioned selects whether the entity has the proposal lifecycle, and
 	// defaults to true when it is not set. Read only by the typed-versioned
 	// storage mode.
@@ -202,7 +260,7 @@ var (
 	// gets. It is independent of (sdm.local): the four combinations all exist.
 	//
 	// optional bool versioned = 50101;
-	E_Versioned = &file_sdmprotos_annotations_proto_extTypes[13]
+	E_Versioned = &file_sdmprotos_annotations_proto_extTypes[16]
 )
 
 var File_sdmprotos_annotations_proto protoreflect.FileDescriptor
@@ -226,13 +284,18 @@ const file_sdmprotos_annotations_proto_rawDesc = "" +
 	"\bsql_type\x12\x1d.google.protobuf.FieldOptions\x18ن\x03 \x01(\tR\asqlType:5\n" +
 	"\x05check\x12\x1d.google.protobuf.FieldOptions\x18چ\x03 \x01(\tR\x05check:@\n" +
 	"\vfield_group\x12\x1d.google.protobuf.FieldOptions\x18ۆ\x03 \x01(\tR\n" +
-	"fieldGroup:7\n" +
+	"fieldGroup:>\n" +
+	"\n" +
+	"app_status\x12\x1d.google.protobuf.FieldOptions\x18܆\x03 \x01(\bR\tappStatus:A\n" +
+	"\teffective\x12!.google.protobuf.EnumValueOptions\x18\x98\x88\x03 \x01(\bR\teffective:?\n" +
+	"\brejected\x12!.google.protobuf.EnumValueOptions\x18\x99\x88\x03 \x01(\bR\brejected:7\n" +
 	"\x05local\x12\x1f.google.protobuf.MessageOptions\x18\xb4\x87\x03 \x01(\bR\x05local:?\n" +
 	"\tversioned\x12\x1f.google.protobuf.MessageOptions\x18\xb5\x87\x03 \x01(\bR\tversionedB%Z#github.com/kapow-tech/sdm/sdmprotosb\x06proto3"
 
 var file_sdmprotos_annotations_proto_goTypes = []any{
-	(*descriptorpb.FieldOptions)(nil),   // 0: google.protobuf.FieldOptions
-	(*descriptorpb.MessageOptions)(nil), // 1: google.protobuf.MessageOptions
+	(*descriptorpb.FieldOptions)(nil),     // 0: google.protobuf.FieldOptions
+	(*descriptorpb.EnumValueOptions)(nil), // 1: google.protobuf.EnumValueOptions
+	(*descriptorpb.MessageOptions)(nil),   // 2: google.protobuf.MessageOptions
 }
 var file_sdmprotos_annotations_proto_depIdxs = []int32{
 	0,  // 0: sdm.primary_key:extendee -> google.protobuf.FieldOptions
@@ -247,12 +310,15 @@ var file_sdmprotos_annotations_proto_depIdxs = []int32{
 	0,  // 9: sdm.sql_type:extendee -> google.protobuf.FieldOptions
 	0,  // 10: sdm.check:extendee -> google.protobuf.FieldOptions
 	0,  // 11: sdm.field_group:extendee -> google.protobuf.FieldOptions
-	1,  // 12: sdm.local:extendee -> google.protobuf.MessageOptions
-	1,  // 13: sdm.versioned:extendee -> google.protobuf.MessageOptions
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	0,  // [0:14] is the sub-list for extension extendee
+	0,  // 12: sdm.app_status:extendee -> google.protobuf.FieldOptions
+	1,  // 13: sdm.effective:extendee -> google.protobuf.EnumValueOptions
+	1,  // 14: sdm.rejected:extendee -> google.protobuf.EnumValueOptions
+	2,  // 15: sdm.local:extendee -> google.protobuf.MessageOptions
+	2,  // 16: sdm.versioned:extendee -> google.protobuf.MessageOptions
+	17, // [17:17] is the sub-list for method output_type
+	17, // [17:17] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	0,  // [0:17] is the sub-list for extension extendee
 	0,  // [0:0] is the sub-list for field type_name
 }
 
@@ -268,7 +334,7 @@ func file_sdmprotos_annotations_proto_init() {
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sdmprotos_annotations_proto_rawDesc), len(file_sdmprotos_annotations_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   0,
-			NumExtensions: 14,
+			NumExtensions: 17,
 			NumServices:   0,
 		},
 		GoTypes:           file_sdmprotos_annotations_proto_goTypes,

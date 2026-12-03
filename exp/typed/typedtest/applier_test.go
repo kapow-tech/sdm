@@ -1,0 +1,332 @@
+package typedtest
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/kapow-tech/sdm/exp/typed/registry"
+	"github.com/kapow-tech/sdm/pkg/sdm"
+)
+
+// The applier's side of the write path: events arriving, arriving again, and
+// arriving into a database that holds nothing yet.
+
+// TestApplyStepIsSafeTwice is what makes an event stream replayable. The
+// transaction hash on the action is the whole of how it tells: if the
+// version's trail already holds it, the step has been recorded.
+func TestApplyStepIsSafeTwice(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := txHash("twice")
+	stepTwice := func() error {
+		return repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_SELLER_APPROVED, nil,
+			sdm.Action{Decision: "SELLER_OK", TxHash: hash})
+	}
+	if err := stepTwice(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The same event again — a replayed stream, a retried handler.
+	if err := stepTwice(); err != nil {
+		t.Fatalf("the second call: %v, want nil: a repeated event is not an error", err)
+	}
+	after, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Actions) != len(before.Actions) {
+		t.Errorf("%d actions after the replay, want the %d there were",
+			len(after.Actions), len(before.Actions))
+	}
+	if len(after.TxHashes) != 1 {
+		t.Errorf("%d transactions recorded, want 1: %s", len(after.TxHashes), hexes(after.TxHashes))
+	}
+
+	// And the one that finishes the workflow replays the same way.
+	final := sdm.Action{Decision: "BUYER_OK", TxHash: txHash("twice-final")}
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil, final); err != nil {
+		t.Fatal(err)
+	}
+	effective, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil, final); err != nil {
+		t.Fatalf("replaying the step that took it effective: %v", err)
+	}
+	again, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Actions) != len(effective.Actions) {
+		t.Errorf("%d actions after replaying the final step, want %d",
+			len(again.Actions), len(effective.Actions))
+	}
+	if !equalDate(again.EffectiveFrom, effective.EffectiveFrom) {
+		t.Errorf("effective_from moved on the replay: %v, want %v",
+			again.EffectiveFrom, effective.EffectiveFrom)
+	}
+
+	// A step with no transaction hash at all is never a replay: there is
+	// nothing to recognise it by, so it is recorded.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{Decision: "LOCAL"}); err != nil {
+		t.Fatal(err)
+	}
+	last, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(last.Actions) != len(again.Actions)+1 {
+		t.Errorf("%d actions after a step with no hash, want %d",
+			len(last.Actions), len(again.Actions)+1)
+	}
+}
+
+// TestPiiCarriedForward is what keeps an organisation's own private values
+// across a change somebody else proposed.
+func TestPiiCarriedForward(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+	v1 := newInvoice(t, ctx, repo, m)
+
+	// Another organisation proposes v2. Its event carries the shared values
+	// and nothing private — it holds none of ours.
+	shared := proto.Clone(m).(*registry.Invoice)
+	shared.SellerGst, shared.BuyerName = "", ""
+	shared.LineCount = 11
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v1+1, registry.Invoice_SELLER_APPROVED, shared,
+		sdm.Action{Decision: "SUBMITTED", TxHash: txHash("carry")}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, draft, err := repo.GetWithOpen(ctx, m.InvoiceId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if draft == nil {
+		t.Fatal("no draft was written")
+	}
+	if draft.Invoice.SellerGst != m.SellerGst || draft.Invoice.BuyerName != m.BuyerName {
+		t.Errorf("the private tier was not carried forward: seller_gst %q, buyer_name %q, want %q and %q",
+			draft.Invoice.SellerGst, draft.Invoice.BuyerName, m.SellerGst, m.BuyerName)
+	}
+	if draft.Invoice.LineCount != 11 {
+		t.Errorf("line_count is %d, want the 11 the step carried", draft.Invoice.LineCount)
+	}
+	if got := deref32(draft.BaseVersion); got != v1 {
+		t.Errorf("base_version is %d, want %d", got, v1)
+	}
+
+	// And it reaches the current row when the version takes effect.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, draft.Version, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("carry-eff")}); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := repo.Get(ctx, m.InvoiceId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Invoice.SellerGst != m.SellerGst {
+		t.Errorf("the current row's seller_gst is %q, want %q", cur.Invoice.SellerGst, m.SellerGst)
+	}
+	if cur.Invoice.LineCount != 11 {
+		t.Errorf("the current row's line_count is %d, want 11", cur.Invoice.LineCount)
+	}
+}
+
+// TestRecoveryIntoEmptyDatabase is the case an organisation coming up from
+// nothing hits on its very first event: the version does not exist here, and
+// the event is the one that ends its workflow.
+func TestRecoveryIntoEmptyDatabase(t *testing.T) {
+	ctx := ctxActor(t, "bob", "beta")
+	repo := registry.NewInvoiceRepo(pool)
+	org := newOrg(t)
+
+	t.Run("the first event takes the version effective", func(t *testing.T) {
+		m := sampleInvoice(uniqueID("inv"), org)
+		shared := proto.Clone(m).(*registry.Invoice)
+		shared.SellerGst, shared.BuyerName = "", ""
+		if err := repo.ApplyStep(ctx, m.InvoiceId, 1, registry.Invoice_BUYER_APPROVED, shared,
+			sdm.Action{Decision: "APPROVED", TxHash: txHash("rec-eff", m.InvoiceId)}); err != nil {
+			t.Fatal(err)
+		}
+		cur, draft, err := repo.GetWithOpen(ctx, m.InvoiceId)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if draft != nil {
+			t.Error("a draft survived")
+		}
+		if cur == nil || cur.Version != 1 {
+			t.Fatalf("the current row is %v, want version 1", cur)
+		}
+		v, err := repo.GetVersion(ctx, m.InvoiceId, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.VersionStatus != sdm.StatusEffective {
+			t.Errorf("version_status is %q, want EFFECTIVE", v.VersionStatus)
+		}
+		if got := deref(v.Source); got != "CHAIN" {
+			t.Errorf("source is %q, want CHAIN", got)
+		}
+		if len(v.Actions) != 1 {
+			t.Errorf("%d actions, want the one event", len(v.Actions))
+		}
+	})
+
+	t.Run("the first event rejects the version", func(t *testing.T) {
+		m := sampleInvoice(uniqueID("inv"), org)
+		shared := proto.Clone(m).(*registry.Invoice)
+		shared.SellerGst, shared.BuyerName = "", ""
+		if err := repo.ApplyStep(ctx, m.InvoiceId, 1, registry.Invoice_REFUSED, shared,
+			sdm.Action{Decision: "REFUSED", TxHash: txHash("rec-rej", m.InvoiceId)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repo.Get(ctx, m.InvoiceId); err == nil {
+			t.Error("a rejected first version left a current row")
+		}
+		v, err := repo.GetVersion(ctx, m.InvoiceId, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.VersionStatus != sdm.StatusRejected {
+			t.Errorf("version_status is %q, want REJECTED", v.VersionStatus)
+		}
+		// The number is kept, so the next proposal is 2.
+		next, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next != 2 {
+			t.Errorf("the next version is %d, want 2", next)
+		}
+	})
+
+	t.Run("a step naming an unknown version with no values", func(t *testing.T) {
+		m := sampleInvoice(uniqueID("inv"), org)
+		err := repo.ApplyStep(ctx, m.InvoiceId, 1, registry.Invoice_SELLER_APPROVED, nil,
+			sdm.Action{TxHash: txHash("rec-bare", m.InvoiceId)})
+		if !errors.Is(err, sdm.ErrNoSuchVersion) {
+			t.Errorf("err = %v, want ErrNoSuchVersion: there is nothing to write the version from", err)
+		}
+	})
+}
+
+// TestEffectiveDateFromTheApplier is what lets two organisations that have
+// seen the same events hold the same periods: the date comes from the event,
+// not from the day the applier happens to run on.
+func TestEffectiveDateFromTheApplier(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+
+	// A date that is not today, so "the day it ran" and "the date it carries"
+	// cannot be confused.
+	first := day(time.Now().UTC().AddDate(0, 0, -30))
+	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v1, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("date1")}, sdm.WithEffectiveDate(first)); err != nil {
+		t.Fatal(err)
+	}
+
+	second := day(time.Now().UTC().AddDate(0, 0, -10))
+	next := proto.Clone(m).(*registry.Invoice)
+	next.LineCount = 8
+	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v2, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("date2")}, sdm.WithEffectiveDate(second)); err != nil {
+		t.Fatal(err)
+	}
+
+	one, err := repo.GetVersion(ctx, m.InvoiceId, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := repo.GetVersion(ctx, m.InvoiceId, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalDate(one.EffectiveFrom, &first) {
+		t.Errorf("v%d took effect on %v, want %v", v1, one.EffectiveFrom, first)
+	}
+	if !equalDate(one.EffectiveTo, &second) {
+		t.Errorf("v%d closes at %v, want %v", v1, one.EffectiveTo, second)
+	}
+	if !equalDate(two.EffectiveFrom, &second) {
+		t.Errorf("v%d took effect on %v, want %v", v2, two.EffectiveFrom, second)
+	}
+
+	// Which is what AsOf reads.
+	for _, tc := range []struct {
+		on   time.Time
+		want int32
+	}{
+		{first, v1},
+		{second.AddDate(0, 0, -1), v1},
+		{second, v2},
+		{time.Now().UTC(), v2},
+	} {
+		got, err := repo.AsOf(ctx, m.InvoiceId, tc.on)
+		if err != nil {
+			t.Fatalf("AsOf %s: %v", tc.on.Format(time.DateOnly), err)
+		}
+		if got.Version != tc.want {
+			t.Errorf("AsOf %s is version %d, want %d", tc.on.Format(time.DateOnly), got.Version, tc.want)
+		}
+	}
+	if _, err := repo.AsOf(ctx, m.InvoiceId, first.AddDate(0, 0, -1)); err == nil {
+		t.Error("AsOf before the first version returned a row")
+	}
+
+	// The periods survive a replay of the same events: the dates are recorded,
+	// and a step that repeats one is a no-op.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v1, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("date1")}, sdm.WithEffectiveDate(first)); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := repo.GetVersion(ctx, m.InvoiceId, v1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalDate(replayed.EffectiveFrom, one.EffectiveFrom) ||
+		!equalDate(replayed.EffectiveTo, one.EffectiveTo) {
+		t.Errorf("the replay moved the period: [%v, %v), want [%v, %v)",
+			replayed.EffectiveFrom, replayed.EffectiveTo, one.EffectiveFrom, one.EffectiveTo)
+	}
+	if replayed.VersionStatus != sdm.StatusSuperseded {
+		t.Errorf("version_status is %q after the replay, want SUPERSEDED", replayed.VersionStatus)
+	}
+}
+
+// equalDate compares two optional dates by their day.
+func equalDate(a, b *time.Time) bool {
+	switch {
+	case a == nil && b == nil:
+		return true
+	case a == nil || b == nil:
+		return false
+	}
+	return day(a.UTC()).Equal(day(b.UTC()))
+}

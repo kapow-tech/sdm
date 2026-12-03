@@ -16,16 +16,23 @@ import (
 //
 // The layout it describes, per entity (one proto message):
 //
-//	<name>s          one typed row per object — the version in effect
-//	<name>s_private  the (sdm.pii) tier of that same row, written separately
-//	<name>s_history  every proposal and every version, as a full typed snapshot
+//	<name>s          one denormalized typed row per object — the version in
+//	                 effect, both tiers together, plus which version it is
+//	<name>s_history  every version, as a full typed snapshot of both tiers,
+//	                 plus the version's own lifecycle and decision trail
+//
+// Two tables, not three. The (sdm.pii) tier is a set of columns, not a table
+// of its own: those columns are local to the organisation that holds them —
+// they never go on chain, and they are NULL in the history row of an
+// organisation that does not hold them — but they live next to the shared ones
+// on both tables.
 //
 // Two message options cut across that, independently of each other.
-// (sdm.local) = true drops the shared/private split: a local entity's rows
-// never leave the organisation, so every field lands on the one current table
-// and tx_hash stays NULL. (sdm.versioned) = false drops the lifecycle: no
-// <name>s_history, no version column, no triggers, and the current table(s)
-// are written directly. All four combinations exist.
+// (sdm.local) = true means there is no shared tier for a private one to be
+// separate from, so (sdm.pii) is ignored and nothing goes on chain.
+// (sdm.versioned) = false drops the lifecycle: no <name>s_history, no version
+// column, no triggers, and the current table is written directly. All four
+// combinations exist.
 //
 // Contrast with the chain storage mode in sql.go, where a shared field is a
 // row of (key, field_name, field_value TEXT, version) and the object is
@@ -35,12 +42,15 @@ import (
 type typedEntityKind int
 
 const (
-	// typedShared has shared fields only: <name>s plus <name>s_history.
+	// typedShared has shared fields only.
 	typedShared typedEntityKind = iota
-	// typedSharedPrivate has both tiers: <name>s, <name>s_private, <name>s_history.
+	// typedSharedPrivate has (sdm.pii) fields as well. Both tiers share the
+	// two tables; what distinguishes the private one is that only the
+	// organisation holding it has values there, and that those columns never
+	// travel on a chain step.
 	typedSharedPrivate
-	// typedLocal is (sdm.local) = true: one current table holding every
-	// field, and tx_hash is never written because nothing goes on chain.
+	// typedLocal is (sdm.local) = true: nothing goes on chain, so every field
+	// is simply a column.
 	typedLocal
 )
 
@@ -63,7 +73,9 @@ func typedKindOf(msg *protogen.Message) typedEntityKind {
 	return typedShared
 }
 
-// hasPrivate reports whether the entity has a <name>s_private table.
+// hasPrivate reports whether the entity has a private tier: (sdm.pii) columns
+// that only the organisation holding them fills in. They are columns of the
+// same two tables, not a table of their own.
 func (k typedEntityKind) hasPrivate() bool { return k == typedSharedPrivate }
 
 func (k typedEntityKind) String() string {
@@ -83,7 +95,6 @@ type typedNames struct {
 	Model   string // Invoice
 	Lower   string // invoice
 	Table   string // invoices
-	Private string // invoices_private
 	History string // invoices_history
 	Kind    typedEntityKind
 	// Versioned is (sdm.versioned), true unless the entity turned it off. A
@@ -107,7 +118,6 @@ func newTypedNames(msg *protogen.Message) typedNames {
 		Model:     model,
 		Lower:     lower,
 		Table:     lower + "s",
-		Private:   lower + "s_private",
 		History:   lower + "s_history",
 		Kind:      typedKindOf(msg),
 		Versioned: isVersionedEntity(msg),
@@ -115,32 +125,24 @@ func newTypedNames(msg *protogen.Message) typedNames {
 	}
 }
 
-// ApplyFn / ApplyTrigger promote an APPROVED version to EFFECTIVE when a
-// current row is written with that version. GuardFn / GuardTrigger defend the
-// history table against the statuses and the snapshot edits the application
-// must not make.
-func (n typedNames) ApplyFn() string      { return n.Table + "_apply_version" }
-func (n typedNames) ApplyTrigger() string { return n.Table + "_apply_version_trigger" }
-func (n typedNames) PrivateApplyTrigger() string {
-	return n.Private + "_apply_version_trigger"
-}
+// The two triggers. GuardFn / GuardTrigger defend the history table: a version
+// is born a draft, moves only where it may, and stops being editable when its
+// workflow ends. CheckFn / CheckTrigger defend the current table: a row there
+// may only hold the version in effect, with that version's own values.
+func (n typedNames) CheckFn() string      { return n.Table + "_check_version" }
+func (n typedNames) CheckTrigger() string { return n.Table + "_check_version_trigger" }
 func (n typedNames) GuardFn() string      { return n.History + "_guard" }
 func (n typedNames) GuardTrigger() string { return n.History + "_guard_trigger" }
 
-// OpenIndex is the partial unique index enforcing one open proposal per
-// object. Its name names neither its columns nor its predicate, so widening it
-// to (id, field_group) later is a plain CREATE/DROP INDEX migration rather
-// than a rename every caller has to learn about.
+// OpenIndex is the partial unique index enforcing one open draft per object.
+// It is also what every read of the open draft looks it up by. Its name names
+// neither its columns nor its predicate, so widening it to (id, field_group)
+// later is a plain CREATE/DROP INDEX migration rather than a rename every
+// caller has to learn about.
 func (n typedNames) OpenIndex() string { return n.History + "_one_open" }
 
 // AsOfIndex backs AsOf: the as-of-date lookup over the closed version periods.
 func (n typedNames) AsOfIndex() string { return n.History + "_effective_idx" }
-
-// PendingIndex backs ListWithOpen's pending row: the one proposal shown with
-// an object. Partial on the four statuses a proposal can be waiting in, so the
-// read never touches the EFFECTIVE and SUPERSEDED rows — which are almost all
-// of the table, and none of them a candidate.
-func (n typedNames) PendingIndex() string { return n.History + "_pending_idx" }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Field partitions
@@ -356,9 +358,17 @@ func typedBindExpr(field *protogen.Field, n int) string {
 // typedReservedColumnList are the columns the layout writes itself: the
 // version bookkeeping on the current tables and the proposal bookkeeping on
 // the history table. A proto field may not be named after any of them.
+// typedReservedColumnList are the column names sdm writes itself, so a field
+// may not take one.
+//
+// "status" is deliberately not among them. It is the name an application
+// reaches for first, and the version's own lifecycle column is called
+// version_status precisely so that it is free: what an invoice is doing is the
+// application's business, and sdm has no opinion about it beyond the two
+// markers on its values.
 var typedReservedColumnList = []string{
-	"version", "base_version", "tx_hash", "tx_hashes", "remark", "status",
-	"effective_from", "effective_to", "source",
+	"version", "base_version", "tx_hash", "tx_hashes", "remark",
+	"version_status", "effective_from", "effective_to", "source",
 	"proposed_by", "proposed_by_org", "proposed_at", "actions",
 }
 
@@ -383,6 +393,12 @@ var typedReservedColumns = func() map[string]bool {
 //   - (sdm.auto_increment) cannot be the identity of a versioned object — a
 //     proposal has to name the object it is a proposal for before the row
 //     exists;
+//   - an entity has at most one (sdm.app_status) field, it is an enum, it is
+//     neither repeated nor optional, it is not (sdm.pii), the entity is
+//     versioned, and at least one of its values is marked (sdm.effective) —
+//     otherwise no step could ever put a version into effect;
+//   - (sdm.effective) and (sdm.rejected) appear only on the values of an enum
+//     some (sdm.app_status) field uses, and never both on one value;
 //   - (sdm.references) must name a generated entity, so the foreign key has a
 //     table to point at;
 //   - a field may not take one of the column names the layout itself uses, or
@@ -406,12 +422,91 @@ func ValidateTypedStorage(files []*protogen.File) error {
 		}
 	}
 
+	// The enums an (sdm.app_status) field uses, across the whole run: the
+	// markers on an enum's values mean something only there.
+	statusEnums := map[string]bool{}
 	for _, f := range files {
 		if !f.Generate {
 			continue
 		}
 		for _, msg := range typedFileMessages(f) {
+			if app := typedAppStatusField(msg); app != nil && app.Enum != nil {
+				statusEnums[string(app.Enum.Desc.FullName())] = true
+			}
+		}
+	}
+
+	for _, f := range files {
+		if !f.Generate {
+			continue
+		}
+		for _, enum := range typedFileEnums(f) {
+			full := string(enum.Desc.FullName())
+			for _, v := range enum.Values {
+				m := getEnumValueMarkers(v)
+				if !m.Marked() {
+					continue
+				}
+				if m.Effective && m.Rejected {
+					add("%s: %s.%s is both (sdm.effective) and (sdm.rejected): a value "+
+						"either finishes a workflow or ends it, not both",
+						f.Desc.Path(), enum.Desc.Name(), v.Desc.Name())
+				}
+				if !statusEnums[full] {
+					add("%s: %s.%s is marked (sdm.effective) or (sdm.rejected), but no "+
+						"(sdm.app_status) field uses %s: the markers say what a step "+
+						"writing a status does to the version, so they mean nothing on "+
+						"an enum no entity's status is",
+						f.Desc.Path(), enum.Desc.Name(), v.Desc.Name(), enum.Desc.Name())
+				}
+			}
+		}
+		for _, msg := range typedFileMessages(f) {
 			where := fmt.Sprintf("%s: %s", f.Desc.Path(), msg.Desc.Name())
+
+			var app []*protogen.Field
+			for _, field := range msg.Fields {
+				if getFieldOptions(field).AppStatus {
+					app = append(app, field)
+				}
+			}
+			if len(app) > 1 {
+				var names []string
+				for _, field := range app {
+					names = append(names, string(field.Desc.Name()))
+				}
+				add("%s: %d (sdm.app_status) fields (%s): an entity has one status of its "+
+					"own, because one version's workflow ends once",
+					where, len(app), strings.Join(names, ", "))
+			}
+			if len(app) == 1 {
+				field := app[0]
+				switch {
+				case field.Desc.Kind() != protoreflect.EnumKind:
+					add("%s.%s: (sdm.app_status) is on a %s field: it has to be an enum, "+
+						"because what sdm reads from it is the (sdm.effective) and "+
+						"(sdm.rejected) markers on its values",
+						where, field.Desc.Name(), field.Desc.Kind())
+				case field.Desc.IsList() || isOptionalField(field):
+					add("%s.%s: (sdm.app_status) cannot be repeated or optional: a version "+
+						"has one status at a time, and the step that ends its workflow has "+
+						"to write one", where, field.Desc.Name())
+				case len(typedMarkedValues(field.Enum)) == 0:
+					add("%s.%s: (sdm.app_status) is on %s, where no value carries "+
+						"(sdm.effective): no step could ever put a version into effect",
+						where, field.Desc.Name(), field.Enum.Desc.Name())
+				}
+				if !isVersionedEntity(msg) {
+					add("%s.%s: (sdm.app_status) on an entity that is "+
+						"(sdm.versioned) = false: there is no version for a status to "+
+						"finish, and nothing reads the markers", where, field.Desc.Name())
+				}
+				if typedIsPrivateField(typedKindOf(msg), field) {
+					add("%s.%s: (sdm.app_status) cannot also be (sdm.pii): the status is "+
+						"what chain steps write, so every organisation holds it",
+						where, field.Desc.Name())
+				}
+			}
 
 			switch pk := pkGoFields(msg); len(pk) {
 			case 1:
@@ -512,9 +607,6 @@ func buildFileEntities(file *protogen.File, opts Options) []EntityState {
 			// before (sdm.versioned) existed stays byte-identical.
 			e.Unversioned = true
 		}
-		if n.Kind.hasPrivate() {
-			e.Private = n.Private
-		}
 		e.Fields = append(e.Fields, typedFieldState(n, pk))
 		for _, f := range typedSnapshotFields(msg) {
 			e.Fields = append(e.Fields, typedFieldState(n, f))
@@ -541,4 +633,86 @@ func typedFieldState(n typedNames, field *protogen.Field) FieldState {
 		Nullable:   isOptionalField(field),
 		PrimaryKey: o.PrimaryKey,
 	}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The application's own status
+// ─────────────────────────────────────────────────────────────────────────────
+
+// typedAppStatusField returns the (sdm.app_status) field, or nil where the
+// entity has none. Validation guarantees there is at most one and that it is
+// an enum field.
+//
+// It is the application's column, and sdm reads exactly one thing from it: the
+// (sdm.effective) and (sdm.rejected) markers on the values of its enum, which
+// are how a step says a version's workflow has ended.
+func typedAppStatusField(msg *protogen.Message) *protogen.Field {
+	for _, f := range msg.Fields {
+		if getFieldOptions(f).AppStatus {
+			return f
+		}
+	}
+	return nil
+}
+
+// typedMarkedValues returns the values of an (sdm.app_status) enum that carry
+// a marker, in declaration order. Each one is a value whose arrival ends a
+// version's workflow.
+func typedMarkedValues(enum *protogen.Enum) []*protogen.EnumValue {
+	var out []*protogen.EnumValue
+	for _, v := range enum.Values {
+		if getEnumValueMarkers(v).Marked() {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// typedDataFields returns the snapshot fields that are the object's data: all
+// of them except the application's own status, which is the one column a step
+// may still write once a version is in effect and so is not frozen with the
+// rest.
+func typedDataFields(msg *protogen.Message) []*protogen.Field {
+	app := typedAppStatusField(msg)
+	var out []*protogen.Field
+	for _, f := range typedSnapshotFields(msg) {
+		if f == app {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// typedStepFields returns the fields a chain step may carry values for: the
+// shared data columns. The private tier is never on a chain event — only the
+// organisation that proposed a version holds it — and the application's own
+// status is passed to ApplyStep as its own argument rather than inside the
+// values.
+func typedStepFields(msg *protogen.Message) []*protogen.Field {
+	app := typedAppStatusField(msg)
+	var out []*protogen.Field
+	for _, f := range typedSharedSnapshotFields(msg) {
+		if f == app {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// typedFileEnums returns every enum declared in one proto file, nested ones
+// included. Validation walks them to check that (sdm.effective) and
+// (sdm.rejected) are only ever used where they mean something.
+func typedFileEnums(file *protogen.File) []*protogen.Enum {
+	out := append([]*protogen.Enum{}, file.Enums...)
+	var walk func(msgs []*protogen.Message)
+	walk = func(msgs []*protogen.Message) {
+		for _, m := range msgs {
+			out = append(out, m.Enums...)
+			walk(m.Messages)
+		}
+	}
+	walk(file.Messages)
+	return out
 }

@@ -84,11 +84,11 @@ type EntityState struct {
 	Message string `json:"message"`
 	// Kind is "shared", "shared+private" or "local".
 	Kind string `json:"kind"`
-	// Table, Private and History are the entity's tables. Private is empty
-	// for an entity without a private tier, History for an unversioned
-	// entity, which has none.
+	// Table and History are the entity's two tables. History is empty for an
+	// unversioned entity, which has none. The (sdm.pii) tier has no table of
+	// its own: it is a set of columns on these two, and FieldState.Tier is
+	// where a column's tier is recorded.
 	Table   string `json:"table"`
-	Private string `json:"private,omitempty"`
 	History string `json:"history,omitempty"`
 	// Unversioned records (sdm.versioned) = false. Written this way round so
 	// that a state file from before the option existed stays byte-identical.

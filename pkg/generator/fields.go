@@ -31,6 +31,10 @@ type SdmOptions struct {
 	// FieldGroup names the group this field belongs to. Recorded in the
 	// migration state and otherwise unused today.
 	FieldGroup string
+	// AppStatus marks the enum field holding the application's own status, the
+	// one whose values may carry (sdm.effective) and (sdm.rejected). Read only
+	// by the typed-versioned storage mode.
+	AppStatus bool
 }
 
 // getFieldOptions extracts the sdm annotations from a proto field. Boolean
@@ -66,6 +70,39 @@ func getFieldOptions(field *protogen.Field) SdmOptions {
 		SQLType:            getString(sdm.E_SqlType),
 		Check:              getString(sdm.E_Check),
 		FieldGroup:         getString(sdm.E_FieldGroup),
+		AppStatus:          getBool(sdm.E_AppStatus),
+	}
+}
+
+// EnumValueMarkers is the in-memory shape of the (sdm.*) annotations on one
+// value of an enum. They are read only for the enum an (sdm.app_status) field
+// uses, where they say what a step writing that value does to the version's
+// own lifecycle.
+type EnumValueMarkers struct {
+	// Effective marks a value that finishes a workflow successfully: the draft
+	// takes effect.
+	Effective bool
+	// Rejected marks a value that ends a workflow without the version taking
+	// effect: the draft is rejected and the current row is left alone.
+	Rejected bool
+}
+
+// Marked reports whether this value says anything about the version's
+// lifecycle. An unmarked value is an ordinary step along the way.
+func (m EnumValueMarkers) Marked() bool { return m.Effective || m.Rejected }
+
+// getEnumValueMarkers extracts the lifecycle markers from one enum value.
+func getEnumValueMarkers(v *protogen.EnumValue) EnumValueMarkers {
+	opts := v.Desc.Options()
+	getBool := func(ext protoreflect.ExtensionType) bool {
+		if proto.HasExtension(opts, ext) {
+			return proto.GetExtension(opts, ext).(bool)
+		}
+		return false
+	}
+	return EnumValueMarkers{
+		Effective: getBool(sdm.E_Effective),
+		Rejected:  getBool(sdm.E_Rejected),
 	}
 }
 

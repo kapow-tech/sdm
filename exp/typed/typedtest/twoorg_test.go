@@ -28,8 +28,9 @@ import (
 // source is USER where it was proposed and CHAIN where it arrived, and the
 // proposer columns are only filled in by a proposal made here.
 
-// twoOrgExcluded are the history columns the two organisations are *not*
-// expected to agree on: the private tier, and the provenance of the row.
+// twoOrgExcluded are the columns the two organisations are *not* expected to
+// agree on: the private tier, which only the organisation that proposed a
+// version holds, and the provenance, which says where each one learned of it.
 var twoOrgExcluded = []string{
 	"seller_gst", "buyer_name", // the private tier
 	"source", "proposed_by", "proposed_by_org", "proposed_at", // where this org got it
@@ -144,72 +145,91 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	org := &registry.Organisation{OrgId: orgID, Name: uniqueID("Name"), Country: "IN", Active: true}
 	at := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
 	on := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	for _, repo := range []*registry.OrganisationRepo{orgsA, orgsB} {
-		if err := repo.RecordFromChain(ctx, org, 1, 0, sdm.StatusApproved, []byte{0xa0},
-			sdm.Action{Actor: "alice", ActorOrg: "acme", Decision: "APPROVED", At: at},
-			sdm.ApplyIfApproved(), sdm.WithEffectiveDate(on)); err != nil {
-			t.Fatalf("seeding the organisation: %v", err)
-		}
+	orgAction := sdm.Action{Actor: "alice", ActorOrg: "acme", Decision: "REGISTERED",
+		TxHash: []byte{0xa0}, At: at}
+	// A proposed it, so A has a draft to step on; B hears of it from the
+	// chain, so its step writes the version first.
+	ov, err := orgsA.ProposeVersion(ctx, orgID, org)
+	if err != nil {
+		t.Fatalf("A proposes the organisation: %v", err)
+	}
+	if err := orgsA.ApplyStep(ctx, orgID, ov, sdm.StepEffective, nil, orgAction,
+		sdm.WithEffectiveDate(on)); err != nil {
+		t.Fatalf("A takes the organisation effective: %v", err)
+	}
+	if err := orgsB.ApplyStep(ctx, orgID, 1, sdm.StepEffective, org, orgAction,
+		sdm.WithEffectiveDate(on)); err != nil {
+		t.Fatalf("B records the organisation: %v", err)
 	}
 
 	id := uniqueID("inv")
 	m := sampleInvoice(id, orgID)
 
-	// ── v1: A proposes it, the chain approves it, both apply ───────────────
+	// ── v1: A proposes it, the chain decides, both record ──────────────────
 	// A holds the private values because it is the one making the change. B
 	// records the same steps and holds none: the events carry the shared tier
 	// and there is nothing else for them to carry.
-	v1, err := a.Propose(ctx, m, 0, sdm.StatusDraft)
+	v1, err := a.ProposeVersion(ctx, id, m, m)
 	if err != nil {
 		t.Fatalf("A proposes v1: %v", err)
 	}
 	if v1 != 1 {
 		t.Fatalf("A allocated v%d for a new object", v1)
 	}
-	steps := []struct {
-		status sdm.ProposalStatus
-		tx     []byte
-		who    string
-		org    string
-	}{
-		{sdm.StatusInApproval, []byte{0xa1}, "alice", "acme"},
-		{sdm.StatusApproved, []byte{0xa2}, "bob", "globex"},
+	// The shared half of the object: what a chain event carries.
+	shared := proto.Clone(m).(*registry.Invoice)
+	shared.SellerGst, shared.BuyerName = "", ""
+
+	// The same events, with the same timestamps, to both appliers. An action
+	// is part of what the two organisations have to agree about, so it cannot
+	// be stamped with each one's own clock — and the values a step carries are
+	// what B writes the version from.
+	type event struct {
+		version int32
+		status  registry.Invoice_Status
+		fields  *registry.Invoice
+		tx      []byte
+		who     string
+		org     string
 	}
-	for _, s := range steps {
-		// The same event, with the same timestamp, to both appliers: an
-		// action is part of what the organisations have to agree on, so it
-		// cannot be stamped with each one's own clock.
-		action := sdm.Action{Actor: s.who, ActorOrg: s.org, Decision: string(s.status), At: at}
-		for name, repo := range map[string]*registry.InvoiceRepo{"A": a, "B": b} {
-			if err := repo.RecordFromChain(ctx, m, 1, 0, s.status, s.tx, action); err != nil {
-				t.Fatalf("%s records %s: %v", name, s.status, err)
+	m2 := proto.Clone(m).(*registry.Invoice)
+	m2.LineCount = 77
+	shared2 := proto.Clone(shared).(*registry.Invoice)
+	shared2.LineCount = 77
+	for _, e := range []event{
+		{1, registry.Invoice_SELLER_APPROVED, shared, []byte{0xa1}, "alice", "acme"},
+		{1, registry.Invoice_BUYER_APPROVED, nil, []byte{0xa2}, "bob", "globex"},
+	} {
+		action := sdm.Action{Actor: e.who, ActorOrg: e.org, Decision: e.status.String(),
+			TxHash: e.tx, At: at}
+		for _, side := range []struct {
+			name string
+			repo *registry.InvoiceRepo
+		}{{"A", a}, {"B", b}} {
+			if err := side.repo.ApplyStep(ctx, id, e.version, e.status, e.fields, action,
+				sdm.WithEffectiveDate(on)); err != nil {
+				t.Fatalf("%s records %s on v%d: %v", side.name, e.status, e.version, err)
 			}
 		}
 	}
-	for name, repo := range map[string]*registry.InvoiceRepo{"A": a, "B": b} {
-		if err := repo.Apply(ctx, id, 1, sdm.WithEffectiveDate(on)); err != nil {
-			t.Fatalf("%s applies v1: %v", name, err)
-		}
-	}
 
-	// ── v2: A proposes a change, the chain rejects it ──────────────────────
-	m2 := proto.Clone(m).(*registry.Invoice)
-	m2.LineCount = 77
-	v2, err := a.Propose(ctx, m2, 1, sdm.StatusDraft)
+	// ── v2: A proposes a change, the chain refuses it ──────────────────────
+	v2, err := a.ProposeVersion(ctx, id, m, m2)
 	if err != nil {
 		t.Fatalf("A proposes v2: %v", err)
 	}
-	for _, s := range []struct {
-		status sdm.ProposalStatus
-		tx     []byte
-	}{
-		{sdm.StatusInApproval, []byte{0xb1}},
-		{sdm.StatusRejected, []byte{0xb2}},
+	for _, e := range []event{
+		{v2, registry.Invoice_SELLER_APPROVED, shared2, []byte{0xb1}, "alice", "acme"},
+		{v2, registry.Invoice_REFUSED, nil, []byte{0xb2}, "bob", "globex"},
 	} {
-		action := sdm.Action{Actor: "bob", ActorOrg: "globex", Decision: string(s.status), At: at}
-		for name, repo := range map[string]*registry.InvoiceRepo{"A": a, "B": b} {
-			if err := repo.RecordFromChain(ctx, m2, v2, 1, s.status, s.tx, action); err != nil {
-				t.Fatalf("%s records %s on v%d: %v", name, s.status, v2, err)
+		action := sdm.Action{Actor: e.who, ActorOrg: e.org, Decision: e.status.String(),
+			TxHash: e.tx, At: at}
+		for _, side := range []struct {
+			name string
+			repo *registry.InvoiceRepo
+		}{{"A", a}, {"B", b}} {
+			if err := side.repo.ApplyStep(ctx, id, e.version, e.status, e.fields, action); err != nil {
+				t.Fatalf("%s records %s on v%d: %v", side.name, e.status, e.version, err)
 			}
 		}
 	}
@@ -217,34 +237,37 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	// ── v3: a draft of A's that never leaves it ────────────────────────────
 	m3 := proto.Clone(m).(*registry.Invoice)
 	m3.LineCount = 88
-	v3, err := a.Propose(ctx, m3, 1, sdm.StatusDraft)
+	v3, err := a.ProposeVersion(ctx, id, m, m3)
 	if err != nil {
 		t.Fatalf("A proposes v3: %v", err)
 	}
 
 	// ── What B holds ───────────────────────────────────────────────────────
-	if n := countIn(t, dbB, `SELECT count(*) FROM invoices_private WHERE invoice_id = $1`, id); n != 0 {
-		t.Errorf("B holds %d private row(s) for an object it did not propose", n)
+	if n := countIn(t, dbB, `SELECT count(*) FROM invoices
+		 WHERE invoice_id = $1 AND (seller_gst IS NOT NULL OR buyer_name IS NOT NULL)`, id); n != 0 {
+		t.Errorf("B holds private values on %d current row(s) for an object it did not propose", n)
 	}
 	if n := countIn(t, dbB, `SELECT count(*) FROM invoices_history
 		 WHERE invoice_id = $1 AND (seller_gst IS NOT NULL OR buyer_name IS NOT NULL)`, id); n != 0 {
 		t.Errorf("B holds private values in %d history row(s)", n)
 	}
 	// A does, for the versions it proposed.
-	if n := countIn(t, pool, `SELECT count(*) FROM invoices_private WHERE invoice_id = $1`, id); n != 1 {
-		t.Errorf("A holds %d private row(s), want 1", n)
+	if n := countIn(t, pool, `SELECT count(*) FROM invoices
+		 WHERE invoice_id = $1 AND seller_gst IS NOT NULL`, id); n != 1 {
+		t.Errorf("A holds private values on %d current row(s), want 1", n)
 	}
 	if n := countIn(t, pool, `SELECT count(*) FROM invoices_history
 		 WHERE invoice_id = $1 AND seller_gst IS NOT NULL`, id); n != 3 {
 		t.Errorf("A holds private values in %d history row(s), want 3", n)
 	}
 
-	// A's draft is A's alone: the one status that never goes on chain.
+	// A's draft is A's alone: a draft is the one thing that never goes on
+	// chain, so there is no event for B to have recorded it from.
 	if n := countIn(t, dbB, `SELECT count(*) FROM invoices_history WHERE invoice_id = $1`, id); n != 2 {
 		t.Errorf("B holds %d versions, want 2 — v%d is a draft of A's", n, v3)
 	}
 	if n := countIn(t, dbB, `SELECT count(*) FROM invoices_history
-		 WHERE invoice_id = $1 AND status = 'DRAFT'`, id); n != 0 {
+		 WHERE invoice_id = $1 AND version_status = 'DRAFT'`, id); n != 0 {
 		t.Errorf("B holds %d draft(s)", n)
 	}
 	if n := countIn(t, pool, `SELECT count(*) FROM invoices_history WHERE invoice_id = $1`, id); n != 3 {
@@ -265,9 +288,10 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 		}
 	}
 
-	// And the shared current table, which has no private columns at all.
-	curA := rowText(t, pool, "invoices", "invoice_id", id, nil)
-	curB := rowText(t, dbB, "invoices", "invoice_id", id, nil)
+	// And the current row, where the private columns are the same exception:
+	// A holds them and B does not.
+	curA := rowText(t, pool, "invoices", "invoice_id", id, twoOrgExcluded)
+	curB := rowText(t, dbB, "invoices", "invoice_id", id, twoOrgExcluded)
 	if len(curA) != 1 || len(curB) != 1 {
 		t.Fatalf("A has %d current rows and B has %d, want 1 each", len(curA), len(curB))
 	}
@@ -299,8 +323,11 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotA.Version != gotB.Version || string(gotA.TxHash) != string(gotB.TxHash) {
-		t.Errorf("A is at v%d (tx %x), B at v%d (tx %x)", gotA.Version, gotA.TxHash, gotB.Version, gotB.TxHash)
+	if gotA.Version != gotB.Version {
+		t.Errorf("A is at v%d, B at v%d", gotA.Version, gotB.Version)
+	}
+	if gotA.Invoice.Status != gotB.Invoice.Status {
+		t.Errorf("the application's status: A %s, B %s", gotA.Invoice.Status, gotB.Invoice.Status)
 	}
 	if gotA.Invoice.LineCount != gotB.Invoice.LineCount {
 		t.Errorf("line_count: A %d, B %d", gotA.Invoice.LineCount, gotB.Invoice.LineCount)
@@ -322,8 +349,8 @@ func TestTwoOrganisationsTwoDatabases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if verA.Status != sdm.StatusRejected || verB.Status != sdm.StatusRejected {
-		t.Errorf("v%d: A %s, B %s; want REJECTED in both", v2, verA.Status, verB.Status)
+	if verA.VersionStatus != sdm.StatusRejected || verB.VersionStatus != sdm.StatusRejected {
+		t.Errorf("v%d: A %s, B %s; want REJECTED in both", v2, verA.VersionStatus, verB.VersionStatus)
 	}
 	if hexes(verA.TxHashes) != hexes(verB.TxHashes) {
 		t.Errorf("v%d tx_hashes: A %s, B %s", v2, hexes(verA.TxHashes), hexes(verB.TxHashes))

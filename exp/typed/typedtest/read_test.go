@@ -14,8 +14,9 @@ import (
 
 // TestEntityKinds covers the three shapes the generator treats differently,
 // against the thing that distinguishes them: an Organisation has no private
-// tier, an Invoice has one and the values from both tables come back as one
-// object, and a Reminder is local, so nothing ever puts a tx_hash on it.
+// tier and so no half of its row that only it holds, an Invoice has one and
+// both tiers come back as one object from one row, and a Reminder is local, so
+// nothing about it ever goes on chain.
 func TestEntityKinds(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 
@@ -23,15 +24,13 @@ func TestEntityKinds(t *testing.T) {
 		repo := registry.NewOrganisationRepo(pool)
 		id := uniqueID("org")
 		m := &registry.Organisation{OrgId: id, Name: uniqueID("Name"), Country: "GB", Active: true}
-		v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
+		v, err := repo.ProposeVersion(ctx, id, m)
 		if err != nil {
 			t.Fatalf("propose: %v", err)
 		}
-		if err := repo.SetStatus(ctx, id, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-			t.Fatal(err)
-		}
-		if err := repo.Apply(ctx, id, v); err != nil {
-			t.Fatalf("apply: %v", err)
+		if err := repo.ApplyStep(ctx, id, v, sdm.StepEffective, nil,
+			sdm.Action{TxHash: txHash("kinds-org", id)}); err != nil {
+			t.Fatalf("apply step: %v", err)
 		}
 		cur, err := repo.Get(ctx, id)
 		if err != nil {
@@ -41,15 +40,17 @@ func TestEntityKinds(t *testing.T) {
 			t.Errorf("round trip:\n got %v\nwant %v", cur.Organisation, m)
 		}
 
-		// There is no organisations_private table to read from.
-		var exists bool
-		if err := pool.QueryRow(ctx,
-			"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'organisations_private')").
-			Scan(&exists); err != nil {
-			t.Fatal(err)
-		}
-		if exists {
-			t.Error("organisations_private exists; a shared-only entity should have no private tier")
+		// Two tables per entity, and no more: the private tier never had one.
+		for _, table := range []string{"organisations_private", "invoices_private"} {
+			var exists bool
+			if err := pool.QueryRow(ctx,
+				"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = $1)",
+				table).Scan(&exists); err != nil {
+				t.Fatal(err)
+			}
+			if exists {
+				t.Errorf("%s exists; the (sdm.pii) tier is columns, not a table", table)
+			}
 		}
 	})
 
@@ -57,25 +58,28 @@ func TestEntityKinds(t *testing.T) {
 		repo := registry.NewInvoiceRepo(pool)
 		id := uniqueID("inv")
 		m := sampleInvoice(id, newOrg(t))
-		applyNew(t, ctx, repo, m)
+		newInvoice(t, ctx, repo, m)
 
-		// The pii fields are in the other table, and Get reads both.
+		// Both tiers are columns of the one current row.
 		var gst string
 		if err := pool.QueryRow(ctx,
-			"SELECT seller_gst FROM invoices_private WHERE invoice_id = $1", id).Scan(&gst); err != nil {
+			"SELECT seller_gst FROM invoices WHERE invoice_id = $1", id).Scan(&gst); err != nil {
 			t.Fatalf("reading the private tier: %v", err)
 		}
 		if gst != m.SellerGst {
-			t.Errorf("invoices_private.seller_gst = %q, want %q", gst, m.SellerGst)
+			t.Errorf("invoices.seller_gst = %q, want %q", gst, m.SellerGst)
 		}
-		var n int
-		if err := pool.QueryRow(ctx,
-			"SELECT count(*) FROM information_schema.columns WHERE table_name = 'invoices' AND column_name = 'seller_gst'").
-			Scan(&n); err != nil {
+
+		// And they are nullable there, because an organisation that holds no
+		// private values for a version has nothing to put in them.
+		var nullable string
+		if err := pool.QueryRow(ctx, `
+			SELECT is_nullable FROM information_schema.columns
+			 WHERE table_name = 'invoices' AND column_name = 'seller_gst'`).Scan(&nullable); err != nil {
 			t.Fatal(err)
 		}
-		if n != 0 {
-			t.Error("invoices has a seller_gst column; a (sdm.pii) field belongs to the private tier only")
+		if nullable != "YES" {
+			t.Errorf("invoices.seller_gst is_nullable = %q, want YES", nullable)
 		}
 
 		cur, err := repo.Get(ctx, id)
@@ -83,18 +87,7 @@ func TestEntityKinds(t *testing.T) {
 			t.Fatal(err)
 		}
 		if cur.Invoice.SellerGst != m.SellerGst || cur.Invoice.OrgId != m.OrgId {
-			t.Errorf("Get returned %v; it should join both tiers", cur.Invoice)
-		}
-		// Both current tables carry the version.
-		var shared, private int32
-		if err := pool.QueryRow(ctx, "SELECT version FROM invoices WHERE invoice_id = $1", id).Scan(&shared); err != nil {
-			t.Fatal(err)
-		}
-		if err := pool.QueryRow(ctx, "SELECT version FROM invoices_private WHERE invoice_id = $1", id).Scan(&private); err != nil {
-			t.Fatal(err)
-		}
-		if shared != private {
-			t.Errorf("invoices.version = %d, invoices_private.version = %d: both tiers hold one version", shared, private)
+			t.Errorf("Get returned %v; it should hold both tiers", cur.Invoice)
 		}
 	})
 
@@ -102,7 +95,7 @@ func TestEntityKinds(t *testing.T) {
 		repo := registry.NewReminderRepo(pool)
 		invRepo := registry.NewInvoiceRepo(pool)
 		invID := uniqueID("inv")
-		applyNew(t, ctx, invRepo, sampleInvoice(invID, newOrg(t)))
+		newInvoice(t, ctx, invRepo, sampleInvoice(invID, newOrg(t)))
 
 		id := uniqueID("rem")
 		priority := int32(2)
@@ -115,15 +108,13 @@ func TestEntityKinds(t *testing.T) {
 			DueAt:      mustTimestamp(time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)),
 			Payload:    &payload,
 		}
-		v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
+		v, err := repo.ProposeVersion(ctx, id, m)
 		if err != nil {
 			t.Fatalf("propose: %v", err)
 		}
-		if err := repo.SetStatus(ctx, id, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-			t.Fatal(err)
-		}
-		if err := repo.Apply(ctx, id, v); err != nil {
-			t.Fatalf("apply: %v", err)
+		if err := repo.ApplyStep(ctx, id, v, sdm.StepEffective, nil,
+			sdm.Action{Decision: "SCHEDULED"}); err != nil {
+			t.Fatalf("apply step: %v", err)
 		}
 		cur, err := repo.Get(ctx, id)
 		if err != nil {
@@ -132,25 +123,26 @@ func TestEntityKinds(t *testing.T) {
 		if !proto.Equal(cur.Reminder, m) {
 			t.Errorf("round trip:\n got %v\nwant %v", cur.Reminder, m)
 		}
-		if cur.TxHash != nil {
-			t.Errorf("tx_hash = %x, want nil: a local entity never goes on chain", cur.TxHash)
+		// Nothing of a local entity goes on chain, so a step on one carries no
+		// transaction and the version's trail stays empty.
+		version, err := repo.GetVersion(ctx, id, v)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := pool.Exec(ctx, "SELECT 1 FROM reminders_private"); err == nil {
-			t.Error("reminders_private exists; a local entity has one current table")
+		if len(version.TxHashes) != 0 {
+			t.Errorf("tx_hashes = %s, want empty: a local entity never goes on chain",
+				hexes(version.TxHashes))
 		}
 
 		// An optional field left unset is NULL, and comes back unset.
 		id2 := uniqueID("rem")
 		m2 := &registry.Reminder{ReminderId: id2, InvoiceId: invID, Body: "no priority",
 			DueAt: mustTimestamp(time.Now().UTC())}
-		v2, err := repo.Propose(ctx, m2, 0, sdm.StatusInApproval)
+		v2, err := repo.ProposeVersion(ctx, id2, m2)
 		if err != nil {
 			t.Fatalf("propose: %v", err)
 		}
-		if err := repo.SetStatus(ctx, id2, v2, sdm.StatusApproved, sdm.Action{}); err != nil {
-			t.Fatal(err)
-		}
-		if err := repo.Apply(ctx, id2, v2); err != nil {
+		if err := repo.ApplyStep(ctx, id2, v2, sdm.StepEffective, nil, sdm.Action{}); err != nil {
 			t.Fatal(err)
 		}
 		cur2, err := repo.Get(ctx, id2)
@@ -185,12 +177,12 @@ func TestConstraints(t *testing.T) {
 	t.Run("check", func(t *testing.T) {
 		m := sampleInvoice(uniqueID("inv"), orgID)
 		m.Currency = "inr" // (sdm.check) = "currency = upper(currency)"
-		if _, err := repo.Propose(ctx, m, 0, sdm.StatusDraft); err == nil {
+		if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err == nil {
 			t.Error("a lower-case currency was accepted; the CHECK constraint should refuse it")
 		}
 		m2 := sampleInvoice(uniqueID("inv"), orgID)
 		m2.LineCount = -1 // (sdm.check) = "line_count >= 0"
-		if _, err := repo.Propose(ctx, m2, 0, sdm.StatusDraft); err == nil {
+		if _, err := repo.ProposeVersion(ctx, m2.InvoiceId, m2, m2); err == nil {
 			t.Error("a negative line_count was accepted; the CHECK constraint should refuse it")
 		}
 	})
@@ -198,25 +190,23 @@ func TestConstraints(t *testing.T) {
 	t.Run("not null", func(t *testing.T) {
 		m := sampleInvoice(uniqueID("inv"), orgID)
 		m.Metadata = "" // (sdm.json), declared without optional, so NOT NULL
-		if _, err := repo.Propose(ctx, m, 0, sdm.StatusDraft); err == nil {
+		if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err == nil {
 			t.Error("an absent metadata document was accepted; the column is NOT NULL")
 		}
 	})
 
 	t.Run("foreign key", func(t *testing.T) {
 		m := sampleInvoice(uniqueID("inv"), "no-such-org")
-		v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
+		v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
 		if err != nil {
-			// The history table carries no foreign keys — a proposal naming a
+			// The history table carries no foreign keys — a version naming a
 			// party that does not exist has to be storable so it can be
-			// rejected. The constraint bites when the version is applied.
+			// refused. The constraint bites when the version takes effect.
 			t.Fatalf("propose: %v", err)
 		}
-		if err := repo.SetStatus(ctx, m.InvoiceId, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-			t.Fatal(err)
-		}
-		if err := repo.Apply(ctx, m.InvoiceId, v); err == nil {
-			t.Error("applying a version with a dangling org_id succeeded; the foreign key should refuse it")
+		if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+			sdm.Action{TxHash: txHash("fk", m.InvoiceId)}); err == nil {
+			t.Error("a version with a dangling org_id took effect; the foreign key should refuse it")
 		}
 	})
 
@@ -226,16 +216,14 @@ func TestConstraints(t *testing.T) {
 		a := &registry.Organisation{OrgId: uniqueID("org"), Name: name, Country: "IN", Active: true}
 		b := &registry.Organisation{OrgId: uniqueID("org"), Name: name, Country: "IN", Active: true}
 		for _, m := range []*registry.Organisation{a, b} {
-			v, err := orgRepo.Propose(ctx, m, 0, sdm.StatusInApproval)
+			v, err := orgRepo.ProposeVersion(ctx, m.OrgId, m)
 			if err != nil {
 				t.Fatalf("propose %s: %v", m.OrgId, err)
 			}
-			if err := orgRepo.SetStatus(ctx, m.OrgId, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-				t.Fatal(err)
-			}
-			err = orgRepo.Apply(ctx, m.OrgId, v)
+			err = orgRepo.ApplyStep(ctx, m.OrgId, v, sdm.StepEffective, nil,
+				sdm.Action{TxHash: txHash("uniq", m.OrgId)})
 			if m == a && err != nil {
-				t.Fatalf("apply the first: %v", err)
+				t.Fatalf("the first took effect: %v", err)
 			}
 			if m == b && err == nil {
 				t.Error("two organisations took the same name; (sdm.unique) should refuse the second")
@@ -260,7 +248,7 @@ func TestListFilterOrderPage(t *testing.T) {
 		m.SellerGst = gst
 		m.IssuedAt = mustTimestamp(base.AddDate(0, 0, i))
 		m.LineCount = int64(i)
-		applyNew(t, ctx, repo, m)
+		newInvoice(t, ctx, repo, m)
 		ids = append(ids, m.InvoiceId)
 	}
 
@@ -355,7 +343,7 @@ func TestGetWithOpen(t *testing.T) {
 		}
 	})
 
-	v1 := applyNew(t, ctx, repo, m)
+	v1 := newInvoice(t, ctx, repo, m)
 
 	t.Run("current only", func(t *testing.T) {
 		cur, open, err := repo.GetWithOpen(ctx, id)
@@ -372,7 +360,7 @@ func TestGetWithOpen(t *testing.T) {
 
 	m2 := proto.Clone(m).(*registry.Invoice)
 	m2.LineCount = 9
-	v2, err := repo.Propose(ctx, m2, v1, sdm.StatusDraft)
+	v2, err := repo.ProposeVersion(ctx, id, m, m2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +380,7 @@ func TestGetWithOpen(t *testing.T) {
 			t.Errorf("open snapshot line_count = %d, want 9", open.Invoice.LineCount)
 		}
 		if cur.Invoice.LineCount != m.LineCount {
-			t.Errorf("current line_count = %d, want %d: an open proposal changes nothing",
+			t.Errorf("current line_count = %d, want %d: an open draft changes nothing",
 				cur.Invoice.LineCount, m.LineCount)
 		}
 	})
@@ -405,18 +393,21 @@ func TestMissingVersion(t *testing.T) {
 	repo := registry.NewInvoiceRepo(pool)
 	id := uniqueID("inv")
 	m := sampleInvoice(id, newOrg(t))
-	v1 := applyNew(t, ctx, repo, m)
+	v1 := newInvoice(t, ctx, repo, m)
 
-	if err := repo.SetStatus(ctx, id, 99, sdm.StatusApproved, sdm.Action{}); !errors.Is(err, sdm.ErrNotOpen) {
-		t.Errorf("SetStatus on a version that does not exist: err = %v, want sdm.ErrNotOpen", err)
+	// A step naming a version that is not here, and carrying nothing to write
+	// it from, has nothing to act on.
+	if err := repo.ApplyStep(ctx, id, 99, registry.Invoice_SELLER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("missing", id)}); !errors.Is(err, sdm.ErrNoSuchVersion) {
+		t.Errorf("a step on a version that does not exist: err = %v, want sdm.ErrNoSuchVersion", err)
 	}
-	// A version the database has applied is no longer the application's to
-	// move, which SetStatus reports the same way.
-	if err := repo.SetStatus(ctx, id, v1, sdm.StatusDraft, sdm.Action{}); !errors.Is(err, sdm.ErrNotOpen) {
-		t.Errorf("SetStatus on an applied version: err = %v, want sdm.ErrNotOpen", err)
+	// Correcting the private tier of a version that has taken effect is not a
+	// draft write.
+	if err := repo.UpdateDraftPII(ctx, id, v1, m); !errors.Is(err, sdm.ErrNotDraft) {
+		t.Errorf("UpdateDraftPII on a version in effect: err = %v, want sdm.ErrNotDraft", err)
 	}
-	if err := repo.Apply(ctx, id, 99); !errors.Is(err, sdm.ErrNoSuchVersion) {
-		t.Errorf("Apply a version that does not exist: err = %v, want sdm.ErrNoSuchVersion", err)
+	if err := repo.DiscardDraft(ctx, id, 99); !errors.Is(err, sdm.ErrNotDraft) {
+		t.Errorf("DiscardDraft of a version that does not exist: err = %v, want sdm.ErrNotDraft", err)
 	}
 	if _, err := repo.GetVersion(ctx, id, 99); !errors.Is(err, pgx.ErrNoRows) {
 		t.Errorf("GetVersion of a version that does not exist: err = %v, want pgx.ErrNoRows", err)
@@ -433,17 +424,14 @@ func TestMissingVersion(t *testing.T) {
 // byte. The layout stores JSON as JSONB on purpose — it is queryable and
 // validated — and reparsing is the price.
 //
-// Nothing downstream should compare these fields as text. ApplyFromChain does
-// not: it asks the database whether the values are equal, where jsonb
-// equality is the document's, so a replayed chain change with a differently
-// spelled document is still a no-op.
+// Nothing downstream should compare these fields as text.
 func TestJSONNormalised(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
 	id := uniqueID("inv")
 	m := sampleInvoice(id, newOrg(t))
 	m.Metadata = `{"channel":"api","retries":0}`
-	applyNew(t, ctx, repo, m)
+	newInvoice(t, ctx, repo, m)
 
 	cur, err := repo.Get(ctx, id)
 	if err != nil {
@@ -458,15 +446,5 @@ func TestJSONNormalised(t *testing.T) {
 	}
 	if !same {
 		t.Errorf("metadata came back as a different document:\n got %s\nwant %s", cur.Invoice.Metadata, m.Metadata)
-	}
-
-	// Which is why replaying it is still a no-op.
-	v, err := repo.ApplyFromChain(ctx, m, "carol", "globex", []byte{0x09}, "replay")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v != cur.Version {
-		t.Errorf("replay allocated version %d, want the %d already in effect: the comparison "+
-			"must be the database's, not a text comparison", v, cur.Version)
 	}
 }

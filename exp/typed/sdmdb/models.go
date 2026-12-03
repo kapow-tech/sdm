@@ -19,6 +19,8 @@ type Device struct {
 
 type Invoice struct {
 	InvoiceID string             `json:"invoice_id"`
+	SellerGst pgtype.Text        `json:"seller_gst"`
+	BuyerName pgtype.Text        `json:"buyer_name"`
 	OrgID     string             `json:"org_id"`
 	Amount    pgtype.Numeric     `json:"amount"`
 	Currency  string             `json:"currency"`
@@ -33,9 +35,8 @@ type Invoice struct {
 	Total     []byte             `json:"total"`
 	Lines     []byte             `json:"lines"`
 	Metadata  []byte             `json:"metadata"`
+	Status    string             `json:"status"`
 	Version   int32              `json:"version"`
-	TxHash    []byte             `json:"tx_hash"`
-	Remark    pgtype.Text        `json:"remark"`
 }
 
 type InvoicesHistory struct {
@@ -59,47 +60,37 @@ type InvoicesHistory struct {
 	Lines         []byte             `json:"lines"`
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
-	TxHashes      [][]byte           `json:"tx_hashes"`
-}
-
-type InvoicesPrivate struct {
-	InvoiceID string `json:"invoice_id"`
-	SellerGst string `json:"seller_gst"`
-	BuyerName string `json:"buyer_name"`
-	Version   int32  `json:"version"`
 }
 
 type Ledger struct {
-	LedgerID string      `json:"ledger_id"`
-	OrgID    string      `json:"org_id"`
-	Label    string      `json:"label"`
-	Currency string      `json:"currency"`
-	Balance  int64       `json:"balance"`
-	Note     pgtype.Text `json:"note"`
-	TxHash   []byte      `json:"tx_hash"`
-	Remark   pgtype.Text `json:"remark"`
-}
-
-type LedgersPrivate struct {
-	LedgerID   string `json:"ledger_id"`
-	AccountRef string `json:"account_ref"`
+	LedgerID   string      `json:"ledger_id"`
+	AccountRef pgtype.Text `json:"account_ref"`
+	OrgID      string      `json:"org_id"`
+	Label      string      `json:"label"`
+	Currency   string      `json:"currency"`
+	Balance    int64       `json:"balance"`
+	Note       pgtype.Text `json:"note"`
+	TxHash     []byte      `json:"tx_hash"`
+	Remark     pgtype.Text `json:"remark"`
 }
 
 type Mandate struct {
 	MandateID  string      `json:"mandate_id"`
 	LedgerID   string      `json:"ledger_id"`
 	StatusNote string      `json:"status_note"`
+	Holder     pgtype.Text `json:"holder"`
+	State      string      `json:"state"`
 	Version    int32       `json:"version"`
-	TxHash     []byte      `json:"tx_hash"`
-	Remark     pgtype.Text `json:"remark"`
 }
 
 type MandatesHistory struct {
@@ -109,7 +100,8 @@ type MandatesHistory struct {
 	LedgerID      string             `json:"ledger_id"`
 	StatusNote    string             `json:"status_note"`
 	Holder        pgtype.Text        `json:"holder"`
-	Status        string             `json:"status"`
+	State         string             `json:"state"`
+	VersionStatus string             `json:"version_status"`
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
@@ -121,20 +113,12 @@ type MandatesHistory struct {
 	Remark        pgtype.Text        `json:"remark"`
 }
 
-type MandatesPrivate struct {
-	MandateID string      `json:"mandate_id"`
-	Holder    pgtype.Text `json:"holder"`
-	Version   int32       `json:"version"`
-}
-
 type Organisation struct {
-	OrgID   string      `json:"org_id"`
-	Name    string      `json:"name"`
-	Country string      `json:"country"`
-	Active  bool        `json:"active"`
-	Version int32       `json:"version"`
-	TxHash  []byte      `json:"tx_hash"`
-	Remark  pgtype.Text `json:"remark"`
+	OrgID   string `json:"org_id"`
+	Name    string `json:"name"`
+	Country string `json:"country"`
+	Active  bool   `json:"active"`
+	Version int32  `json:"version"`
 }
 
 type OrganisationsHistory struct {
@@ -144,16 +128,16 @@ type OrganisationsHistory struct {
 	Name          string             `json:"name"`
 	Country       string             `json:"country"`
 	Active        bool               `json:"active"`
-	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
-	TxHashes      [][]byte           `json:"tx_hashes"`
 }
 
 type Reminder struct {
@@ -164,8 +148,6 @@ type Reminder struct {
 	DueAt      pgtype.Timestamptz `json:"due_at"`
 	Payload    []byte             `json:"payload"`
 	Version    int32              `json:"version"`
-	TxHash     []byte             `json:"tx_hash"`
-	Remark     pgtype.Text        `json:"remark"`
 }
 
 type RemindersHistory struct {
@@ -177,14 +159,14 @@ type RemindersHistory struct {
 	Priority      pgtype.Int4        `json:"priority"`
 	DueAt         pgtype.Timestamptz `json:"due_at"`
 	Payload       []byte             `json:"payload"`
-	Status        string             `json:"status"`
+	VersionStatus string             `json:"version_status"`
 	EffectiveFrom pgtype.Date        `json:"effective_from"`
 	EffectiveTo   pgtype.Date        `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
+	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	ProposedAt    pgtype.Timestamptz `json:"proposed_at"`
 	Actions       []byte             `json:"actions"`
 	Remark        pgtype.Text        `json:"remark"`
-	TxHashes      [][]byte           `json:"tx_hashes"`
 }

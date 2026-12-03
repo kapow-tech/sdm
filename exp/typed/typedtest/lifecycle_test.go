@@ -1,600 +1,613 @@
 package typedtest
 
 import (
-	"context"
 	"errors"
+	"sync"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/kapow-tech/sdm/exp/typed/registry"
 	"github.com/kapow-tech/sdm/pkg/sdm"
 )
 
-// TestProposeApproveApply walks one version all the way through and checks
-// what the database did on the way: the current row holds the version, the
-// version is EFFECTIVE, and the version it replaced is SUPERSEDED with its
-// period closed where the new one starts.
-func TestProposeApproveApply(t *testing.T) {
+// The rules, one test each: what the three methods refuse, and what the two
+// triggers refuse to anything that writes behind them.
+//
+// The trigger tests write with pool.Exec rather than through the repo, because
+// the repo is exactly what is not supposed to be needed for the rule to hold.
+// They check the SQLSTATE, since nothing translated the error for them.
+
+// TestOneOpenDraft is the rule the whole lifecycle rests on: a draft at a
+// time, so "the draft" is always a thing that can be named.
+func TestOneOpenDraft(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
-	orgID := newOrg(t)
-	id := uniqueID("inv")
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	m := sampleInvoice(id, orgID)
-	v1, err := repo.Propose(ctx, m, 0, sdm.StatusDraft, sdm.WithRemark("as agreed"))
+	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
 	if err != nil {
-		t.Fatalf("propose: %v", err)
+		t.Fatal(err)
 	}
-	if v1 != 1 {
-		t.Errorf("first version = %d, want 1", v1)
-	}
-
-	// A proposal changes nothing about the object in effect.
-	if _, err := repo.Get(ctx, id); !errors.Is(err, pgx.ErrNoRows) {
-		t.Errorf("Get before any Apply: err = %v, want pgx.ErrNoRows", err)
-	}
-	// GetWithOpen is what sees an object that has only a proposal.
-	cur, open, err := repo.GetWithOpen(ctx, id)
-	if err != nil {
-		t.Fatalf("get with open: %v", err)
-	}
-	if cur != nil {
-		t.Errorf("current = %+v, want nil before the first Apply", cur)
-	}
-	if open == nil {
-		t.Fatal("open proposal = nil, want the draft")
-	}
-	if open.Status != sdm.StatusDraft {
-		t.Errorf("open status = %q, want %q", open.Status, sdm.StatusDraft)
-	}
-	if open.ProposedBy == nil || *open.ProposedBy != "alice" {
-		t.Errorf("proposed_by = %v, want alice", open.ProposedBy)
-	}
-	if open.ProposedByOrg == nil || *open.ProposedByOrg != "acme" {
-		t.Errorf("proposed_by_org = %v, want acme", open.ProposedByOrg)
-	}
-	if !proto.Equal(open.Invoice, m) {
-		t.Errorf("proposed snapshot does not round-trip:\n got %v\nwant %v", open.Invoice, m)
+	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); !errors.Is(err, sdm.ErrDraftOpen) {
+		t.Errorf("a second draft: %v, want ErrDraftOpen", err)
 	}
 
-	if err := repo.SetStatus(ctx, id, v1, sdm.StatusInApproval, sdm.Action{Remark: "to checker"}); err != nil {
-		t.Fatalf("set IN_APPROVAL: %v", err)
+	// Finishing the first frees the object for the next one.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v1, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("one-open")}); err != nil {
+		t.Fatal(err)
 	}
-	if err := repo.SetStatus(ctx, id, v1, sdm.StatusApproved, sdm.Action{Remark: "looks right"}); err != nil {
-		t.Fatalf("set APPROVED: %v", err)
-	}
-
-	// Each SetStatus appended one action.
-	version, err := repo.GetVersion(ctx, id, v1)
-	if err != nil {
-		t.Fatalf("get version: %v", err)
-	}
-	if len(version.Actions) != 2 {
-		t.Fatalf("actions = %d, want 2: %+v", len(version.Actions), version.Actions)
-	}
-	if got := version.Actions[1]; got.Actor != "alice" || got.ActorOrg != "acme" ||
-		got.Decision != string(sdm.StatusApproved) || got.At.IsZero() {
-		t.Errorf("second action = %+v, want it filled in from the ctx and the status", got)
-	}
-
-	if err := repo.Apply(ctx, id, v1); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-
-	cur, err = repo.Get(ctx, id)
-	if err != nil {
-		t.Fatalf("get after apply: %v", err)
-	}
-	if cur.Version != v1 {
-		t.Errorf("current version = %d, want %d", cur.Version, v1)
-	}
-	if !proto.Equal(cur.Invoice, m) {
-		t.Errorf("applied snapshot does not round-trip:\n got %v\nwant %v", cur.Invoice, m)
-	}
-
-	// Propose a second version against the first, approve it, apply it.
-	m2 := proto.Clone(m).(*registry.Invoice)
-	m2.LineCount = 4
-	m2.Disputed = true
-	effFrom := time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC)
-	v2, err := repo.Propose(ctx, m2, v1, sdm.StatusInApproval,
-		sdm.WithEffectiveFrom(effFrom), sdm.WithRemark("one more line"))
-	if err != nil {
-		t.Fatalf("propose v2: %v", err)
-	}
-	if v2 != 2 {
-		t.Errorf("second version = %d, want 2", v2)
-	}
-	if err := repo.SetStatus(ctx, id, v2, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatalf("approve v2: %v", err)
-	}
-	if err := repo.Apply(ctx, id, v2); err != nil {
-		t.Fatalf("apply v2: %v", err)
-	}
-
-	hist, err := repo.History(ctx, id)
-	if err != nil {
-		t.Fatalf("history: %v", err)
-	}
-	if len(hist) != 2 {
-		t.Fatalf("history = %d versions, want 2", len(hist))
-	}
-	if hist[0].Status != sdm.StatusSuperseded {
-		t.Errorf("v1 status = %q, want %q", hist[0].Status, sdm.StatusSuperseded)
-	}
-	if hist[1].Status != sdm.StatusEffective {
-		t.Errorf("v2 status = %q, want %q", hist[1].Status, sdm.StatusEffective)
-	}
-	if hist[0].EffectiveTo == nil {
-		t.Fatal("v1 effective_to = nil, want the date v2 starts from")
-	}
-	if hist[1].EffectiveFrom == nil {
-		t.Fatal("v2 effective_from = nil")
-	}
-	if !hist[0].EffectiveTo.Equal(*hist[1].EffectiveFrom) {
-		t.Errorf("v1 effective_to = %v, v2 effective_from = %v: the periods should abut",
-			hist[0].EffectiveTo, hist[1].EffectiveFrom)
-	}
-	if hist[1].EffectiveFrom.UTC() != effFrom {
-		t.Errorf("v2 effective_from = %v, want the requested %v", hist[1].EffectiveFrom, effFrom)
-	}
-	if hist[1].BaseVersion == nil || *hist[1].BaseVersion != v1 {
-		t.Errorf("v2 base_version = %v, want %d", hist[1].BaseVersion, v1)
-	}
-	if hist[0].BaseVersion != nil {
-		t.Errorf("v1 base_version = %v, want nil", hist[0].BaseVersion)
+	if _, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m); err != nil {
+		t.Errorf("a draft after the last one took effect: %v", err)
 	}
 }
 
-// TestApplyCopiesTxHashAndRemark pins the invariant the trigger defends: the
-// current row's tx_hash and remark are the ones on the version it holds,
-// because Apply copies them from it inside the database.
-func TestApplyCopiesTxHashAndRemark(t *testing.T) {
+// TestFirstProposalsRace is the same rule where there is no row to lock yet:
+// two first proposals of one object, and one of them has to lose.
+func TestFirstProposalsRace(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	txHash := []byte{0xde, 0xad, 0xbe, 0xef}
-	if _, err := repo.ApplyFromChain(ctx, m, "carol", "globex", txHash, "settled on chain"); err != nil {
-		t.Fatalf("apply from chain: %v", err)
+	const racers = 4
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		won  int
+		lost int
+		odd  []error
+	)
+	for range racers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				won++
+			case errors.Is(err, sdm.ErrDraftOpen):
+				lost++
+			default:
+				odd = append(odd, err)
+			}
+		}()
 	}
-
-	cur, err := repo.Get(ctx, id)
-	if err != nil {
-		t.Fatalf("get: %v", err)
+	wg.Wait()
+	if len(odd) > 0 {
+		t.Fatalf("a racer failed with something other than ErrDraftOpen: %v", odd)
 	}
-	if string(cur.TxHash) != string(txHash) {
-		t.Errorf("current tx_hash = %x, want %x", cur.TxHash, txHash)
+	if won != 1 || lost != racers-1 {
+		t.Errorf("%d proposals won and %d lost, want 1 and %d", won, lost, racers-1)
 	}
-	if cur.Remark == nil || *cur.Remark != "settled on chain" {
-		t.Errorf("current remark = %v, want %q", cur.Remark, "settled on chain")
-	}
-
-	effective, err := repo.GetVersion(ctx, id, cur.Version)
-	if err != nil {
-		t.Fatalf("get version: %v", err)
-	}
-	if len(effective.TxHashes) != 1 {
-		t.Errorf("history tx_hashes = %x, want one entry", effective.TxHashes)
-	}
-	if string(lastTxHash(effective.TxHashes)) != string(cur.TxHash) {
-		t.Errorf("history tx_hashes last = %x, current = %x", lastTxHash(effective.TxHashes), cur.TxHash)
-	}
-	if effective.Remark == nil || cur.Remark == nil || *effective.Remark != *cur.Remark {
-		t.Errorf("history remark = %v, current = %v", effective.Remark, cur.Remark)
-	}
-	if effective.Source == nil || *effective.Source != "CHAIN" {
-		t.Errorf("source = %v, want CHAIN", effective.Source)
-	}
-	if effective.ProposedBy == nil || *effective.ProposedBy != "carol" {
-		t.Errorf("proposed_by = %v, want carol", effective.ProposedBy)
-	}
-	if effective.ProposedByOrg == nil || *effective.ProposedByOrg != "globex" {
-		t.Errorf("proposed_by_org = %v, want globex", effective.ProposedByOrg)
+	if n := countVersions(t, ctx, repo, m.InvoiceId); n != 1 {
+		t.Errorf("%d versions after the race, want 1", n)
 	}
 }
 
-// TestProposeWhileOpen pins the one-open-proposal rule.
-func TestProposeWhileOpen(t *testing.T) {
+// TestUpdateDraftPII is the one write that changes values without a step: the
+// private tier is local, so correcting it needs nobody's agreement — and no
+// new version.
+func TestUpdateDraftPII(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	if _, err := repo.Propose(ctx, m, 0, sdm.StatusDraft); err != nil {
-		t.Fatalf("first propose: %v", err)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err := repo.Propose(ctx, m, 0, sdm.StatusDraft)
-	if !errors.Is(err, sdm.ErrOpenProposal) {
-		t.Fatalf("second propose: err = %v, want sdm.ErrOpenProposal", err)
+	fixed := proto.Clone(m).(*registry.Invoice)
+	fixed.BuyerName = "Roberta Buyer"
+	if err := repo.UpdateDraftPII(ctx, m.InvoiceId, v, fixed); err != nil {
+		t.Fatal(err)
 	}
 
-	// A rejected proposal is not open, so the next one goes through.
-	if err := repo.SetStatus(ctx, id, 1, sdm.StatusRejected, sdm.Action{Remark: "wrong buyer"}); err != nil {
-		t.Fatalf("reject: %v", err)
+	_, draft, err := repo.GetWithOpen(ctx, m.InvoiceId)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := repo.Propose(ctx, m, 0, sdm.StatusDraft); err != nil {
-		t.Fatalf("propose after reject: %v", err)
+	if draft.Invoice.BuyerName != "Roberta Buyer" {
+		t.Errorf("buyer_name is %q, want the corrected one", draft.Invoice.BuyerName)
+	}
+	if draft.Invoice.SellerGst != m.SellerGst {
+		t.Errorf("seller_gst is %q, want %q: the call replaces every private column",
+			draft.Invoice.SellerGst, m.SellerGst)
+	}
+	if n := countVersions(t, ctx, repo, m.InvoiceId); n != 1 {
+		t.Errorf("%d versions after correcting the private tier, want 1", n)
+	}
+	if len(draft.Actions) != 0 {
+		t.Errorf("%d actions, want none: correcting private data is not a decision", len(draft.Actions))
+	}
+
+	// Once the version is in effect it holds what took effect.
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("pii")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateDraftPII(ctx, m.InvoiceId, v, fixed); !errors.Is(err, sdm.ErrNotDraft) {
+		t.Errorf("correcting a version in effect: %v, want ErrNotDraft", err)
+	}
+	cur, err := repo.Get(ctx, m.InvoiceId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Invoice.BuyerName != "Roberta Buyer" {
+		t.Errorf("the current row has buyer_name %q, want the corrected one that took effect",
+			cur.Invoice.BuyerName)
 	}
 }
 
-// TestRejectedProposal checks that a rejected proposal leaves the object
-// alone and cannot be applied.
-func TestRejectedProposal(t *testing.T) {
+// TestStepOnEffectiveVersion is the second of ApplyStep's two shapes: the
+// application's status moves on an object whose data does not.
+func TestStepOnEffectiveVersion(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+	v := newInvoice(t, ctx, repo, m)
 
-	// Put version 1 into effect, so there is something for a rejected
-	// version 2 to have left alone.
-	v1 := applyNew(t, ctx, repo, m)
+	// A step carrying data is refused: that is a new version's job.
+	changed := proto.Clone(m).(*registry.Invoice)
+	changed.LineCount = 42
+	err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_SELLER_APPROVED, changed,
+		sdm.Action{TxHash: txHash("eff-data")})
+	if !errors.Is(err, sdm.ErrStepNotAllowed) {
+		t.Errorf("a step carrying data on a version in effect: %v, want ErrStepNotAllowed", err)
+	}
 
-	m2 := proto.Clone(m).(*registry.Invoice)
-	m2.LineCount = 99
-	v2, err := repo.Propose(ctx, m2, v1, sdm.StatusInApproval)
+	// A step carrying only a status is recorded, and the current row follows.
+	step(t, ctx, repo, m.InvoiceId, v, registry.Invoice_SELLER_APPROVED)
+	cur, err := repo.Get(ctx, m.InvoiceId)
 	if err != nil {
-		t.Fatalf("propose v2: %v", err)
+		t.Fatal(err)
 	}
-	if err := repo.SetStatus(ctx, id, v2, sdm.StatusRejected, sdm.Action{Remark: "no"}); err != nil {
-		t.Fatalf("reject: %v", err)
-	}
-
-	cur, err := repo.Get(ctx, id)
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	if cur.Version != v1 {
-		t.Errorf("current version = %d, want %d: a rejection must not move the object", cur.Version, v1)
+	if cur.Invoice.Status != registry.Invoice_SELLER_APPROVED {
+		t.Errorf("the current row's status is %s, want the one the step wrote", cur.Invoice.Status)
 	}
 	if cur.Invoice.LineCount != m.LineCount {
-		t.Errorf("current line_count = %d, want %d", cur.Invoice.LineCount, m.LineCount)
+		t.Errorf("line_count is %d, want %d: a step on an effective version changes no data",
+			cur.Invoice.LineCount, m.LineCount)
 	}
-
-	if err := repo.Apply(ctx, id, v2); !errors.Is(err, sdm.ErrNotApproved) {
-		t.Fatalf("apply a rejected version: err = %v, want sdm.ErrNotApproved", err)
+	version, err := repo.GetVersion(ctx, m.InvoiceId, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version.VersionStatus != sdm.StatusEffective {
+		t.Errorf("version_status is %q, want EFFECTIVE still", version.VersionStatus)
+	}
+	if len(version.Actions) != 2 {
+		t.Errorf("%d actions, want 2: the one that took it effective and this one", len(version.Actions))
 	}
 }
 
-// TestApplyStale checks the base-version guard: a proposal written against a
-// version that has since been replaced cannot be applied, because doing so
-// would discard whatever happened in between.
-func TestApplyStale(t *testing.T) {
+// TestFrozenDataRefused walks the guard's third rule over the three statuses it
+// applies to.
+func TestFrozenDataRefused(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
+	org := newOrg(t)
 
-	v1 := applyNew(t, ctx, repo, m)
+	// One object in each state: in effect, superseded, and rejected.
+	effective := sampleInvoice(uniqueID("inv"), org)
+	v1 := newInvoice(t, ctx, repo, effective)
 
-	// Two people read version 1 and each propose from it. The first one
-	// through moves the object to version 2; the second is now stale.
-	m2 := proto.Clone(m).(*registry.Invoice)
-	m2.LineCount = 10
-	v2, err := repo.Propose(ctx, m2, v1, sdm.StatusInApproval)
+	superseded := sampleInvoice(uniqueID("inv"), org)
+	sv1 := newInvoice(t, ctx, repo, superseded)
+	next := proto.Clone(superseded).(*registry.Invoice)
+	next.LineCount = 7
+	sv2, err := repo.ProposeVersion(ctx, superseded.InvoiceId, superseded, next)
 	if err != nil {
-		t.Fatalf("propose v2: %v", err)
+		t.Fatal(err)
 	}
-	if err := repo.SetStatus(ctx, id, v2, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatalf("approve v2: %v", err)
-	}
-	if err := repo.Apply(ctx, id, v2); err != nil {
-		t.Fatalf("apply v2: %v", err)
+	if err := repo.ApplyStep(ctx, superseded.InvoiceId, sv2, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("sup")}); err != nil {
+		t.Fatal(err)
 	}
 
-	m3 := proto.Clone(m).(*registry.Invoice)
-	m3.LineCount = 20
-	v3, err := repo.Propose(ctx, m3, v1, sdm.StatusInApproval)
+	rejected := sampleInvoice(uniqueID("inv"), org)
+	rv, err := repo.ProposeVersion(ctx, rejected.InvoiceId, rejected, rejected)
 	if err != nil {
-		t.Fatalf("propose v3: %v", err)
+		t.Fatal(err)
 	}
-	if err := repo.SetStatus(ctx, id, v3, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatalf("approve v3: %v", err)
-	}
-	if err := repo.Apply(ctx, id, v3); !errors.Is(err, sdm.ErrStale) {
-		t.Fatalf("apply a stale version: err = %v, want sdm.ErrStale", err)
-	}
-
-	// The failed Apply rolled back: version 2 is still the one in effect and
-	// version 3 is still waiting.
-	cur, err := repo.Get(ctx, id)
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	if cur.Version != v2 {
-		t.Errorf("current version = %d, want %d", cur.Version, v2)
-	}
-	stale, err := repo.GetVersion(ctx, id, v3)
-	if err != nil {
-		t.Fatalf("get v3: %v", err)
-	}
-	if stale.Status != sdm.StatusApproved {
-		t.Errorf("v3 status = %q, want %q: the rolled-back Apply must leave it alone", stale.Status, sdm.StatusApproved)
-	}
-}
-
-// TestReservedStatusRejected checks that the application cannot set the two
-// statuses the database owns, by either route: proposing with one, or
-// updating a version to one behind the repo's back.
-func TestReservedStatusRejected(t *testing.T) {
-	ctx := ctxActor(t, "alice", "acme")
-	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
-
-	for _, s := range []sdm.ProposalStatus{sdm.StatusEffective, sdm.StatusSuperseded} {
-		if _, err := repo.Propose(ctx, m, 0, s); !errors.Is(err, sdm.ErrBadStatus) {
-			t.Errorf("Propose with %s: err = %v, want sdm.ErrBadStatus", s, err)
-		}
-		if err := repo.SetStatus(ctx, id, 1, s, sdm.Action{}); !errors.Is(err, sdm.ErrBadStatus) {
-			t.Errorf("SetStatus to %s: err = %v, want sdm.ErrBadStatus", s, err)
-		}
-	}
-
-	// And the trigger is there for a writer that does not go through the repo.
-	v1, err := repo.Propose(ctx, m, 0, sdm.StatusDraft)
-	if err != nil {
-		t.Fatalf("propose: %v", err)
-	}
-	_, err = pool.Exec(ctx,
-		"UPDATE invoices_history SET status = 'EFFECTIVE' WHERE invoice_id = $1 AND version = $2", id, v1)
-	if err == nil {
-		t.Fatal("UPDATE ... SET status = 'EFFECTIVE' succeeded, want the guard to refuse it")
-	}
-	if !containsCode(err, "SD003") {
-		t.Errorf("error = %v, want SQLSTATE SD003", err)
-	}
-}
-
-// TestSnapshotFrozen checks that a version's values stop being editable when
-// it leaves DRAFT — what is under review is what was submitted.
-func TestSnapshotFrozen(t *testing.T) {
-	ctx := ctxActor(t, "alice", "acme")
-	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
-
-	v1, err := repo.Propose(ctx, m, 0, sdm.StatusDraft)
-	if err != nil {
-		t.Fatalf("propose: %v", err)
-	}
-
-	// While it is a draft, editing is allowed.
-	if _, err := pool.Exec(ctx,
-		"UPDATE invoices_history SET line_count = 7 WHERE invoice_id = $1 AND version = $2", id, v1); err != nil {
-		t.Fatalf("editing a draft: %v", err)
-	}
-
-	if err := repo.SetStatus(ctx, id, v1, sdm.StatusInApproval, sdm.Action{}); err != nil {
-		t.Fatalf("set IN_APPROVAL: %v", err)
-	}
-	_, err = pool.Exec(ctx,
-		"UPDATE invoices_history SET line_count = 8 WHERE invoice_id = $1 AND version = $2", id, v1)
-	if err == nil {
-		t.Fatal("editing a version in approval succeeded, want the guard to refuse it")
-	}
-	if !containsCode(err, "SD004") {
-		t.Errorf("error = %v, want SQLSTATE SD004", err)
-	}
-
-	// The bookkeeping around the snapshot is still writable: that is how the
-	// approval flow works at all.
-	if err := repo.SetStatus(ctx, id, v1, sdm.StatusApproved, sdm.Action{Remark: "fine"}); err != nil {
-		t.Errorf("approving after the freeze: %v", err)
-	}
-}
-
-// TestApplyFromChainIdempotent checks that replaying the same chain change
-// does not add a version per replay.
-func TestApplyFromChainIdempotent(t *testing.T) {
-	ctx := context.Background()
-	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
-
-	v1, err := repo.ApplyFromChain(ctx, m, "carol", "globex", []byte{0x01}, "first")
-	if err != nil {
-		t.Fatalf("first apply from chain: %v", err)
-	}
-	v2, err := repo.ApplyFromChain(ctx, m, "carol", "globex", []byte{0x02}, "replayed")
-	if err != nil {
-		t.Fatalf("replayed apply from chain: %v", err)
-	}
-	if v1 != v2 {
-		t.Errorf("replay allocated version %d, want the %d already in effect", v2, v1)
-	}
-
-	hist, err := repo.History(ctx, id)
-	if err != nil {
-		t.Fatalf("history: %v", err)
-	}
-	if len(hist) != 1 {
-		t.Fatalf("history = %d versions, want 1: the replay should be a no-op", len(hist))
-	}
-
-	// A genuine change does add one.
-	m2 := proto.Clone(m).(*registry.Invoice)
-	m2.Disputed = true
-	v3, err := repo.ApplyFromChain(ctx, m2, "carol", "globex", []byte{0x03}, "disputed")
-	if err != nil {
-		t.Fatalf("changed apply from chain: %v", err)
-	}
-	if v3 != v1+1 {
-		t.Errorf("changed version = %d, want %d", v3, v1+1)
-	}
-	if hist, err = repo.History(ctx, id); err != nil {
-		t.Fatalf("history: %v", err)
-	} else if len(hist) != 2 {
-		t.Errorf("history = %d versions, want 2", len(hist))
-	}
-}
-
-// TestAsOf checks the as-of read across a change: a date before the object
-// existed has no answer, a date in the first version's period gives the first
-// version, and a date after the second took effect gives the second.
-func TestAsOf(t *testing.T) {
-	ctx := ctxActor(t, "alice", "acme")
-	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
-
-	// v1 effective from a fixed past date, v2 from a fixed later one, so the
-	// assertions do not depend on the day the test runs.
-	from1 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	from2 := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
-
-	v1, err := repo.Propose(ctx, m, 0, sdm.StatusApproved)
-	if !errors.Is(err, sdm.ErrBadStatus) {
-		t.Fatalf("Propose straight to APPROVED: err = %v, want sdm.ErrBadStatus", err)
-	}
-	v1, err = repo.Propose(ctx, m, 0, sdm.StatusInApproval, sdm.WithEffectiveFrom(from1))
-	if err != nil {
-		t.Fatalf("propose v1: %v", err)
-	}
-	if err := repo.SetStatus(ctx, id, v1, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatalf("approve v1: %v", err)
-	}
-	if err := repo.Apply(ctx, id, v1); err != nil {
-		t.Fatalf("apply v1: %v", err)
-	}
-
-	m2 := proto.Clone(m).(*registry.Invoice)
-	m2.LineCount = 42
-	v2, err := repo.Propose(ctx, m2, v1, sdm.StatusInApproval, sdm.WithEffectiveFrom(from2))
-	if err != nil {
-		t.Fatalf("propose v2: %v", err)
-	}
-	if err := repo.SetStatus(ctx, id, v2, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatalf("approve v2: %v", err)
-	}
-	if err := repo.Apply(ctx, id, v2); err != nil {
-		t.Fatalf("apply v2: %v", err)
-	}
-
-	if _, err := repo.AsOf(ctx, id, from1.AddDate(0, 0, -1)); !errors.Is(err, pgx.ErrNoRows) {
-		t.Errorf("AsOf before the first version: err = %v, want pgx.ErrNoRows", err)
+	if err := repo.ApplyStep(ctx, rejected.InvoiceId, rv, registry.Invoice_REFUSED, nil,
+		sdm.Action{TxHash: txHash("ref")}); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, tc := range []struct {
-		on   time.Time
-		want int32
+		name    string
+		id      string
+		version int32
+		sql     string
 	}{
-		{from1, v1},
-		{from2.AddDate(0, 0, -1), v1},
-		{from2, v2},
-		{from2.AddDate(1, 0, 0), v2},
+		{"data of the version in effect", effective.InvoiceId, v1,
+			`UPDATE invoices_history SET line_count = 11 WHERE invoice_id = $1 AND version = $2`},
+		{"data of a superseded version", superseded.InvoiceId, sv1,
+			`UPDATE invoices_history SET line_count = 11 WHERE invoice_id = $1 AND version = $2`},
+		{"the application's status of a superseded version", superseded.InvoiceId, sv1,
+			`UPDATE invoices_history SET status = 'CREATED' WHERE invoice_id = $1 AND version = $2`},
+		{"data of a rejected version", rejected.InvoiceId, rv,
+			`UPDATE invoices_history SET line_count = 11 WHERE invoice_id = $1 AND version = $2`},
+		{"the remark of the version in effect", effective.InvoiceId, v1,
+			`UPDATE invoices_history SET remark = 'edited' WHERE invoice_id = $1 AND version = $2`},
+		{"when a version took effect", effective.InvoiceId, v1,
+			`UPDATE invoices_history SET effective_from = DATE '2020-01-01' WHERE invoice_id = $1 AND version = $2`},
 	} {
-		got, err := repo.AsOf(ctx, id, tc.on)
-		if err != nil {
-			t.Fatalf("AsOf %s: %v", tc.on.Format(time.DateOnly), err)
-		}
-		if got.Version != tc.want {
-			t.Errorf("AsOf %s = version %d, want %d", tc.on.Format(time.DateOnly), got.Version, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := pool.Exec(ctx, tc.sql, tc.id, tc.version)
+			if !containsCode(err, "SD004") {
+				t.Errorf("err = %v, want SD004", err)
+			}
+		})
 	}
 
-	// The snapshot AsOf returns is the one that was in effect then, not the
-	// one in effect now.
-	old, err := repo.AsOf(ctx, id, from1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if old.Invoice.LineCount != m.LineCount {
-		t.Errorf("AsOf %s line_count = %d, want %d", from1.Format(time.DateOnly), old.Invoice.LineCount, m.LineCount)
+	// And the one thing that may still change on an effective version.
+	if _, err := pool.Exec(ctx,
+		`UPDATE invoices_history SET status = 'SELLER_APPROVED' WHERE invoice_id = $1 AND version = $2`,
+		effective.InvoiceId, v1); err != nil {
+		t.Errorf("writing the application's status on a version in effect: %v, want it allowed", err)
 	}
 }
 
-// applyNew proposes, approves and applies one Invoice, returning its version.
-// Options go to the apply, so a caller can name the date it takes effect from.
-func applyNew(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *registry.Invoice, opts ...sdm.ProposeOption) int32 {
-	t.Helper()
-	v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
-	if err != nil {
-		t.Fatalf("propose: %v", err)
-	}
-	if err := repo.SetStatus(ctx, m.InvoiceId, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatalf("approve: %v", err)
-	}
-	if err := repo.Apply(ctx, m.InvoiceId, v, opts...); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	return v
-}
-
-// TestEffectiveRowCannotBeEdited closes the one way a current row could have
-// drifted from the version it names. Writing a row whose version is already
-// EFFECTIVE is allowed — the second current table of an apply does it, and so
-// does a replayed apply — but only with that version's own values.
-func TestEffectiveRowCannotBeEdited(t *testing.T) {
+// TestTransitionsRefused walks the guard's list of allowed moves.
+func TestTransitionsRefused(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
-	id := uniqueID("inv")
-	m := sampleInvoice(id, newOrg(t))
-	v1 := applyNew(t, ctx, repo, m)
+	org := newOrg(t)
 
-	// An in-place edit of the shared tier, keeping the version number.
-	_, err := pool.Exec(ctx, `UPDATE invoices SET line_count = line_count + 1 WHERE invoice_id = $1`, id)
-	if !containsCode(err, "SD005") {
-		t.Errorf("editing a shared value in place: err = %v, want SD005", err)
-	}
-	// And of the private tier.
-	_, err = pool.Exec(ctx, `UPDATE invoices_private SET seller_gst = 'XX' WHERE invoice_id = $1`, id)
-	if !containsCode(err, "SD005") {
-		t.Errorf("editing a private value in place: err = %v, want SD005", err)
-	}
-	// The row still holds what was approved.
-	cur, err := repo.Get(ctx, id)
+	draft := sampleInvoice(uniqueID("inv"), org)
+	dv, err := repo.ProposeVersion(ctx, draft.InvoiceId, draft, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cur.Invoice.LineCount != m.LineCount || cur.Invoice.SellerGst != m.SellerGst {
-		t.Errorf("after the refused edits: line_count %d, seller_gst %q", cur.Invoice.LineCount, cur.Invoice.SellerGst)
-	}
 
-	// Applying the same version again writes the same values, so it is
-	// accepted and changes nothing: that is what makes a replay over existing
-	// history a no-op rather than an error to special-case.
-	hist, err := repo.History(ctx, id)
+	done := sampleInvoice(uniqueID("inv"), org)
+	ev := newInvoice(t, ctx, repo, done)
+
+	refused := sampleInvoice(uniqueID("inv"), org)
+	rv, err := repo.ProposeVersion(ctx, refused.InvoiceId, refused, refused)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Apply(ctx, id, v1); err != nil {
-		t.Errorf("re-applying the version in effect: %v", err)
+	if err := repo.ApplyStep(ctx, refused.InvoiceId, rv, registry.Invoice_REFUSED, nil,
+		sdm.Action{TxHash: txHash("t-ref")}); err != nil {
+		t.Fatal(err)
 	}
-	again, err := repo.History(ctx, id)
+
+	for _, tc := range []struct {
+		name    string
+		id      string
+		version int32
+		to      string
+	}{
+		{"a draft cannot jump to SUPERSEDED", draft.InvoiceId, dv, "SUPERSEDED"},
+		{"a version in effect cannot go back to DRAFT", done.InvoiceId, ev, "DRAFT"},
+		{"a version in effect cannot be rejected behind the repo's back", done.InvoiceId, ev, "REJECTED"},
+		{"a rejected version cannot be reopened", refused.InvoiceId, rv, "DRAFT"},
+		{"a rejected version cannot take effect", refused.InvoiceId, rv, "EFFECTIVE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := pool.Exec(ctx,
+				`UPDATE invoices_history SET version_status = $3 WHERE invoice_id = $1 AND version = $2`,
+				tc.id, tc.version, tc.to)
+			if !containsCode(err, "SD003") {
+				t.Errorf("err = %v, want SD003", err)
+			}
+		})
+	}
+
+	t.Run("a version is born a DRAFT", func(t *testing.T) {
+		_, err := pool.Exec(ctx, `
+			INSERT INTO invoices_history (
+			  invoice_id, version, org_id, amount, currency, line_count, disputed,
+			  doc_hash, issued_at, tags, kind, lines, metadata, status, version_status
+			) VALUES ($1, 99, $2, 1, 'INR', 0, false, '\x00', NOW(), '{}', 'GOODS',
+			  '[]'::jsonb, '{}'::jsonb, 'CREATED', 'EFFECTIVE')`,
+			draft.InvoiceId, org)
+		if !containsCode(err, "SD003") {
+			t.Errorf("err = %v, want SD003", err)
+		}
+	})
+}
+
+// TestTrailsAppendOnly covers the two columns that record what happened: a
+// step may be added, and what was recorded cannot be edited.
+func TestTrailsAppendOnly(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(again) != len(hist) {
-		t.Errorf("re-applying added versions: %d, want %d", len(again), len(hist))
-	}
-	if again[0].Status != hist[0].Status ||
-		!equalDatePtr(again[0].EffectiveFrom, hist[0].EffectiveFrom) ||
-		!equalDatePtr(again[0].EffectiveTo, hist[0].EffectiveTo) {
-		t.Errorf("re-applying changed the version: %v/%v..%v, was %v/%v..%v",
-			again[0].Status, again[0].EffectiveFrom, again[0].EffectiveTo,
-			hist[0].Status, hist[0].EffectiveFrom, hist[0].EffectiveTo)
+	step(t, ctx, repo, m.InvoiceId, v, registry.Invoice_SELLER_APPROVED)
+
+	for _, tc := range []struct {
+		name, sql, code string
+	}{
+		{"rewriting a transaction",
+			`UPDATE invoices_history SET tx_hashes = ARRAY['\xdead'::bytea] WHERE invoice_id = $1 AND version = $2`,
+			"SD006"},
+		{"dropping a transaction",
+			`UPDATE invoices_history SET tx_hashes = '{}' WHERE invoice_id = $1 AND version = $2`,
+			"SD006"},
+		{"rewriting a decision",
+			`UPDATE invoices_history SET actions = '[{"decision": "INVENTED"}]'::jsonb WHERE invoice_id = $1 AND version = $2`,
+			"SD007"},
+		{"dropping a decision",
+			`UPDATE invoices_history SET actions = '[]'::jsonb WHERE invoice_id = $1 AND version = $2`,
+			"SD007"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := pool.Exec(ctx, tc.sql, m.InvoiceId, v)
+			if !containsCode(err, tc.code) {
+				t.Errorf("err = %v, want %s", err, tc.code)
+			}
+		})
 	}
 
-	// Nor can a current row be given a version that does not exist, or one
-	// whose snapshot it does not carry.
-	_, err = pool.Exec(ctx, `UPDATE invoices SET version = version + 99 WHERE invoice_id = $1`, id)
-	if !containsCode(err, "SD001") {
-		t.Errorf("pointing a current row at a version that does not exist: err = %v, want SD001", err)
+	t.Run("appending is allowed", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, `
+			UPDATE invoices_history
+			   SET tx_hashes = tx_hashes || '\xfeed'::bytea,
+			       actions = actions || '[{"decision": "NOTED"}]'::jsonb
+			 WHERE invoice_id = $1 AND version = $2`, m.InvoiceId, v); err != nil {
+			t.Errorf("appending to both trails: %v", err)
+		}
+	})
+}
+
+// TestCurrentRowCannotDrift is the drift check: the current table is derived
+// data, and a row that does not hold the version it names is refused however
+// it is written.
+func TestCurrentRowCannotDrift(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+	v := newInvoice(t, ctx, repo, m)
+
+	t.Run("an in-place edit of a value", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`UPDATE invoices SET line_count = 11 WHERE invoice_id = $1`, m.InvoiceId)
+		if !containsCode(err, "SD005") {
+			t.Errorf("err = %v, want SD005", err)
+		}
+	})
+
+	t.Run("an in-place edit of a private value", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`UPDATE invoices SET seller_gst = 'XXX' WHERE invoice_id = $1`, m.InvoiceId)
+		if !containsCode(err, "SD005") {
+			t.Errorf("err = %v, want SD005", err)
+		}
+	})
+
+	t.Run("naming a version that does not exist", func(t *testing.T) {
+		_, err := pool.Exec(ctx,
+			`UPDATE invoices SET version = 99 WHERE invoice_id = $1`, m.InvoiceId)
+		if !containsCode(err, "SD001") {
+			t.Errorf("err = %v, want SD001", err)
+		}
+	})
+
+	t.Run("naming a version that is not in effect", func(t *testing.T) {
+		next := proto.Clone(m).(*registry.Invoice)
+		next.LineCount = 5
+		v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = pool.Exec(ctx,
+			`UPDATE invoices SET version = $2 WHERE invoice_id = $1`, m.InvoiceId, v2)
+		if !containsCode(err, "SD005") {
+			t.Errorf("err = %v, want SD005", err)
+		}
+		if err := repo.DiscardDraft(ctx, m.InvoiceId, v2); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// The row is still the version that took effect.
+	cur, err := repo.Get(ctx, m.InvoiceId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Version != v || cur.Invoice.LineCount != m.LineCount {
+		t.Errorf("the current row drifted: version %d, line_count %d", cur.Version, cur.Invoice.LineCount)
 	}
 }
 
-// equalDatePtr compares two optional dates, nil included.
-func equalDatePtr(a, b *time.Time) bool {
-	switch {
-	case a == nil && b == nil:
-		return true
-	case a == nil || b == nil:
-		return false
+// TestDiscardDraft is the one thing that removes a row from the history, and
+// it only ever removes a draft.
+func TestDiscardDraft(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return a.Equal(*b)
+	if err := repo.DiscardDraft(ctx, m.InvoiceId, v); err != nil {
+		t.Fatal(err)
+	}
+	if n := countVersions(t, ctx, repo, m.InvoiceId); n != 0 {
+		t.Errorf("%d versions after discarding the only draft, want 0", n)
+	}
+
+	// The number goes back to the next proposal, so the numbers this
+	// organisation allocates stay the ones the chain will carry.
+	again, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != v {
+		t.Errorf("the next proposal is version %d, want %d back", again, v)
+	}
+
+	if err := repo.ApplyStep(ctx, m.InvoiceId, again, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("disc")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DiscardDraft(ctx, m.InvoiceId, again); !errors.Is(err, sdm.ErrNotDraft) {
+		t.Errorf("discarding a version in effect: %v, want ErrNotDraft", err)
+	}
+}
+
+// TestStaleDraft is the check that keeps a draft from quietly discarding a
+// change that took effect while it was being decided on.
+//
+// One draft per object is what makes it unreachable today: the only way the
+// object can move is a draft taking effect, and there is only one. The check
+// is there because that is the invariant the layout rests on rather than a
+// consequence of it — widen the open-draft index to (id, field_group) and the
+// situation becomes ordinary — so the test builds it by hand, which is the
+// only way to build it at all.
+func TestStaleDraft(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	repo := registry.NewInvoiceRepo(pool)
+	m := sampleInvoice(uniqueID("inv"), newOrg(t))
+	v1 := newInvoice(t, ctx, repo, m)
+
+	next := proto.Clone(m).(*registry.Invoice)
+	next.LineCount = 2
+	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, m, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A draft's data is editable, base_version included, so this is a write
+	// the guard allows: it says the draft was a change to a version that is
+	// not the one in effect.
+	if _, err := pool.Exec(ctx, `
+		UPDATE invoices_history SET base_version = 99
+		 WHERE invoice_id = $1 AND version = $2`, m.InvoiceId, v2); err != nil {
+		t.Fatal(err)
+	}
+
+	err = repo.ApplyStep(ctx, m.InvoiceId, v2, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("stale")})
+	if !errors.Is(err, sdm.ErrStale) {
+		t.Fatalf("taking a draft effective that was based on another version: %v, want ErrStale", err)
+	}
+
+	// And nothing moved: the whole step is one transaction.
+	cur, err := repo.Get(ctx, m.InvoiceId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Version != v1 {
+		t.Errorf("the current row holds version %d, want %d", cur.Version, v1)
+	}
+	version, err := repo.GetVersion(ctx, m.InvoiceId, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version.VersionStatus != sdm.StatusDraft {
+		t.Errorf("the draft is %q, want DRAFT still", version.VersionStatus)
+	}
+	if len(version.Actions) != 0 {
+		t.Errorf("%d actions on the refused step, want none: it was rolled back", len(version.Actions))
+	}
+}
+
+// TestMarkersDecideTheOutcome reads the markers off both fixtures' status
+// enums. Invoice has one value of each kind; Mandate has one that finishes a
+// workflow and two that end it, and the one that finishes is not the last
+// declared — so nothing can be inferring the outcome from the order.
+func TestMarkersDecideTheOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		status registry.Invoice_Status
+		want   sdm.StepOutcome
+	}{
+		{registry.Invoice_STATUS_UNSPECIFIED, sdm.StepOngoing},
+		{registry.Invoice_CREATED, sdm.StepOngoing},
+		{registry.Invoice_SELLER_APPROVED, sdm.StepOngoing},
+		{registry.Invoice_BUYER_APPROVED, sdm.StepEffective},
+		{registry.Invoice_REFUSED, sdm.StepRejected},
+	} {
+		if got := registry.InvoiceStepOutcome(tc.status); got != tc.want {
+			t.Errorf("InvoiceStepOutcome(%s) = %s, want %s", tc.status, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		state registry.Mandate_State
+		want  sdm.StepOutcome
+	}{
+		{registry.Mandate_REQUESTED, sdm.StepOngoing},
+		{registry.Mandate_ACTIVE, sdm.StepEffective},
+		{registry.Mandate_DECLINED, sdm.StepRejected},
+		{registry.Mandate_WITHDRAWN, sdm.StepRejected},
+	} {
+		if got := registry.MandateStepOutcome(tc.state); got != tc.want {
+			t.Errorf("MandateStepOutcome(%s) = %s, want %s", tc.state, got, tc.want)
+		}
+	}
+}
+
+// TestMandateLifecycle drives the second marked entity end to end, so the
+// generated code is exercised for an enum whose markers sit elsewhere — and
+// for an entity whose foreign key points at an unversioned one.
+func TestMandateLifecycle(t *testing.T) {
+	ctx := ctxActor(t, "alice", "acme")
+	ledgers := registry.NewLedgerRepo(pool)
+	mandates := registry.NewMandateRepo(pool)
+
+	ledgerID := uniqueID("ledger")
+	if err := ledgers.Insert(ctx, &registry.Ledger{
+		LedgerId:   ledgerID,
+		AccountRef: "acct-1",
+		OrgId:      newOrg(t),
+		Label:      uniqueID("Label"),
+		Currency:   "INR",
+		Balance:    10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	id := uniqueID("mandate")
+	holder := "Holder One"
+	m := &registry.Mandate{
+		MandateId:  id,
+		LedgerId:   ledgerID,
+		StatusNote: "requested by the buyer",
+		Holder:     &holder,
+		State:      registry.Mandate_REQUESTED,
+	}
+	v, err := mandates.ProposeVersion(ctx, id, m, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// WITHDRAWN ends the workflow without the version taking effect.
+	if err := mandates.ApplyStep(ctx, id, v, registry.Mandate_WITHDRAWN, nil,
+		sdm.Action{TxHash: txHash("mandate-w")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mandates.Get(ctx, id); err == nil {
+		t.Error("a withdrawn mandate has a current row")
+	}
+
+	// And a second attempt goes through.
+	v2, err := mandates.ProposeVersion(ctx, id, m, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mandates.ApplyStep(ctx, id, v2, registry.Mandate_ACTIVE, nil,
+		sdm.Action{TxHash: txHash("mandate-a")}); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := mandates.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.Mandate.State != registry.Mandate_ACTIVE {
+		t.Errorf("state is %s, want ACTIVE", cur.Mandate.State)
+	}
+	if cur.Mandate.Holder == nil || *cur.Mandate.Holder != holder {
+		t.Errorf("holder is %v, want %q: the private tier is on the current row", cur.Mandate.Holder, holder)
+	}
 }

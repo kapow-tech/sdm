@@ -19,9 +19,8 @@ const benchCount = 20000
 
 // The work in progress the with-open reads have to find among those 20k: a
 // change under review on top of an object already in effect, an object whose
-// first version has never been applied, and one whose only version was
-// rejected. They are the three cases ListWithOpen exists for, and the
-// proportion is the realistic one — most objects are settled.
+// first version has never taken effect, and one whose only version was
+// rejected. The proportion is the realistic one — most objects are settled.
 const (
 	benchOpenChanges  = 200
 	benchOpenOnly     = 100
@@ -29,8 +28,11 @@ const (
 )
 
 // benchWithOpenCount is how many objects a ListWithOpen over the seeded set
-// returns: the applied ones plus those that have never been in effect.
-const benchWithOpenCount = benchCount + benchOpenOnly + benchRejectedOnly
+// returns: the applied ones plus those with a draft still going through its
+// workflow. The rejected ones are in neither — nothing is in effect on them
+// and nothing is under way — which is what makes them worth seeding: they are
+// rows the read has to not look at.
+const benchWithOpenCount = benchCount + benchOpenOnly
 
 // benchBudget is what a read of a typed table should cost. The chain layout
 // answered the same three questions in 2–7 seconds, by rebuilding every object
@@ -59,16 +61,13 @@ func seedBench(tb testing.TB) string {
 		repo := registry.NewOrganisationRepo(pool)
 		actorCtx := sdm.CtxWithActor(ctx, "bench")
 		m := &registry.Organisation{OrgId: orgID, Name: uniqueID("BenchOrg"), Country: "IN", Active: true}
-		v, err := repo.Propose(actorCtx, m, 0, sdm.StatusInApproval)
+		v, err := repo.ProposeVersion(actorCtx, orgID, m)
 		if err != nil {
 			benchErr = fmt.Errorf("seeding the organisation: %w", err)
 			return
 		}
-		if err := repo.SetStatus(actorCtx, orgID, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-			benchErr = err
-			return
-		}
-		if err := repo.Apply(actorCtx, orgID, v); err != nil {
+		if err := repo.ApplyStep(actorCtx, orgID, v, sdm.StepEffective, nil,
+			sdm.Action{Decision: "REGISTERED"}); err != nil {
 			benchErr = err
 			return
 		}
@@ -76,13 +75,16 @@ func seedBench(tb testing.TB) string {
 		prefix := uniqueID("bench")
 		// issued_at spreads over benchCount minutes, so ordering by it is a
 		// total order and a page of it is a real index scan.
+		// Inserted as drafts, because that is the only way a version can be
+		// inserted: the guard refuses one born in any other status. The next
+		// statement takes them effective, which is the move that is allowed.
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO invoices_history (
 			  invoice_id, version, base_version,
 			  seller_gst, buyer_name, org_id, amount, currency, line_count,
 			  note, disputed, doc_hash, issued_at, settled_at, tags, kind,
-			  total, lines, metadata,
-			  status, source, proposed_by, proposed_at
+			  total, lines, metadata, status,
+			  source, proposed_by, proposed_at
 			)
 			SELECT $1 || '-' || g, 1, NULL,
 			  'GST' || $1 || '-' || g, 'Buyer ' || g, $2,
@@ -90,55 +92,52 @@ func seedBench(tb testing.TB) string {
 			  NULL, false, decode(lpad(to_hex(g), 8, '0'), 'hex'),
 			  TIMESTAMPTZ '2026-01-01 00:00:00Z' + (g * INTERVAL '1 minute'), NULL,
 			  ARRAY['bench'], 'GOODS',
-			  NULL, '[]'::jsonb, '{"seeded": true}'::jsonb,
-			  'APPROVED', 'USER', 'bench', NOW()
+			  NULL, '[]'::jsonb, '{"seeded": true}'::jsonb, 'BUYER_APPROVED',
+			  'USER', 'bench', NOW()
 			FROM generate_series(1, $3) g`, prefix, orgID, benchCount); err != nil {
 			benchErr = fmt.Errorf("seeding history: %w", err)
 			return
 		}
-		// Inserting the shared rows is what the apply trigger promotes the
-		// versions on; the private rows then find the version already in
-		// effect and only carry it.
+		if _, err := pool.Exec(ctx, `
+			UPDATE invoices_history
+			   SET version_status = 'EFFECTIVE', effective_from = CURRENT_DATE
+			 WHERE invoice_id LIKE $1 || '-%' AND version = 1`, prefix); err != nil {
+			benchErr = fmt.Errorf("taking the seeded versions effective: %w", err)
+			return
+		}
+		// One row per object, both tiers together, copied from the version it
+		// holds — which is what invoices_check_version insists on.
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO invoices (
-			  invoice_id, org_id, amount, currency, line_count, note, disputed,
-			  doc_hash, issued_at, settled_at, tags, kind, total, lines, metadata,
-			  version, tx_hash, remark
+			  invoice_id, seller_gst, buyer_name, org_id, amount, currency,
+			  line_count, note, disputed, doc_hash, issued_at, settled_at, tags,
+			  kind, total, lines, metadata, status, version
 			)
-			SELECT h.invoice_id, h.org_id, h.amount, h.currency, h.line_count, h.note,
-			  h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind,
-			  h.total, h.lines, h.metadata, h.version,
-			  h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
+			SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.org_id, h.amount,
+			  h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at,
+			  h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.status,
+			  h.version
 			FROM invoices_history h WHERE h.invoice_id LIKE $1 || '-%'`, prefix); err != nil {
-			benchErr = fmt.Errorf("seeding the shared tier: %w", err)
+			benchErr = fmt.Errorf("seeding the current rows: %w", err)
 			return
 		}
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO invoices_private (invoice_id, seller_gst, buyer_name, version)
-			SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.version
-			FROM invoices_history h WHERE h.invoice_id LIKE $1 || '-%'`, prefix); err != nil {
-			benchErr = fmt.Errorf("seeding the private tier: %w", err)
-			return
-		}
-		// Work in progress, so the with-open reads have something to merge:
-		// a change under review on top of an object already in effect, an
-		// object whose first version has never been applied, and one whose
-		// only version was rejected. Their issued_at values fall inside the
-		// range the applied objects cover, so ordering by it interleaves the
-		// two sides rather than putting one after the other.
+		// Work in progress, so the with-open reads have something to merge.
+		// Their issued_at values fall inside the range the applied objects
+		// cover, so ordering by it interleaves the two sides rather than
+		// putting one after the other.
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO invoices_history (
 			  invoice_id, version, base_version,
 			  seller_gst, buyer_name, org_id, amount, currency, line_count,
 			  note, disputed, doc_hash, issued_at, settled_at, tags, kind,
-			  total, lines, metadata,
-			  status, source, proposed_by, proposed_at
+			  total, lines, metadata, status,
+			  source, proposed_by, proposed_at
 			)
 			SELECT h.invoice_id, 2, 1,
 			  h.seller_gst, h.buyer_name, h.org_id, h.amount + 1, h.currency,
 			  h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at,
 			  h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata,
-			  'IN_APPROVAL', 'USER', 'bench', NOW()
+			  'SELLER_APPROVED', 'USER', 'bench', NOW()
 			FROM invoices_history h
 			WHERE h.version = 1
 			  AND h.invoice_id IN (SELECT $1 || '-' || g FROM generate_series(1, $2) g)`,
@@ -151,7 +150,7 @@ func seedBench(tb testing.TB) string {
 			status string
 			count  int
 		}{
-			{"open", "IN_APPROVAL", benchOpenOnly},
+			{"open", "DRAFT", benchOpenOnly},
 			{"rej", "REJECTED", benchRejectedOnly},
 		} {
 			if _, err := pool.Exec(ctx, `
@@ -159,8 +158,8 @@ func seedBench(tb testing.TB) string {
 				  invoice_id, version, base_version,
 				  seller_gst, buyer_name, org_id, amount, currency, line_count,
 				  note, disputed, doc_hash, issued_at, settled_at, tags, kind,
-				  total, lines, metadata,
-				  status, source, proposed_by, proposed_at
+				  total, lines, metadata, status,
+				  source, proposed_by, proposed_at
 				)
 				SELECT $1 || '-' || $2 || '-' || g, 1, NULL,
 				  'GST' || $1 || '-' || $2 || '-' || g, 'Buyer ' || g, $3,
@@ -168,20 +167,24 @@ func seedBench(tb testing.TB) string {
 				  NULL, false, decode(lpad(to_hex(g), 8, '0'), 'hex'),
 				  TIMESTAMPTZ '2026-01-01 00:00:00Z' + (g * 97 * INTERVAL '1 minute'), NULL,
 				  ARRAY['bench'], 'GOODS',
-				  NULL, '[]'::jsonb, '{"seeded": true}'::jsonb,
-				  $4, 'USER', 'bench', NOW()
-				FROM generate_series(1, $5) g`,
-				prefix, side.tag, orgID, side.status, side.count); err != nil {
+				  NULL, '[]'::jsonb, '{"seeded": true}'::jsonb, 'CREATED',
+				  'USER', 'bench', NOW()
+				FROM generate_series(1, $4) g`,
+				prefix, side.tag, orgID, side.count); err != nil {
 				benchErr = fmt.Errorf("seeding the %s objects: %w", side.tag, err)
 				return
 			}
+			if side.status == "DRAFT" {
+				continue
+			}
+			if _, err := pool.Exec(ctx, `
+				UPDATE invoices_history SET version_status = $2
+				 WHERE invoice_id LIKE $1 || '-rej-%'`, prefix, side.status); err != nil {
+				benchErr = fmt.Errorf("rejecting the %s objects: %w", side.tag, err)
+				return
+			}
 		}
-		// VACUUM as well as ANALYZE. A bulk INSERT leaves the visibility map
-		// unset, which no table a real workload has been running against
-		// looks like: until it is set, Postgres cannot answer a primary-key
-		// test from the index alone, and the plans it picks for the with-open
-		// reads are the ones it would pick for a table it has never seen.
-		if _, err := pool.Exec(ctx, "VACUUM (ANALYZE) invoices, invoices_private, invoices_history"); err != nil {
+		if _, err := pool.Exec(ctx, "VACUUM (ANALYZE) invoices, invoices_history"); err != nil {
 			benchErr = err
 			return
 		}
@@ -272,48 +275,60 @@ func TestReadBudget(t *testing.T) {
 	}
 }
 
-// TestApplyStatementBudget counts the statements one Apply sends. Five is the
-// budget: begin, the probe that decides what applying this version means, the
-// write to each current table, commit — five for this entity, because the
-// snapshot is copied inside the database rather than sent back down and the
-// promotion happens in a trigger rather than in further round trips.
-func TestApplyStatementBudget(t *testing.T) {
+// TestStepStatementBudget counts the statements each shape of step sends.
+//
+// A step is one round trip plus what the shape of it needs. The finishing step
+// is the expensive one, and all of it is work that has to happen: the draft
+// takes effect, the version it replaces is closed, and the current row is
+// written — from the history row, inside the database, so the values never
+// come back down the wire.
+func TestStepStatementBudget(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
 	orgID := newOrg(t)
 
 	// Warm up on an object of its own: a connection that has not run these
 	// statements before pays for describing them.
-	warm := sampleInvoice(uniqueID("inv"), orgID)
-	applyNew(t, ctx, repo, warm)
+	newInvoice(t, ctx, repo, sampleInvoice(uniqueID("inv"), orgID))
 
 	m := sampleInvoice(uniqueID("inv"), orgID)
-	v, err := repo.Propose(ctx, m, 0, sdm.StatusInApproval)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.SetStatus(ctx, m.InvoiceId, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatal(err)
-	}
 
-	queries.Store(0)
-	if err := repo.Apply(ctx, m.InvoiceId, v); err != nil {
-		t.Fatal(err)
-	}
-	sent := queries.Load()
-	t.Logf("Apply sent %d statements (begin, probe, %s, %s, commit)", sent, "invoices", "invoices_private")
-	if sent > 5 {
-		t.Errorf("Apply sent %d statements, want at most 5", sent)
-	}
-
-	// A replay of a version that is already in effect sends no more than the
-	// same five, and one that is superseded stops after the probe.
-	queries.Store(0)
-	if err := repo.Apply(ctx, m.InvoiceId, v); err != nil {
-		t.Fatal(err)
-	}
-	if replayed := queries.Load(); replayed > 5 {
-		t.Errorf("replaying an applied version sent %d statements, want at most 5", replayed)
+	for _, tc := range []struct {
+		name   string
+		budget int64
+		what   string
+		run    func() error
+	}{
+		{"an ordinary step", 4, "begin, probe, the step, commit", func() error {
+			return repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_SELLER_APPROVED, nil,
+				sdm.Action{TxHash: txHash("budget-1")})
+		}},
+		{"the step that finishes the workflow", 8,
+			"begin, probe, the step, the version in effect, promote, supersede, the current row, commit",
+			func() error {
+				return repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+					sdm.Action{TxHash: txHash("budget-2")})
+			}},
+		{"the same event again", 3, "begin, probe, commit", func() error {
+			return repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+				sdm.Action{TxHash: txHash("budget-2")})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queries.Store(0)
+			if err := tc.run(); err != nil {
+				t.Fatal(err)
+			}
+			sent := queries.Load()
+			t.Logf("%s sent %d statements (%s)", tc.name, sent, tc.what)
+			if sent > tc.budget {
+				t.Errorf("sent %d statements, want at most %d", sent, tc.budget)
+			}
+		})
 	}
 }
 

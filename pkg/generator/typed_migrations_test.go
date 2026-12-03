@@ -37,6 +37,9 @@ func TestTypedNoProtoChangeNoMigration(t *testing.T) {
 // so adding one has to reach both in the same migration. A migration that
 // added it to only one would leave the snapshot unable to hold the value the
 // current row is supposed to get.
+//
+// Both tiers take the same two tables. (sdm.pii) says who holds a column's
+// values, not where the column lives.
 func TestTypedAddFieldTouchesEveryTable(t *testing.T) {
 	cases := []struct {
 		name string
@@ -57,7 +60,7 @@ func TestTypedAddFieldTouchesEveryTable(t *testing.T) {
 			file:    "billing/billing.proto",
 			message: "Invoice",
 			field:   `  string buyer_phone = 20 [(sdm.pii) = true];`,
-			tables:  []string{"invoices_private", "invoices_history"},
+			tables:  []string{"invoices", "invoices_history"},
 		},
 		{
 			name:    "field of a shared-only entity",
@@ -98,9 +101,9 @@ func TestTypedAddFieldTouchesEveryTable(t *testing.T) {
 					t.Errorf("the migration does not add %s to %s:\n%s", col, table, up)
 				}
 			}
-			// And nowhere else: a shared field has no business on the private
-			// tier, nor a pii field on the shared one.
-			for _, table := range []string{"invoices", "invoices_private", "organisations", "reminders"} {
+			// And nowhere else: one entity's field has no business on
+			// another's tables.
+			for _, table := range []string{"invoices", "organisations", "reminders"} {
 				if contains(tc.tables, table) {
 					continue
 				}
@@ -296,9 +299,9 @@ func TestTypedVersioningSwitchMigrates(t *testing.T) {
 		up, _, _ := strings.Cut(plan.Files[0].Content, "-- +goose Down")
 		for _, want := range []string{
 			"DROP TABLE IF EXISTS reminders_history",
-			"DROP TRIGGER IF EXISTS reminders_apply_version_trigger ON reminders",
+			"DROP TRIGGER IF EXISTS reminders_check_version_trigger ON reminders",
 			"DROP TRIGGER IF EXISTS reminders_history_guard_trigger ON reminders_history",
-			"DROP FUNCTION IF EXISTS reminders_apply_version()",
+			"DROP FUNCTION IF EXISTS reminders_check_version()",
 			"DROP FUNCTION IF EXISTS reminders_history_guard()",
 			"ALTER TABLE reminders DROP COLUMN version",
 		} {
@@ -323,7 +326,7 @@ func TestTypedVersioningSwitchMigrates(t *testing.T) {
 		up, _, _ := strings.Cut(plan.Files[0].Content, "-- +goose Down")
 		for _, want := range []string{
 			"CREATE TABLE IF NOT EXISTS reminders_history",
-			"CREATE TRIGGER reminders_apply_version_trigger",
+			"CREATE TRIGGER reminders_check_version_trigger",
 			"CREATE TRIGGER reminders_history_guard_trigger",
 			"ALTER TABLE reminders ADD COLUMN version INTEGER NOT NULL",
 		} {

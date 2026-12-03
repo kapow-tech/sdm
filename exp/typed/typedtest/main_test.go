@@ -21,6 +21,7 @@ package typedtest
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -188,37 +189,67 @@ func uniqueID(prefix string) string {
 	return fmt.Sprintf("%s-%s-%d", prefix, runTag, ids.Add(1))
 }
 
-// ctxActor is a context naming who is acting, which is where Propose and
-// SetStatus read proposed_by and the action's actor from.
+// ctxActor is a context naming who is acting, which is where ProposeVersion
+// reads proposed_by from and ApplyStep the action's actor.
 func ctxActor(t *testing.T, actor, org string) context.Context {
 	t.Helper()
 	return sdm.CtxWithActorOrg(sdm.CtxWithActor(context.Background(), actor), org)
 }
 
-// newOrg proposes, approves and applies one Organisation, and returns its id
+// newOrg proposes one Organisation and takes it into effect, returning its id
 // at version 1. Several tests need an Organisation to point a foreign key at.
+//
+// Organisation has no (sdm.app_status) field, so its ApplyStep is the one that
+// takes the outcome itself: there is no status column whose values could carry
+// the markers.
 func newOrg(t *testing.T) string {
 	t.Helper()
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewOrganisationRepo(pool)
 	id := uniqueID("org")
 	m := &registry.Organisation{OrgId: id, Name: uniqueID("Name"), Country: "IN", Active: true}
-	v, err := repo.Propose(ctx, m, 0, sdm.StatusDraft)
+	v, err := repo.ProposeVersion(ctx, id, m)
 	if err != nil {
 		t.Fatalf("propose: %v", err)
 	}
-	mustSetStatus(t, ctx, repo, id, v, sdm.StatusInApproval)
-	mustSetStatus(t, ctx, repo, id, v, sdm.StatusApproved)
-	if err := repo.Apply(ctx, id, v); err != nil {
-		t.Fatalf("apply: %v", err)
+	if err := repo.ApplyStep(ctx, id, v, sdm.StepEffective, nil,
+		sdm.Action{Decision: "REGISTERED", TxHash: txHash("org", id, v)}); err != nil {
+		t.Fatalf("apply step: %v", err)
 	}
 	return id
 }
 
-func mustSetStatus(t *testing.T, ctx context.Context, repo *registry.OrganisationRepo, id string, v int32, s sdm.ProposalStatus) {
+// txHash makes a transaction hash out of what produced it, so every step a
+// test records has one of its own. ApplyStep is idempotent on the hash, and a
+// test that reused one would find its second step quietly doing nothing.
+func txHash(parts ...any) []byte {
+	sum := sha256.Sum256([]byte(fmt.Sprint(parts...)))
+	return sum[:8]
+}
+
+// newInvoice proposes one Invoice and takes it into effect, returning the
+// version it is at. The step that finishes the workflow writes BUYER_APPROVED,
+// which is the value Invoice.Status marks (sdm.effective).
+func newInvoice(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, m *registry.Invoice) int32 {
 	t.Helper()
-	if err := repo.SetStatus(ctx, id, v, s, sdm.Action{Remark: "ok"}); err != nil {
-		t.Fatalf("set status %s: %v", s, err)
+	v, err := repo.ProposeVersion(ctx, m.InvoiceId, m, m)
+	if err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{Decision: "APPROVED", TxHash: txHash("inv", m.InvoiceId, v)}); err != nil {
+		t.Fatalf("apply step: %v", err)
+	}
+	return v
+}
+
+// step records one ordinary step on a version: the application's status moves
+// and the version's own lifecycle does not.
+func step(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo, id string, v int32, status registry.Invoice_Status) {
+	t.Helper()
+	if err := repo.ApplyStep(ctx, id, v, status, nil,
+		sdm.Action{Decision: status.String(), TxHash: txHash("step", id, v, status)}); err != nil {
+		t.Fatalf("apply step %s: %v", status, err)
 	}
 }
 
@@ -251,6 +282,7 @@ func sampleInvoice(id, orgID string) *registry.Invoice {
 		Total:     &registry.Money{Amount: "100", Currency: "INR"},
 		Lines:     []*registry.Money{{Amount: "60", Currency: "INR"}, {Amount: "40", Currency: "INR"}},
 		Metadata:  `{"channel": "api"}`,
+		Status:    registry.Invoice_CREATED,
 	}
 }
 

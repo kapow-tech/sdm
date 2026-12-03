@@ -85,6 +85,21 @@ message Invoice {
     SERVICES = 2;
   }
 
+  // Status is the application's own status — what an invoice is doing, as the
+  // application understands it. sdm neither defines these values nor enforces
+  // an order between them; what it reads is the two markers, which say which
+  // of them end a version's workflow.
+  //
+  // The field is called status. That name is free because sdm's own lifecycle
+  // column is version_status.
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    CREATED = 1;
+    SELLER_APPROVED = 2;
+    BUYER_APPROVED = 3 [(sdm.effective) = true];
+    REFUSED = 4 [(sdm.rejected) = true];
+  }
+
   string invoice_id = 1 [(sdm.primary_key) = true];
 
   string seller_gst = 2 [(sdm.pii) = true, (sdm.query_index) = true];
@@ -104,15 +119,28 @@ message Invoice {
   optional Money total = 15;
   repeated Money lines = 16;
   string metadata   = 17 [(sdm.json) = true];
+  Status status     = 18 [(sdm.app_status) = true];
 }
 
 // Mandate is versioned and points at an unversioned entity: the foreign key
 // the other way round from Ledger's.
 message Mandate {
+  // Marked the other way round from Invoice.Status: here the value that ends a
+  // workflow successfully is not the last one declared, and there are two ways
+  // for it to end badly.
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    REQUESTED = 1;
+    ACTIVE = 2 [(sdm.effective) = true];
+    DECLINED = 3 [(sdm.rejected) = true];
+    WITHDRAWN = 4 [(sdm.rejected) = true];
+  }
+
   string mandate_id  = 1 [(sdm.primary_key) = true];
   string ledger_id   = 2 [(sdm.references) = "Ledger.ledger_id"];
   string status_note = 3;
   optional string holder = 4 [(sdm.pii) = true];
+  State  state       = 5 [(sdm.app_status) = true];
 }
 `
 

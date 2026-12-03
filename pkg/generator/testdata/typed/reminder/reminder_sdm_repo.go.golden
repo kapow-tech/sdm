@@ -21,6 +21,10 @@ import (
 //
 //   reminders               the version in effect, one row per object
 //   reminders_history       every version, as a full typed snapshot
+//
+// Both tables carry both tiers. ApplyStep is the only write to reminders:
+// it is derived from the history, and reminders_check_version refuses a row
+// that does not hold the values of the version it names.
 // ──────────────────────────────────────────────────────────────────────
 
 // The statements this repo runs. They are the same text as the matching
@@ -35,9 +39,7 @@ const (
        s.priority,
        s.due_at,
        s.payload,
-       s.version,
-       s.tx_hash,
-       s.remark
+       s.version
   FROM reminders s`
 
 	reminderCountSelectSQL = `SELECT COUNT(*)
@@ -49,8 +51,8 @@ const (
 	// statement is built from parts rather than appended to.
 	reminderWithOpenCurrentSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
-  -- against the indexed columns of the current table, so this side of
-  -- the union is an index read and not a scan. Each side is parenthesised
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
   -- because each one carries its own ORDER BY and LIMIT when the page has
   -- a limit to cut them to.
   (
@@ -58,44 +60,36 @@ const (
     FROM reminders s
    WHERE true
 `
-	reminderWithOpenCurrentPendingSQL = `WITH candidates AS (
+	reminderWithOpenCurrentDraftedSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
-  -- against the indexed columns of the current table, so this side of
-  -- the union is an index read and not a scan. Each side is parenthesised
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
   -- because each one carries its own ORDER BY and LIMIT when the page has
   -- a limit to cut them to.
   (
   SELECT s.reminder_id AS reminder_id
     FROM reminders s
-    JOIN (
-      SELECT DISTINCT reminder_id FROM reminders_history
-       WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-    ) hp ON hp.reminder_id = s.reminder_id
+    JOIN reminders_history d
+      ON d.reminder_id = s.reminder_id AND d.version_status = 'DRAFT'
    WHERE true
 `
-	reminderWithOpenPendingHeadSQL = `  )
+	reminderWithOpenDraftHeadSQL = `  )
   UNION ALL
-  -- The objects that have never had a version in effect: the proposal
-  -- waiting on each, or the last one rejected on it. The filter is
-  -- applied twice — once on the history rows, where an index can answer
-  -- it, and once on the row this picked, which is the one whose values
-  -- are shown.
+  -- The objects that have never had a version in effect, shown by the
+  -- draft that is still going through its workflow. One draft per object,
+  -- so the filter here needs no more care than the filter above: there is
+  -- nothing to choose between.
   (
-  SELECT o.reminder_id AS reminder_id
-    FROM (
-      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
-        FROM reminders_history h
-       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-`
-	reminderWithOpenPendingMidSQL = `       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-    ) o
+  SELECT d.reminder_id AS reminder_id
+    FROM reminders_history d
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM reminders c
-       WHERE c.reminder_id = o.reminder_id LIMIT 1
+       WHERE c.reminder_id = d.reminder_id LIMIT 1
     ) cur ON true
-   WHERE cur.in_effect IS NULL
+   WHERE d.version_status = 'DRAFT'
+     AND cur.in_effect IS NULL
 `
-	reminderWithOpenPendingTailSQL = `  )
+	reminderWithOpenDraftTailSQL = `  )
 )
 `
 	reminderWithOpenBodySQL = `SELECT v.reminder_id,
@@ -106,7 +100,6 @@ const (
        v.payload,
        v.version,
        v.open_version,
-       v.open_status,
        v.open_actions,
        v.open_remark
   FROM (
@@ -118,19 +111,12 @@ const (
          CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
          s.version AS version,
          h.version AS open_version,
-         h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN LATERAL (
-      SELECT h.* FROM reminders_history h
-       WHERE h.reminder_id = k.reminder_id
-         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
-       ORDER BY (h.status = 'REJECTED'), h.version DESC
-       LIMIT 1
-    ) h ON true
+    LEFT JOIN reminders_history h
+           ON h.reminder_id = k.reminder_id AND h.version_status = 'DRAFT'
   ) v
  WHERE true
 `
@@ -144,65 +130,56 @@ const (
          CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
          s.version AS version,
          h.version AS open_version,
-         h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN LATERAL (
-      SELECT h.* FROM reminders_history h
-       WHERE h.reminder_id = k.reminder_id
-         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
-       ORDER BY (h.status = 'REJECTED'), h.version DESC
-       LIMIT 1
-    ) h ON true
+    LEFT JOIN reminders_history h
+           ON h.reminder_id = k.reminder_id AND h.version_status = 'DRAFT'
   ) v
  WHERE true
 `
 
 	// Reads the version of one Reminder that is in effect: its typed values,
-	// the version number it holds, and the transaction and remark that
-	// produced it.
+	// and which version they are.
 	getReminderSQL = `SELECT s.reminder_id,
        s.invoice_id,
        s.body,
        s.priority,
        s.due_at,
        s.payload,
-       s.version,
-       s.tx_hash,
-       s.remark
+       s.version
   FROM reminders s
  WHERE s.reminder_id = $1;`
 
 	// One page of the Reminder rows in effect, ordered by primary key.
 	// Repo.List builds on this statement, appending the conditions and the
-	// ORDER BY its filter and order ask for; the column list and the join are
-	// the same, so what a page returns does not depend on how it was narrowed.
+	// ORDER BY its filter and order ask for; the column list is the same, so
+	// what a page returns does not depend on how it was narrowed.
 	listRemindersSQL = `SELECT s.reminder_id,
        s.invoice_id,
        s.body,
        s.priority,
        s.due_at,
        s.payload,
-       s.version,
-       s.tx_hash,
-       s.remark
+       s.version
   FROM reminders s
  ORDER BY s.reminder_id
  LIMIT $1 OFFSET $2;`
 
-	// How many Reminder objects exist. Repo.Count narrows it with the
-	// same conditions List would apply, so a page and its total agree.
+	// How many Reminder objects have a version in effect. Repo.Count
+	// narrows it with the same conditions List would apply, so a page and its
+	// total agree.
 	countRemindersSQL = `SELECT COUNT(*)
   FROM reminders s;`
 
-	// The version in effect together with the open proposal, if there is one.
-	// Both sides are optional: an object whose first version is still a draft
-	// has a proposal and no current row, and an object nobody is editing has a
-	// current row and no proposal. At most one proposal can be open, which is
-	// what reminders_history_one_open enforces.
+	// The version in effect together with the open draft, if there is one.
+	// Both sides are optional: an object whose first version is still going
+	// through its workflow has a draft and no current row, and an object nobody
+	// is changing has a current row and no draft. At most one draft can be
+	// open, which is what reminders_history_one_open enforces — so this join can
+	// match at most one history row and needs no ordering to choose between
+	// them.
 	getReminderWithOpenSQL = `SELECT s.reminder_id,
        s.invoice_id,
        s.body,
@@ -210,8 +187,6 @@ const (
        s.due_at,
        s.payload,
        s.version,
-       s.tx_hash,
-       s.remark,
        h.reminder_id AS open_reminder_id,
        h.version AS open_version,
        h.base_version AS open_base_version,
@@ -220,7 +195,7 @@ const (
        h.priority AS open_priority,
        h.due_at AS open_due_at,
        h.payload AS open_payload,
-       h.status AS open_status,
+       h.version_status AS open_version_status,
        h.effective_from AS open_effective_from,
        h.effective_to AS open_effective_to,
        h.source AS open_source,
@@ -233,7 +208,7 @@ const (
   FROM (SELECT $1::text AS id) k
   LEFT JOIN reminders s ON s.reminder_id = k.id
   LEFT JOIN reminders_history h ON h.reminder_id = k.id
-       AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');`
+       AND h.version_status = 'DRAFT';`
 
 	// One named version of one Reminder, whatever its status.
 	getReminderVersionSQL = `SELECT h.reminder_id,
@@ -244,7 +219,7 @@ const (
        h.priority,
        h.due_at,
        h.payload,
-       h.status,
+       h.version_status,
        h.effective_from,
        h.effective_to,
        h.source,
@@ -257,161 +232,180 @@ const (
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2;`
 
-	// Which version of one Reminder is in effect, and nothing else. The
-	// chain path asks this to check an event's base_version against the version
-	// it would replace. No row means the object has no version in effect yet.
+	// Which version of one Reminder is in effect, under a row lock. It is
+	// what a new draft is numbered after and what a finishing step checks a
+	// draft's base_version against, and the lock is what stops two steps
+	// deciding that at the same time. No row means the object has no version in
+	// effect yet.
 	getReminderCurrentVersionSQL = `SELECT version FROM reminders
- WHERE reminder_id = $1;`
-
-	// Writes a proposal of this organisation's own into the history table: the
-	// full typed snapshot, plus who proposed it and what it
-	// was based on. The status arrives as a parameter, and reminders_history_guard
-	// rejects the two values only the database may assign. actions starts empty
-	// and SetStatus appends to it; tx_hashes starts empty and the chain path
-	// appends to it.
-	insertReminderVersionSQL = `INSERT INTO reminders_history (
-  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, proposed_by, proposed_by_org, remark, source, tx_hashes, proposed_at
-) VALUES (
-  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'USER', '{}', NOW()
-)
-RETURNING version;`
+ WHERE reminder_id = $1
+   FOR UPDATE;`
 
 	// Takes a row lock on the newest version of one Reminder and returns
-	// its number. Propose runs this before it allocates the next version, so
+	// its number. ProposeVersion runs this before it allocates the next one, so
 	// two proposals cannot read the same highest version and compute the same
 	// successor. An object with no history yet locks nothing — there is no row
 	// to lock — and there reminders_history_one_open is what serialises the writers:
-	// the one that loses sees an open proposal.
+	// the one that loses sees an open draft.
 	lockReminderVersionsSQL = `SELECT version FROM reminders_history
  WHERE reminder_id = $1
  ORDER BY version DESC
  LIMIT 1
    FOR UPDATE;`
 
-	// The version of one Reminder in effect, and whether its shared values
-	// are already the ones supplied. ApplyFromChain asks this to tell a replayed
-	// chain change from a real one: equal values mean there is nothing to
-	// record, and different ones mean the version in effect is what the new one
-	// is based on. No row means the object has no version in effect yet.
-	//
-	// Only the shared columns are compared. They are the whole of what travels
-	// on chain; the private tier never does, so an organisation that did not
-	// propose a version holds none of its private values and comparing those
-	// would call every change it receives different.
-	matchReminderCurrentSQL = `SELECT s.version,
-       (s.invoice_id IS NOT DISTINCT FROM $2
-        AND s.body IS NOT DISTINCT FROM $3
-        AND s.priority IS NOT DISTINCT FROM $4
-        AND s.due_at IS NOT DISTINCT FROM $5
-        AND s.payload IS NOT DISTINCT FROM $6) AS matches
-  FROM reminders s
- WHERE s.reminder_id = $1;`
-
-	// What this organisation already holds for one version of a
-	// Reminder, taking a row lock on it: the status it is in, whether the
-	// transaction being recorded is already in its trail, and whether its shared
-	// values are the ones the event carries. RecordFromChain asks this first —
-	// no row means the version is new here and has to be written; a replay means
-	// there is nothing to do; and values that differ mean the two organisations
-	// are not looking at the same proposal.
-	probeReminderChainVersionSQL = `SELECT h.status,
-       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,
-       (h.invoice_id IS NOT DISTINCT FROM $4
-        AND h.body IS NOT DISTINCT FROM $5
-        AND h.priority IS NOT DISTINCT FROM $6
-        AND h.due_at IS NOT DISTINCT FROM $7
-        AND h.payload IS NOT DISTINCT FROM $8) AS matches
-  FROM reminders_history h
- WHERE h.reminder_id = $1 AND h.version = $2
-   FOR UPDATE;`
-
-	// Writes a version that arrived from the chain: the shared values from the
-	// event, source CHAIN, the status the chain says it is in, and the one
-	// transaction that carried it as the start of its trail.
-	recordReminderChainVersionSQL = `INSERT INTO reminders_history (
-  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, status, effective_from, proposed_by, proposed_by_org, remark, tx_hashes, actions, source, proposed_at
+	// Writes a proposal of this organisation's own into the history table: the
+	// full typed snapshot, plus who proposed it and what it
+	// was based on. It is a DRAFT and nothing else — reminders_history_guard refuses
+	// a version inserted in any other status — so nothing about the object in
+	// effect changes until a step says the workflow is over.
+	insertReminderDraftSQL = `INSERT INTO reminders_history (
+  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, effective_from, proposed_by, proposed_by_org, remark, version_status, source, proposed_at
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'DRAFT', 'USER', NOW()
 )
-SELECT k.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CASE WHEN $14::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$14::bytea] END, $15::jsonb, 'CHAIN', NOW()
-  FROM (SELECT $1::text AS id) k
 RETURNING version;`
 
-	// Records one chain step on a version this organisation already holds: the
-	// status it has reached, the transaction appended to its trail and the
-	// decision appended to its actions. The snapshot is not touched — whoever
-	// proposed the version is who holds its values, and reminders_history_guard
-	// would refuse a change to them past DRAFT anyway.
+	// Writes a version this organisation has no row for, from a chain step that
+	// names it. Another organisation proposed it, so the shared values are the
+	// ones the step carries and source is CHAIN.
+	adoptReminderDraftSQL = `INSERT INTO reminders_history (
+  reminder_id, version, base_version, invoice_id, body, priority, due_at, payload, version_status, source, proposed_at
+)
+SELECT k.id, $2, $3, $4, $5, $6, $7, $8, 'DRAFT', 'CHAIN', NOW()
+  FROM (SELECT $1::text AS id) k
+  LEFT JOIN reminders c ON c.reminder_id = k.id
+RETURNING version;`
+
+	// What this organisation holds for one version of a Reminder,
+	// under a row lock: where the version stands, what it was based on, when it
+	// took effect, and whether the transaction now being recorded is already in
+	// its trail.
 	//
-	// The WHERE narrows to the open statuses, so a step can never reopen a
-	// version that was rejected or one the database has already applied.
-	advanceReminderChainVersionSQL = `UPDATE reminders_history
-   SET status = $3,
-       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,
-       actions = actions || $5::jsonb
- WHERE reminder_id = $1
-   AND version = $2
-   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');`
-
-	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
-	// should not hold the version number it was given — the next proposal takes
-	// it instead, so the numbers this organisation allocates stay the ones the
-	// chain will carry. Every other version is kept: a proposal that was
-	// submitted, even one that was rejected, is part of the record.
-	discardReminderDraftSQL = `DELETE FROM reminders_history
- WHERE reminder_id = $1
-   AND version = $2
-   AND status = 'DRAFT';`
-
-	// Moves one version between the statuses the application owns and appends
-	// the decision to actions. Which transitions are legal, who may make them
-	// and how many approvals a change needs are the application's to decide;
-	// the database only keeps the set of values closed and refuses to touch a
-	// version it has already applied.
-	setReminderStatusSQL = `UPDATE reminders_history
-   SET status = $3,
-       actions = actions || $4::jsonb
- WHERE reminder_id = $1
-   AND version = $2
-   AND status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');`
-
-	// What one version's status and effective date are, under a row lock.
-	// Apply asks this before it writes anything, because what it should do
-	// depends on the answer: promote an APPROVED version, rewrite the current
-	// row of one that is already EFFECTIVE — which is how a rebuild restores a
-	// truncated current table — and do nothing at all for a SUPERSEDED one,
-	// which is not the version in effect and must not become it again.
+	// That last column is what makes ApplyStep safe to call twice. A chain event
+	// can arrive again — a replayed stream, a retried handler — and the second
+	// call has to do nothing rather than append a second decision. The trail is
+	// where the hashes are, so the trail is what is asked.
 	//
-	// The lock is the same row reminders_apply_version takes, so the decision
-	// and the write it leads to cannot be separated by another applier.
-	probeReminderAppliedSQL = `SELECT h.status, h.effective_from
+	// No row at all means this organisation has never seen the version: another
+	// organisation proposed it, and AdoptReminderDraft is what writes it.
+	probeReminderVersionSQL = `SELECT h.version_status, h.base_version, h.effective_from,
+       EXISTS (
+         SELECT 1 FROM jsonb_array_elements(h.actions) a
+          WHERE decode(a->>'tx_hash', 'base64') = $3::bytea
+       ) AS replay
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2
    FOR UPDATE;`
 
-	// Writes the shared tier of one approved version into reminders.
-	// The values are copied from the history row inside the database, so the
-	// current row holds exactly what was approved; reminders_apply_version then
-	// checks that the version may take effect and marks it EFFECTIVE, retiring
-	// the one it replaces. Affects no rows when that version does not exist.
-	applyReminderSQL = `INSERT INTO reminders (
-  reminder_id, invoice_id, body, priority, due_at, payload, version, tx_hash, remark
+	// Records a step on a draft that carries no new values: the application's
+	// own status, the decision, and the transaction it was made in.
+	stepReminderDraftSQL = `UPDATE reminders_history
+   SET actions = actions || $3::jsonb,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END
+ WHERE reminder_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';`
+
+	// The same, for a step that carries shared values as well. A draft is the
+	// one place they can change: once a version has taken effect its data is
+	// what took effect, and reminders_history_guard refuses to edit it.
+	stepReminderDraftDataSQL = `UPDATE reminders_history
+   SET invoice_id = $3,
+       body = $4,
+       priority = $5,
+       due_at = $6,
+       payload = $7,
+       actions = actions || $8::jsonb,
+       tx_hashes = CASE WHEN $9::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $9::bytea END
+ WHERE reminder_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';`
+
+	// Records a step on the version in effect. Only the application's own
+	// status and the trail may change here: what the object is doing moves on
+	// without the object's data changing, and changing the data means proposing
+	// a new version.
+	stepReminderEffectiveSQL = `UPDATE reminders_history
+   SET actions = actions || $3::jsonb,
+       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END
+ WHERE reminder_id = $1
+   AND version = $2
+   AND version_status = 'EFFECTIVE';`
+
+	// Takes a draft into effect, and returns the date it takes effect from: the
+	// date the step named, else the date the proposal asked for, else today. The
+	// applier's own date wins so that replaying a chain writes the dates the
+	// events carry rather than the day the replay happens to run on, which is
+	// what lets two organisations that have seen the same events hold the same
+	// periods.
+	//
+	// Returning the date is what the next statement needs: the version this one
+	// replaces is closed exactly where this one opens.
+	promoteReminderVersionSQL = `UPDATE reminders_history
+   SET version_status = 'EFFECTIVE',
+       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+ WHERE reminder_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT'
+RETURNING effective_from;`
+
+	// Retires the version that was in effect, closing its period where the new
+	// one opens. The periods are half-open, so a date is covered by exactly one
+	// version and AsOf has exactly one answer. Affects no rows for the first
+	// version of an object, which replaces nothing.
+	supersedeReminderVersionSQL = `UPDATE reminders_history
+   SET version_status = 'SUPERSEDED', effective_to = $3
+ WHERE reminder_id = $1
+   AND version_status = 'EFFECTIVE'
+   AND version <> $2;`
+
+	// Ends a draft's workflow without it taking effect. The current row is not
+	// touched: nothing about the object in effect changes, because this version
+	// never was in effect. The version is kept — a change that was proposed and
+	// refused is part of the record — and the next proposal gets the next
+	// number.
+	rejectReminderVersionSQL = `UPDATE reminders_history
+   SET version_status = 'REJECTED'
+ WHERE reminder_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';`
+
+	// Writes the current row from the version in effect — every column of
+	// both tiers and the version number, copied from the history row inside the
+	// database. The conflict target is the primary key, so the first version of
+	// an object inserts and every later one updates.
+	//
+	// This is the only write to reminders sdm generates. It affects no rows
+	// unless the version it names is EFFECTIVE, and reminders_check_version refuses
+	// any row that does not hold that version's own values, so the current table
+	// cannot drift from the history it is derived from.
+	upsertReminderCurrentSQL = `INSERT INTO reminders (
+  reminder_id, invoice_id, body, priority, due_at, payload, version
 )
-SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version, h.tx_hashes[array_length(h.tx_hashes, 1)], h.remark
+SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.version
   FROM reminders_history h
  WHERE h.reminder_id = $1 AND h.version = $2
-   AND h.status IN ('APPROVED', 'EFFECTIVE')
+   AND h.version_status = 'EFFECTIVE'
     ON CONFLICT (reminder_id) DO UPDATE SET
        invoice_id = EXCLUDED.invoice_id,
        body = EXCLUDED.body,
        priority = EXCLUDED.priority,
        due_at = EXCLUDED.due_at,
        payload = EXCLUDED.payload,
-       version = EXCLUDED.version,
-       tx_hash = EXCLUDED.tx_hash,
-       remark = EXCLUDED.remark;`
+       version = EXCLUDED.version;`
 
-	// Every version of one Reminder, oldest first: the proposals that
-	// were rejected and the drafts that were abandoned as well as the ones that
-	// took effect. Nothing is ever deleted from this table.
+	// Deletes an abandoned draft, and only a draft. A draft that is thrown away
+	// should not hold the version number it was given — the next proposal takes
+	// it instead, so the numbers this organisation allocates stay the ones the
+	// chain will carry. Every version whose workflow ended is kept.
+	discardReminderDraftSQL = `DELETE FROM reminders_history
+ WHERE reminder_id = $1
+   AND version = $2
+   AND version_status = 'DRAFT';`
+
+	// Every version of one Reminder, oldest first: the ones that were
+	// rejected as well as the ones that took effect. Nothing is ever deleted
+	// from this table except a draft nobody finished.
 	listReminderHistorySQL = `SELECT h.reminder_id,
        h.version,
        h.base_version,
@@ -420,7 +414,7 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
        h.priority,
        h.due_at,
        h.payload,
-       h.status,
+       h.version_status,
        h.effective_from,
        h.effective_to,
        h.source,
@@ -435,9 +429,10 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
  ORDER BY h.version;`
 
 	// The version of one Reminder that was in effect on a given date.
-	// Only applied versions have a period, so drafts and rejected proposals are
-	// not candidates. The periods abut and do not overlap, so a date before the
-	// first version returns nothing and any later date returns exactly one row.
+	// Only a version that took effect has a period, so drafts and rejected
+	// versions are not candidates. The periods abut and do not overlap, so a
+	// date before the first version returns nothing and any later date returns
+	// exactly one row.
 	getReminderAsOfSQL = `SELECT h.reminder_id,
        h.version,
        h.base_version,
@@ -446,7 +441,7 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
        h.priority,
        h.due_at,
        h.payload,
-       h.status,
+       h.version_status,
        h.effective_from,
        h.effective_to,
        h.source,
@@ -458,17 +453,16 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
        h.remark
   FROM reminders_history h
  WHERE h.reminder_id = $1
-   AND h.status IN ('EFFECTIVE', 'SUPERSEDED')
+   AND h.version_status IN ('EFFECTIVE', 'SUPERSEDED')
    AND h.effective_from <= $2
    AND (h.effective_to IS NULL OR h.effective_to > $2)
  ORDER BY h.version DESC
  LIMIT 1;`
 
 	// One page of Reminder objects, in effect or not: the values of the
-	// version in effect where there is one, and of the object's open proposal —
-	// or its latest rejected one, for an object that never had a version in
-	// effect — where there is not. One row per object either way, carrying both
-	// version numbers and the proposal's status, actions and remark.
+	// version in effect where there is one, and of the open draft where there is
+	// not. One row per object either way, carrying both version numbers and the
+	// draft's decision trail and remark.
 	//
 	// Repo.ListWithOpen builds on these pieces rather than sending this exact
 	// statement: it puts its filter's conditions inside both of the reads the
@@ -477,8 +471,8 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
 	// indexed reads merged instead of one sort over every object.
 	listRemindersWithOpenSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
-  -- against the indexed columns of the current table, so this side of
-  -- the union is an index read and not a scan. Each side is parenthesised
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
   -- because each one carries its own ORDER BY and LIMIT when the page has
   -- a limit to cut them to.
   (
@@ -487,24 +481,19 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
    WHERE true
   )
   UNION ALL
-  -- The objects that have never had a version in effect: the proposal
-  -- waiting on each, or the last one rejected on it. The filter is
-  -- applied twice — once on the history rows, where an index can answer
-  -- it, and once on the row this picked, which is the one whose values
-  -- are shown.
+  -- The objects that have never had a version in effect, shown by the
+  -- draft that is still going through its workflow. One draft per object,
+  -- so the filter here needs no more care than the filter above: there is
+  -- nothing to choose between.
   (
-  SELECT o.reminder_id AS reminder_id
-    FROM (
-      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
-        FROM reminders_history h
-       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-    ) o
+  SELECT d.reminder_id AS reminder_id
+    FROM reminders_history d
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM reminders c
-       WHERE c.reminder_id = o.reminder_id LIMIT 1
+       WHERE c.reminder_id = d.reminder_id LIMIT 1
     ) cur ON true
-   WHERE cur.in_effect IS NULL
+   WHERE d.version_status = 'DRAFT'
+     AND cur.in_effect IS NULL
   )
 )
 SELECT v.reminder_id,
@@ -515,7 +504,6 @@ SELECT v.reminder_id,
        v.payload,
        v.version,
        v.open_version,
-       v.open_status,
        v.open_actions,
        v.open_remark
   FROM (
@@ -527,19 +515,12 @@ SELECT v.reminder_id,
          CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
          s.version AS version,
          h.version AS open_version,
-         h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN LATERAL (
-      SELECT h.* FROM reminders_history h
-       WHERE h.reminder_id = k.reminder_id
-         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
-       ORDER BY (h.status = 'REJECTED'), h.version DESC
-       LIMIT 1
-    ) h ON true
+    LEFT JOIN reminders_history h
+           ON h.reminder_id = k.reminder_id AND h.version_status = 'DRAFT'
   ) v
  WHERE true
    ORDER BY v.reminder_id
@@ -550,8 +531,8 @@ SELECT v.reminder_id,
 	// cannot disagree about which objects exist.
 	countRemindersWithOpenSQL = `WITH candidates AS (
   -- The objects with a version in effect. The filter is applied here,
-  -- against the indexed columns of the current table, so this side of
-  -- the union is an index read and not a scan. Each side is parenthesised
+  -- against the current table's own indexed columns, so this side of the
+  -- union is an index read and not a scan. Each side is parenthesised
   -- because each one carries its own ORDER BY and LIMIT when the page has
   -- a limit to cut them to.
   (
@@ -560,24 +541,19 @@ SELECT v.reminder_id,
    WHERE true
   )
   UNION ALL
-  -- The objects that have never had a version in effect: the proposal
-  -- waiting on each, or the last one rejected on it. The filter is
-  -- applied twice — once on the history rows, where an index can answer
-  -- it, and once on the row this picked, which is the one whose values
-  -- are shown.
+  -- The objects that have never had a version in effect, shown by the
+  -- draft that is still going through its workflow. One draft per object,
+  -- so the filter here needs no more care than the filter above: there is
+  -- nothing to choose between.
   (
-  SELECT o.reminder_id AS reminder_id
-    FROM (
-      SELECT DISTINCT ON (h.reminder_id) h.reminder_id, h.invoice_id, h.due_at
-        FROM reminders_history h
-       WHERE h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-       ORDER BY h.reminder_id, (h.status = 'REJECTED'), h.version DESC
-    ) o
+  SELECT d.reminder_id AS reminder_id
+    FROM reminders_history d
     LEFT JOIN LATERAL (
       SELECT 1 AS in_effect FROM reminders c
-       WHERE c.reminder_id = o.reminder_id LIMIT 1
+       WHERE c.reminder_id = d.reminder_id LIMIT 1
     ) cur ON true
-   WHERE cur.in_effect IS NULL
+   WHERE d.version_status = 'DRAFT'
+     AND cur.in_effect IS NULL
   )
 )
 SELECT COUNT(*)
@@ -590,19 +566,12 @@ SELECT COUNT(*)
          CASE WHEN s.reminder_id IS NULL THEN h.payload ELSE s.payload END AS payload,
          s.version AS version,
          h.version AS open_version,
-         h.status AS open_status,
          h.actions AS open_actions,
          h.remark AS open_remark
     FROM candidates k
     LEFT JOIN reminders s ON s.reminder_id = k.reminder_id
-    LEFT JOIN LATERAL (
-      SELECT h.* FROM reminders_history h
-       WHERE h.reminder_id = k.reminder_id
-         AND h.status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED')
-         AND (h.status <> 'REJECTED' OR s.reminder_id IS NULL)
-       ORDER BY (h.status = 'REJECTED'), h.version DESC
-       LIMIT 1
-    ) h ON true
+    LEFT JOIN reminders_history h
+           ON h.reminder_id = k.reminder_id AND h.version_status = 'DRAFT'
   ) v
  WHERE true
 ;`
@@ -614,20 +583,16 @@ SELECT COUNT(*)
 type ReminderCurrent struct {
 	// Reminder is the object as reminders holds it.
 	Reminder *Reminder
-	// Version is the history version this row holds.
+	// Version is the history version this row holds. The transactions that
+	// version went through and whatever note travelled with it are on that
+	// history row, not copied here: GetVersion is what reads them.
 	Version int32
-	// TxHash is always nil for Reminder: (sdm.local) means the object never
-	// goes on chain, so no transaction ever produced one of its versions. The
-	// column is there because every entity kind has the same shape.
-	TxHash []byte
-	// Remark is the remark of the version in effect.
-	Remark *string
 }
 
 // ReminderVersion is one row of reminders_history: a full typed snapshot of
-// a Reminder at one version, with the proposal's own bookkeeping.
-// Every version is kept, including the drafts that were abandoned and the
-// proposals that were rejected.
+// a Reminder at one version, with that version's own lifecycle and
+// the trail of what was done to it. Every version is kept, the ones that were
+// rejected included; only a draft nobody finished can be deleted.
 type ReminderVersion struct {
 	// Reminder is the snapshot, as proposed.
 	Reminder *Reminder
@@ -637,7 +602,11 @@ type ReminderVersion struct {
 	// first. Applying checks it against the version in effect, so a proposal
 	// cannot silently overwrite a change made while it was being decided on.
 	BaseVersion *int32
-	Status      sdm.ProposalStatus
+	// VersionStatus is where this version stands in its own lifecycle:
+	// DRAFT, EFFECTIVE, SUPERSEDED or REJECTED. It is not the application's
+	// own status, which is a field of Reminder like any other, and it says
+	// nothing about where a transaction has got to.
+	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
 	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
 	// until the version is applied.
@@ -647,15 +616,16 @@ type ReminderVersion struct {
 	// organisation first learned about from the chain.
 	Source *string
 	// TxHashes is every chain transaction recorded against this version, in
-	// the order they arrived: a version is proposed and then approved, each
-	// step in its own transaction. The current row carries the last of them.
-	// It is append-only — the database refuses a write that rewrites or drops
-	// an entry.
+	// the order they arrived: one per step its workflow went through. It is
+	// append-only — the database refuses a write that rewrites or drops an
+	// entry — so how a version was decided cannot be edited afterwards.
 	TxHashes      [][]byte
 	ProposedBy    *string
 	ProposedByOrg *string
 	ProposedAt    *time.Time
-	// Actions is the decision trail: one entry per SetStatus call.
+	// Actions is the decision trail: one entry per ApplyStep call, each with
+	// its own remark. A decision's note lives there rather than in a field of
+	// the object, so recording a decision never produces a new version.
 	Actions []sdm.Action
 	Remark  *string
 }
@@ -672,8 +642,6 @@ type reminderCurrentRow struct {
 	dueAt      *time.Time
 	payload    []byte
 	version    *int32
-	txHash     []byte
-	remark     *string
 }
 
 // dests returns the scan destinations of reminderCurrentSelectSQL's columns,
@@ -686,7 +654,7 @@ func (r *reminderCurrentRow) dests() []any {
 		&r.priority,
 		&r.dueAt,
 		&r.payload,
-		&r.version, &r.txHash, &r.remark,
+		&r.version,
 	}
 }
 
@@ -718,14 +686,12 @@ func (r *reminderCurrentRow) current() (*ReminderCurrent, error) {
 	return &ReminderCurrent{
 		Reminder: m,
 		Version:  *r.version,
-		TxHash:   r.txHash,
-		Remark:   r.remark,
 	}, nil
 }
 
 // reminderVersionRow is one reminders_history row as it is scanned, with the
 // same nullable-everything rule: GetWithOpen reads it through an outer join
-// too, and an object nobody is editing has no open proposal.
+// too, and an object nobody is changing has no open draft.
 type reminderVersionRow struct {
 	reminderID    *string
 	version       *int32
@@ -735,7 +701,7 @@ type reminderVersionRow struct {
 	priority      *int32
 	dueAt         *time.Time
 	payload       []byte
-	status        *string
+	versionStatus *string
 	effectiveFrom *time.Time
 	effectiveTo   *time.Time
 	source        *string
@@ -757,7 +723,7 @@ func (r *reminderVersionRow) dests() []any {
 		&r.priority,
 		&r.dueAt,
 		&r.payload,
-		&r.status, &r.effectiveFrom, &r.effectiveTo, &r.source,
+		&r.versionStatus, &r.effectiveFrom, &r.effectiveTo, &r.source,
 		&r.txHashes, &r.proposedBy, &r.proposedByOrg, &r.proposedAt,
 		&r.actions, &r.remark,
 	}
@@ -791,15 +757,15 @@ func (r *reminderVersionRow) asVersion() (*ReminderVersion, error) {
 	if err != nil {
 		return nil, err
 	}
-	status := sdm.ProposalStatus("")
-	if r.status != nil {
-		status = sdm.ProposalStatus(*r.status)
+	status := sdm.VersionStatus("")
+	if r.versionStatus != nil {
+		status = sdm.VersionStatus(*r.versionStatus)
 	}
 	return &ReminderVersion{
 		Reminder:      m,
 		Version:       *r.version,
 		BaseVersion:   r.baseVersion,
-		Status:        status,
+		VersionStatus: status,
 		EffectiveFrom: r.effectiveFrom,
 		EffectiveTo:   r.effectiveTo,
 		Source:        r.source,
@@ -824,13 +790,13 @@ type ReminderFilter struct {
 	InvoiceId *string
 	// DueAt matches due_at exactly.
 	DueAt *time.Time
-	// OpenStatus narrows on the status of the proposal ListWithOpen shows
-	// with an object — DRAFT, IN_APPROVAL, APPROVED or REJECTED. Empty
-	// shows every object; naming statuses leaves out the objects whose
-	// shown proposal is not one of them, and so also the ones that have no
-	// proposal at all. List and Count ignore it: they read the current
-	// table, where no proposal is visible.
-	OpenStatus []sdm.ProposalStatus
+	// OpenDraft narrows a with-open read on whether the object has a draft
+	// going through its workflow: true shows only the work in progress,
+	// false only what is settled, and nil — the zero value — shows both.
+	//
+	// List and Count ignore it: they read the current table, where no draft
+	// is visible.
+	OpenDraft *bool
 }
 
 // conditions appends this filter's WHERE clause to b and returns the values to
@@ -860,18 +826,12 @@ func (f ReminderFilter) conditions(b *strings.Builder) []any {
 	return args
 }
 
-// The four places a with-open read applies this filter, as the column
-// names each one uses. They are functions rather than a prefix because the
-// current side reads a private column from the private table and a shared
-// one from the shared table, where the other three have everything under
-// one alias.
-func reminderCurrentColumn(col string) string {
-	return "s." + col
-}
+// The three places a with-open read applies this filter, as the column
+// names each one uses: the current row, the draft the candidates are taken
+// from, and the page itself.
+func reminderCurrentColumn(col string) string { return "s." + col }
 
-func reminderHistoryColumn(col string) string { return "h." + col }
-
-func reminderPendingColumn(col string) string { return "o." + col }
+func reminderDraftColumn(col string) string { return "d." + col }
 
 // withOpenConditions appends this filter's value conditions to b, naming
 // each column the way qual does, and returns args with the values to bind
@@ -879,8 +839,8 @@ func reminderPendingColumn(col string) string { return "o." + col }
 // condition is always an AND and the pieces can be assembled in any
 // combination.
 //
-// The same filter is written into four reads, so the values are bound four
-// times over; args carries the running list, which is what keeps the
+// The same filter is written into three reads, so the values are bound
+// three times over; args carries the running list, which is what keeps the
 // placeholder numbers in step across the pieces.
 func (f ReminderFilter) withOpenConditions(b *strings.Builder, args []any, qual func(string) string) []any {
 	add := func(col string, v any) {
@@ -900,18 +860,16 @@ func (f ReminderFilter) withOpenConditions(b *strings.Builder, args []any, qual 
 }
 
 // openConditions is withOpenConditions over the page itself, where the
-// values are the ones shown whichever table they came from, plus the one
-// condition that can only be applied here: the status of the proposal
-// shown with the object.
+// values are the ones shown whichever side they came from, plus the one
+// condition that can only be applied here: whether the object has a draft.
 func (f ReminderFilter) openConditions(b *strings.Builder, args []any) []any {
 	args = f.withOpenConditions(b, args, func(col string) string { return "v." + col })
-	if len(f.OpenStatus) > 0 {
-		want := make([]string, len(f.OpenStatus))
-		for i, s := range f.OpenStatus {
-			want[i] = string(s)
+	if f.OpenDraft != nil {
+		if *f.OpenDraft {
+			b.WriteString("     AND v.open_version IS NOT NULL\n")
+		} else {
+			b.WriteString("     AND v.open_version IS NULL\n")
 		}
-		args = append(args, want)
-		fmt.Fprintf(b, "     AND v.open_status = ANY($%d)\n", len(args))
 	}
 	return args
 }
@@ -951,17 +909,17 @@ func (o ReminderOrderBy) openColumn() string {
 	return "v.reminder_id"
 }
 
-// pendingColumn is the same column of the history row a with-open read
-// picked for an object that has never had a version in effect. Ordering
-// that side of the read by it is ordering it by the values it will show.
-func (o ReminderOrderBy) pendingColumn() string {
+// draftColumn is the same column of the open draft a with-open read shows
+// an object by when it has never had a version in effect. Ordering that
+// side of the read by it is ordering it by the values it will show.
+func (o ReminderOrderBy) draftColumn() string {
 	switch o {
 	case ReminderOrderByInvoiceId:
-		return "o.invoice_id"
+		return "d.invoice_id"
 	case ReminderOrderByDueAt:
-		return "o.due_at"
+		return "d.due_at"
 	}
-	return "o.reminder_id"
+	return "d.reminder_id"
 }
 
 // ReminderOrder is how a List is sorted.
@@ -1089,25 +1047,24 @@ func (r *ReminderRepo) Count(ctx context.Context, filter ReminderFilter) (int64,
 }
 
 // ReminderListed is one Reminder as ListWithOpen shows it: the values of
-// the version in effect, or of the proposal that is waiting where there is no
-// version in effect yet.
+// the version in effect, or of the draft that is going through its workflow
+// where there is no version in effect yet.
 //
 // Which of the two it is, is what the two version numbers say. Version is set
-// when a version is in effect and OpenVersion when a proposal is waiting;
-// both are set for an object with a pending change, and the values shown are
-// then the ones in effect rather than the proposed ones.
+// when a version is in effect and OpenVersion when a draft is open; both are
+// set for an object with a change under way, and the values shown are then
+// the ones in effect rather than the proposed ones.
 type ReminderListed struct {
 	// Reminder holds the values shown.
 	Reminder *Reminder
 	// Version is the version in effect, nil for an object that has none.
 	Version *int32
-	// OpenVersion is the proposal shown with the object: its open one, or the
-	// latest rejected one where the object never had a version in effect. Nil
-	// when there is neither.
+	// OpenVersion is the draft going through its workflow, nil where there is
+	// none. A version that was rejected is not one: it is kept in the history
+	// and nothing about it is open.
 	OpenVersion *int32
-	// OpenStatus is that proposal's status, empty when there is no proposal.
-	OpenStatus sdm.ProposalStatus
-	// OpenActions is its decision trail, and OpenRemark the note it carries.
+	// OpenActions is the draft's decision trail, and OpenRemark the note it
+	// carries. A decision's own note is on its action, not here.
 	OpenActions []sdm.Action
 	OpenRemark  *string
 }
@@ -1124,7 +1081,6 @@ type reminderListedRow struct {
 	payload     []byte
 	version     *int32
 	openVersion *int32
-	openStatus  *string
 	openActions []byte
 	openRemark  *string
 }
@@ -1139,7 +1095,7 @@ func (r *reminderListedRow) dests() []any {
 		&r.priority,
 		&r.dueAt,
 		&r.payload,
-		&r.version, &r.openVersion, &r.openStatus, &r.openActions, &r.openRemark,
+		&r.version, &r.openVersion, &r.openActions, &r.openRemark,
 	}
 }
 
@@ -1167,15 +1123,10 @@ func (r *reminderListedRow) listed() (*ReminderListed, error) {
 	if err != nil {
 		return nil, err
 	}
-	status := sdm.ProposalStatus("")
-	if r.openStatus != nil {
-		status = sdm.ProposalStatus(*r.openStatus)
-	}
 	return &ReminderListed{
 		Reminder:    m,
 		Version:     r.version,
 		OpenVersion: r.openVersion,
-		OpenStatus:  status,
 		OpenActions: actions,
 		OpenRemark:  r.openRemark,
 	}, nil
@@ -1184,16 +1135,16 @@ func (r *reminderListedRow) listed() (*ReminderListed, error) {
 // reminderWithOpenCandidates writes the two reads a with-open reader takes
 // its objects from and returns the values to bind. side is how many rows each
 // read may return; 0 leaves both uncut, which is what a read without a limit
-// and a read narrowing on the shown proposal's status both need.
+// and a read narrowing on whether there is a draft both need.
 func reminderWithOpenCandidates(b *strings.Builder, filter ReminderFilter, order ReminderOrder, side int32) []any {
 	var args []any
-	// A read that narrows on the shown proposal's status is answered only by
-	// objects that have a proposal, so the current side is joined against
-	// them rather than read whole. It cannot be cut to a page, though: the
-	// status is not on the current row, so which of these objects the filter
-	// keeps is not known until the pending rows are joined on.
-	if len(filter.OpenStatus) > 0 {
-		b.WriteString(reminderWithOpenCurrentPendingSQL)
+	// A read showing only the objects with a draft is answered entirely by
+	// objects that have one, so the current side is joined against the drafts
+	// rather than read whole. It cannot be cut to a page, though: whether an
+	// object has a draft is not on the current row, so which of these objects
+	// the filter keeps is not known until the drafts are joined on.
+	if filter.OpenDraft != nil && *filter.OpenDraft {
+		b.WriteString(reminderWithOpenCurrentDraftedSQL)
 	} else {
 		b.WriteString(reminderWithOpenCurrentSQL)
 	}
@@ -1204,20 +1155,14 @@ func reminderWithOpenCandidates(b *strings.Builder, filter ReminderFilter, order
 		fmt.Fprintf(b, " LIMIT $%d\n", len(args))
 	}
 
-	b.WriteString(reminderWithOpenPendingHeadSQL)
-	// On the history rows, where an index answers it. This can pick a
-	// different row than the unfiltered read would — a rejected proposal
-	// matching the filter where the open one does not — which is why the
-	// same conditions are applied again below, to the row it picked.
-	args = filter.withOpenConditions(b, args, reminderHistoryColumn)
-	b.WriteString(reminderWithOpenPendingMidSQL)
-	args = filter.withOpenConditions(b, args, reminderPendingColumn)
+	b.WriteString(reminderWithOpenDraftHeadSQL)
+	args = filter.withOpenConditions(b, args, reminderDraftColumn)
 	if side > 0 {
-		reminderWithOpenCut(b, order, order.By.pendingColumn(), "o.reminder_id")
+		reminderWithOpenCut(b, order, order.By.draftColumn(), "d.reminder_id")
 		args = append(args, side)
 		fmt.Fprintf(b, " LIMIT $%d\n", len(args))
 	}
-	b.WriteString(reminderWithOpenPendingTailSQL)
+	b.WriteString(reminderWithOpenDraftTailSQL)
 	return args
 }
 
@@ -1243,29 +1188,29 @@ func reminderWithOpenCut(b *strings.Builder, order ReminderOrder, col, pk string
 
 // ListWithOpen reads one page of Reminder objects whether or not they have a
 // version in effect — which List cannot do, because it reads the current
-// table and an object whose first proposal is still open has no row
-// there yet.
+// table and an object whose first version is still going through its workflow
+// has no row there yet.
 //
 // The values shown are the ones in effect where a version is, and the open
-// proposal's where none is; for an object that never had a version in effect
-// and has no open proposal, its latest rejected proposal's. The filter and
-// the order apply to the values as shown, so a page reads the same way
-// whichever table a given row's values came from.
+// draft's where none is. An object whose only version was rejected is in
+// neither: nothing is in effect and nothing is under way. The filter and the
+// order apply to the values as shown, so a page reads the same way whichever
+// side a given row's values came from.
 //
-// ReminderFilter.OpenStatus narrows on the proposal's status, which is how a
-// caller decides what to show: leaving it empty shows everything, and naming
-// statuses hides the objects whose shown proposal is not one of them.
+// ReminderFilter.OpenDraft narrows on whether there is a draft at all,
+// which is how a caller shows only the work in progress, or only what is
+// settled.
 //
-// A page with a limit that does not narrow on the status is read as two
-// indexed, ordered, limited reads merged — the objects in effect and the
-// objects that have never been — so its cost follows the size of the page and
-// not the size of the table.
+// A page with a limit that does not narrow on that is read as two indexed,
+// ordered, limited reads merged — the objects in effect and the objects that
+// have never been — so its cost follows the size of the page and the number
+// of drafts, not the size of the table.
 func (r *ReminderRepo) ListWithOpen(ctx context.Context, filter ReminderFilter, order ReminderOrder, page sdm.Page) ([]ReminderListed, error) {
 	var b strings.Builder
 	// Each side has to carry the rows this page skips as well as the ones it
 	// shows: the merge cannot know which are which until it has both.
 	side := int32(0)
-	if page.Limit > 0 {
+	if page.Limit > 0 && filter.OpenDraft == nil {
 		side = page.Limit + page.Offset
 	}
 	args := reminderWithOpenCandidates(&b, filter, order, side)
@@ -1317,89 +1262,173 @@ func (r *ReminderRepo) CountWithOpen(ctx context.Context, filter ReminderFilter)
 	return total, nil
 }
 
-// Propose writes a new version of a Reminder into the history table,
-// as a DRAFT or straight into IN_APPROVAL. Nothing about the object in effect
-// changes: a proposal is a proposal until SetStatus approves it and Apply puts
-// it into effect.
+// reminderProposed copies the proposed values into a fresh Reminder with
+// the identity from the parameter, so the proposal is written against the
+// object the caller named whatever the message says.
 //
-// baseVersion is the version the proposal was written against — the one the
-// proposer read — or 0 for the first version of a new object. Apply checks it
-// against the version in effect at that moment, so a proposal cannot silently
-// overwrite a change made while it was being decided on.
-//
-// It reports sdm.ErrOpenProposal when the object already has a proposal that
-// is open, and returns the version number it allocated.
-func (r *ReminderRepo) Propose(ctx context.Context, m *Reminder, baseVersion int32, status sdm.ProposalStatus, opts ...sdm.ProposeOption) (int32, error) {
-	if status != sdm.StatusDraft && status != sdm.StatusInApproval {
-		return 0, fmt.Errorf("%w: Propose takes %s or %s, got %q", sdm.ErrBadStatus, sdm.StatusDraft, sdm.StatusInApproval, status)
+// Field by field, and not by copying the message: a proto message carries
+// state of its own that must not be duplicated.
+func reminderProposed(reminderId string, proposedShared *Reminder) *Reminder {
+	m := &Reminder{}
+	m.ReminderId = reminderId
+	if proposedShared != nil {
+		m.InvoiceId = proposedShared.InvoiceId
+		m.Body = proposedShared.Body
+		m.Priority = proposedShared.Priority
+		m.DueAt = proposedShared.DueAt
+		m.Payload = proposedShared.Payload
 	}
-	o := sdm.ApplyProposeOptions(opts)
-	var allocated int32
-	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		v, err := r.proposeTx(ctx, tx, m, baseVersion, status, o)
-		allocated = v
-		return err
-	})
-	if err != nil {
-		return 0, sdmTypedErr(err)
-	}
-	return allocated, nil
+	return m
 }
 
-// proposeTx allocates the next version number and writes the history row of
-// a proposal made here: source USER, an empty transaction trail and an empty
-// decision trail. A version arriving from the chain takes the other path,
-// recordFromChainTx, which carries the private tier forward instead of
-// writing it.
-//
-// The version number is allocated under a row lock on the newest version
-// rather than from an unguarded MAX: two proposals written at the same moment
-// would otherwise read the same highest version and compute the same
-// successor. For the first version of an object there is no row to lock, and
-// there reminders_history_one_open is what serialises them — the writer that
-// loses sees sdm.ErrOpenProposal.
-func (r *ReminderRepo) proposeTx(ctx context.Context, tx pgx.Tx, m *Reminder, baseVersion int32, status sdm.ProposalStatus, o sdm.ProposeOptions) (int32, error) {
-	var newest int32
-	switch err := tx.QueryRow(ctx, lockReminderVersionsSQL, m.ReminderId).Scan(&newest); {
-	case errors.Is(err, pgx.ErrNoRows):
-		newest = 0
-	case err != nil:
-		return 0, err
-	}
-	next := newest + 1
-	var base *int32
-	if baseVersion > 0 {
-		base = &baseVersion
-	}
-	var allocated int32
-	args := []any{
-		m.ReminderId, next, base,
+// reminderDraftArgs binds one row of InsertReminderDraft.
+func reminderDraftArgs(m *Reminder, version int32, base *int32, actor, org string, o sdm.WriteOptions) ([]any, error) {
+	return []any{
+		m.ReminderId, version, base,
 		m.InvoiceId,
 		m.Body,
 		m.Priority,
 		sdmTypedTime(m.DueAt),
 		sdmTypedJSONPtr(m.Payload),
-		string(status), o.EffectiveFrom,
-		sdmTypedText(sdm.ActorFromContext(ctx)), sdmTypedText(sdm.ActorOrgFromContext(ctx)), o.Remark,
-	}
-	if err := tx.QueryRow(ctx, insertReminderVersionSQL, args...).Scan(&allocated); err != nil {
-		return 0, err
-	}
-	return allocated, nil
+		o.EffectiveFrom, sdmTypedText(actor), sdmTypedText(org), o.Remark,
+	}, nil
 }
 
-// SetStatus moves one version between the statuses the application owns —
-// DRAFT, IN_APPROVAL, APPROVED and REJECTED — and appends the decision to the
-// version's actions. Which transitions are legal, who may make them and how
-// many approvals a change needs are the application's to decide; this only
-// records what it decided. Fields left empty on action are filled in from the
-// ctx actor and organisation, the status, and the current time.
+// ProposeVersion writes a new draft of one Reminder and returns its version
+// number. It is what the API calls when a user asks for a change.
 //
-// It reports sdm.ErrNotOpen when there is nothing to change: no such version,
-// or one the database has already applied and now owns the status of.
-func (r *ReminderRepo) SetStatus(ctx context.Context, reminderId string, version int32, status sdm.ProposalStatus, action sdm.Action) error {
-	if !status.IsApplicationOwned() {
-		return fmt.Errorf("%w: SetStatus takes one of DRAFT, IN_APPROVAL, APPROVED or REJECTED, got %q", sdm.ErrBadStatus, status)
+// Nothing about the object in effect changes. The draft goes through whatever
+// workflow the application runs — on chain, in approvals, however it is
+// built — and only the step that ends that workflow puts it into effect or
+// rejects it. Until then the current row is exactly what it was.
+//
+// The first version of an object is 1 and is based on nothing. Every later
+// one is numbered after the highest version this organisation has allocated,
+// and based on the version in effect — which is what a finishing step checks,
+// so a draft cannot quietly discard a change that took effect while it was
+// being decided on.
+//
+// It reports sdm.ErrDraftOpen when the object already has a draft going
+// through its workflow. One at a time: finish the one that is there, or
+// discard it.
+func (r *ReminderRepo) ProposeVersion(ctx context.Context, reminderId string, proposedShared *Reminder, opts ...sdm.WriteOption) (int32, error) {
+	o := sdm.ApplyWriteOptions(opts)
+	m := reminderProposed(reminderId, proposedShared)
+	var version int32
+	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		// The lock serialises two proposals of the same object, so they cannot
+		// read the same highest version and compute the same successor. An object
+		// with no history locks nothing, and there reminders_history_one_open is
+		// what the loser collides on.
+		highest, err := sdmTypedOptionalVersion(ctx, tx, lockReminderVersionsSQL, reminderId)
+		if err != nil {
+			return err
+		}
+		base, err := sdmTypedOptionalVersion(ctx, tx, getReminderCurrentVersionSQL, reminderId)
+		if err != nil {
+			return err
+		}
+		version = 1
+		if highest != nil {
+			version = *highest + 1
+		}
+		args, err := reminderDraftArgs(m, version, base, sdm.ActorFromContext(ctx), sdm.ActorOrgFromContext(ctx), o)
+		if err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, insertReminderDraftSQL, args...).Scan(&version)
+	})
+	if err != nil {
+		return 0, sdmTypedErr(err)
+	}
+	return version, nil
+}
+
+// reminderStepArgs binds a step: the version it is on, the application's
+// own status where the entity has one, the shared values the event carries
+// where it carries any, the decision, and the transaction it was made in.
+func reminderStepArgs(reminderId string, version int32, outcome sdm.StepOutcome, fields *Reminder, entry []byte, txHash []byte, withData bool) ([]any, error) {
+	args := []any{reminderId, version}
+	if withData {
+		m := fields
+		if m == nil {
+			m = &Reminder{}
+		}
+		args = append(args,
+			m.InvoiceId,
+			m.Body,
+			m.Priority,
+			sdmTypedTime(m.DueAt),
+			sdmTypedJSONPtr(m.Payload),
+		)
+	}
+	return append(args, entry, txHash), nil
+}
+
+// reminderAdoptArgs binds the draft written for a version this
+// organisation has no row for: the shared values the step carries.
+func reminderAdoptArgs(reminderId string, version int32, base *int32, outcome sdm.StepOutcome, fields *Reminder) ([]any, error) {
+	m := fields
+	if m == nil {
+		m = &Reminder{}
+	}
+	args := []any{reminderId, version, base}
+	args = append(args,
+		m.InvoiceId,
+		m.Body,
+		m.Priority,
+		sdmTypedTime(m.DueAt),
+		sdmTypedJSONPtr(m.Payload),
+	)
+	return args, nil
+}
+
+// ApplyStep records one step of a version's workflow. It is what the applier
+// calls when a chain event comes back, and the only thing that writes
+// reminders.
+//
+// What it does depends on where the version stands:
+//
+//   - on a draft, it writes the application's own status and any shared
+//     values the event carries;
+//   - on the version in effect, it writes the status and nothing else —
+//     fields must be nil, because changing data after a version has taken
+//     effect means proposing a new version, and sdm.ErrStepNotAllowed is what
+//     says so;
+//   - on a version whose workflow is over, nothing: sdm.ErrFrozen.
+//
+// It always appends action to the version's decision trail — actor,
+// organisation, decision, remark, transaction and time — with the empty
+// fields filled in from the ctx and the clock.
+//
+// Then the outcome decides the rest. sdm.StepEffective finishes the
+// workflow: in one transaction the draft becomes EFFECTIVE, the version it
+// replaces becomes SUPERSEDED with its period closed where the new one
+// opens, and the current row is written from the version. sdm.StepRejected
+// ends it the other way: the draft becomes REJECTED and the current row is
+// untouched. sdm.StepOngoing leaves the version where it is.
+//
+// Where the status comes from is the application's business. ApplyStep takes
+// it as an argument and never reads it out of an event, because an
+// application's own statuses and the chain's need not be the same set — and
+// where they are not, only the application can say which of its own a given
+// event means. Some appliers take it from the event payload, others from
+// their own record of the request they sent.
+//
+// Calling it twice with the same event is safe: the second call does nothing
+// at all. The transaction hash on the action is how it tells — if the
+// version's trail already holds it, the step has been recorded.
+//
+// A version this organisation has no row for is one another organisation
+// proposed. ApplyStep writes it as a draft with source CHAIN first, from the
+// values the step carries
+// and then applies the step to it. So an organisation can be brought up from
+// an empty database by replaying the chain, and a version whose very first
+// event is the one that ends its workflow needs no special case.
+func (r *ReminderRepo) ApplyStep(ctx context.Context, reminderId string, version int32, outcome sdm.StepOutcome, fields *Reminder, action sdm.Action, opts ...sdm.WriteOption) error {
+	o := sdm.ApplyWriteOptions(opts)
+	if !outcome.Valid() {
+		return fmt.Errorf("%w: ApplyStep takes one of sdm.StepOngoing, sdm.StepEffective or sdm.StepRejected, got %q", sdm.ErrBadStatus, outcome)
 	}
 	if action.Actor == "" {
 		action.Actor = sdm.ActorFromContext(ctx)
@@ -1408,7 +1437,7 @@ func (r *ReminderRepo) SetStatus(ctx context.Context, reminderId string, version
 		action.ActorOrg = sdm.ActorOrgFromContext(ctx)
 	}
 	if action.Decision == "" {
-		action.Decision = string(status)
+		action.Decision = string(outcome)
 	}
 	if action.At.IsZero() {
 		action.At = time.Now().UTC()
@@ -1417,33 +1446,122 @@ func (r *ReminderRepo) SetStatus(ctx context.Context, reminderId string, version
 	if err != nil {
 		return err
 	}
-	tag, err := r.db.Exec(ctx, setReminderStatusSQL, reminderId, version, string(status), entry)
-	if err != nil {
-		return sdmTypedErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrNotOpen, reminderId, version)
-	}
-	return nil
-}
+	key := reminderId
 
-// Apply puts an APPROVED version into effect: the snapshot is copied from the
-// history row into the current table inside the database, and
-// reminders_apply_version marks the version EFFECTIVE and retires the one it
-// replaces. tx_hash and remark come from the history row, so the current row
-// cannot disagree with the version it holds.
-//
-// It reports sdm.ErrNotApproved when the version is not APPROVED, and
-// sdm.ErrStale when the Reminder has moved on since the version was proposed
-// — reread it and propose again from where it now is.
-//
-// sdm.WithEffectiveDate(d) puts the version into effect from d rather than
-// from the date the proposal asked for or the date this runs on, and closes
-// the version it replaces there.
-func (r *ReminderRepo) Apply(ctx context.Context, reminderId string, version int32, opts ...sdm.ProposeOption) error {
-	o := sdm.ApplyProposeOptions(opts)
-	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		return r.applyTx(ctx, tx, reminderId, version, o)
+	err = sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
+		var (
+			vs     string
+			base   *int32
+			from   *time.Time
+			replay bool
+			wrote  bool
+		)
+		switch err := tx.QueryRow(ctx, probeReminderVersionSQL, key, version, action.TxHash).
+			Scan(&vs, &base, &from, &replay); {
+		case errors.Is(err, pgx.ErrNoRows):
+			// Another organisation proposed this version. Write it as a draft
+			// from what the step carries, then step on it like any other.
+			if fields == nil {
+				return fmt.Errorf("%w: reminders_history %v version %d, and this step carries no values to write it from",
+					sdm.ErrNoSuchVersion, reminderId, version)
+			}
+			cur, err := sdmTypedOptionalVersion(ctx, tx, getReminderCurrentVersionSQL, key)
+			if err != nil {
+				return err
+			}
+			args, err := reminderAdoptArgs(key, version, cur, outcome, fields)
+			if err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, adoptReminderDraftSQL, args...).Scan(&version); err != nil {
+				return err
+			}
+			vs, base, wrote = string(sdm.StatusDraft), cur, true
+		case err != nil:
+			return err
+		}
+
+		// The same event again. Not an error — a replayed stream and a retried
+		// handler both reach it — but there is nothing left to do, and
+		// appending a second identical decision would be a lie about the trail.
+		if replay {
+			return nil
+		}
+
+		stmt, withData := stepReminderDraftSQL, false
+		switch sdm.VersionStatus(vs) {
+		case sdm.StatusDraft:
+			if fields != nil && !wrote {
+				stmt, withData = stepReminderDraftDataSQL, true
+			}
+		case sdm.StatusEffective:
+			if fields != nil {
+				return fmt.Errorf("%w: reminders_history %v version %d is in effect", sdm.ErrStepNotAllowed, reminderId, version)
+			}
+			stmt = stepReminderEffectiveSQL
+		default:
+			return fmt.Errorf("%w: reminders_history %v version %d is %s", sdm.ErrFrozen, reminderId, version, vs)
+		}
+		args, err := reminderStepArgs(key, version, outcome, fields, entry, action.TxHash, withData)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, stmt, args...)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrNoSuchVersion, reminderId, version)
+		}
+
+		switch outcome {
+		case sdm.StepEffective:
+			if sdm.VersionStatus(vs) == sdm.StatusEffective {
+				// Already in effect: the step moved the application's status and
+				// nothing else, so the current row only has to follow.
+				_, err := tx.Exec(ctx, upsertReminderCurrentSQL, key, version)
+				return err
+			}
+			// The draft is about to take effect, so it must still be a change to
+			// the version that is in effect now. If another version took effect
+			// while this one was being decided on, applying it would discard
+			// that silently.
+			cur, err := sdmTypedOptionalVersion(ctx, tx, getReminderCurrentVersionSQL, key)
+			if err != nil {
+				return err
+			}
+			if !sdmTypedSameVersion(cur, base) {
+				return fmt.Errorf("%w: reminders %v is at version %s, version %d was based on %s",
+					sdm.ErrStale, reminderId, sdmTypedVersionText(cur), version, sdmTypedVersionText(base))
+			}
+			var effFrom time.Time
+			if err := tx.QueryRow(ctx, promoteReminderVersionSQL, key, version, o.EffectiveDate).Scan(&effFrom); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, supersedeReminderVersionSQL, key, version, effFrom); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, upsertReminderCurrentSQL, key, version); err != nil {
+				return err
+			}
+		case sdm.StepRejected:
+			if sdm.VersionStatus(vs) != sdm.StatusDraft {
+				return fmt.Errorf("%w: reminders_history %v version %d is in effect and cannot be rejected",
+					sdm.ErrBadTransition, reminderId, version)
+			}
+			if _, err := tx.Exec(ctx, rejectReminderVersionSQL, key, version); err != nil {
+				return err
+			}
+		default:
+			// An ordinary step. On the version in effect the current row carries
+			// the application's status too, so it has to follow the history row.
+			if sdm.VersionStatus(vs) == sdm.StatusEffective {
+				if _, err := tx.Exec(ctx, upsertReminderCurrentSQL, key, version); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return sdmTypedErr(err)
@@ -1451,99 +1569,13 @@ func (r *ReminderRepo) Apply(ctx context.Context, reminderId string, version int
 	return nil
 }
 
-// applyTx is the body of Apply, so a caller driving its own transaction —
-// ApplyTx, or RecordFromChain with sdm.ApplyIfApproved() — applies inside it.
-// One statement for this entity, whatever the version number is,
-// plus two where an effective date is given: the setting the apply trigger
-// reads it from, and the one that clears it again so the rest of a
-// transaction the caller is driving does not inherit it.
-func (r *ReminderRepo) applyTx(ctx context.Context, tx pgx.Tx, reminderId string, version int32, o sdm.ProposeOptions) error {
-	var (
-		status   string
-		recorded *time.Time
-	)
-	switch err := tx.QueryRow(ctx, probeReminderAppliedSQL, reminderId, version).Scan(&status, &recorded); {
-	case errors.Is(err, pgx.ErrNoRows):
-		return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrNoSuchVersion, reminderId, version)
-	case err != nil:
-		return err
-	}
-	switch sdm.ProposalStatus(status) {
-	case sdm.StatusApproved:
-		// The ordinary path: promote it.
-	case sdm.StatusEffective, sdm.StatusSuperseded:
-		// Already applied once. An applier replaying the chain, or rebuilding
-		// its database from it, reaches every version again — so this is not an
-		// error. But it may not move the date the version took effect: that is
-		// recorded, and a replay that disagrees about it is a replay of
-		// something else.
-		if o.EffectiveDate != nil && !sdmTypedSameDate(recorded, o.EffectiveDate) {
-			return fmt.Errorf("%w: reminders_history %v version %d took effect on %s, this apply asks for %s",
-				sdm.ErrChainMismatch, reminderId, version, sdmTypedDay(recorded), sdmTypedDay(o.EffectiveDate))
-		}
-		if sdm.ProposalStatus(status) == sdm.StatusSuperseded {
-			// Not the version in effect, and nothing may make it one again:
-			// writing it would hand the object back to a version it has moved
-			// past. A rebuild replays v1, v2, v3 in order and only the last of
-			// them writes a row.
-			return nil
-		}
-		// EFFECTIVE: write the current row again. It is the version in effect,
-		// so the row should hold it — which it will not after a current table
-		// was truncated and is being rebuilt from history. The write carries
-		// the recorded snapshot either way, so where the row is already there
-		// this changes nothing, and reminders_apply_version leaves the
-		// history row alone because the version is promoted already.
-	default:
-		return fmt.Errorf("%w: reminders_history %v version %d is %s", sdm.ErrNotApproved, reminderId, version, status)
-	}
-	if o.EffectiveDate != nil {
-		if err := sdmTypedEffectiveDate(ctx, tx, o.EffectiveDate); err != nil {
-			return err
-		}
-		defer func() { _ = sdmTypedEffectiveDate(ctx, tx, nil) }()
-	}
-	tag, err := tx.Exec(ctx, applyReminderSQL, reminderId, version)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrNoSuchVersion, reminderId, version)
-	}
-	return nil
-}
-
-// ApplyTx is Apply inside a transaction the caller is driving, for an applier
-// that records a chain step and puts the version into effect as one unit of
-// work. RecordFromChain with sdm.ApplyIfApproved() does both in one call; this
-// is for a caller that wants to decide after recording, or to apply a version
-// it recorded earlier. It takes the same options as Apply, so a replay can
-// name the date the version takes effect from with sdm.WithEffectiveDate.
-func (r *ReminderRepo) ApplyTx(ctx context.Context, tx pgx.Tx, reminderId string, version int32, opts ...sdm.ProposeOption) error {
-	if err := r.applyTx(ctx, tx, reminderId, version, sdm.ApplyProposeOptions(opts)); err != nil {
-		return sdmTypedErr(err)
-	}
-	return nil
-}
-
-// applyIfApproved is the sdm.ApplyIfApproved() option: a version recorded as
-// APPROVED goes into effect in the transaction that recorded it. Any other
-// status is recorded and left alone.
-func (r *ReminderRepo) applyIfApproved(ctx context.Context, tx pgx.Tx, reminderId string, version int32, status sdm.ProposalStatus, o sdm.ProposeOptions) error {
-	if !o.ApplyIfApproved || status != sdm.StatusApproved {
-		return nil
-	}
-	return r.applyTx(ctx, tx, reminderId, version, o)
-}
-
-// DiscardDraft deletes an abandoned draft, and only a draft: it reports
-// sdm.ErrNotDraft for a version in any other status, including one that was
-// rejected. A draft thrown away should not keep the version number it was
-// given — the next proposal takes it instead, so the numbers allocated here
-// stay the ones the chain will carry, and RecordFromChain does not see a gap.
+// DiscardDraft deletes a draft nobody is going to finish, freeing the
+// version number for the next proposal — so the numbers this organisation
+// allocates stay the ones the chain will carry.
 //
-// It is the one way a row leaves the history table. Everything that was ever
-// submitted is kept.
+// It is the one thing that removes a row from reminders_history, and it only
+// ever removes a draft: a version whose workflow ended is part of the record,
+// and sdm.ErrNotDraft is what says so.
 func (r *ReminderRepo) DiscardDraft(ctx context.Context, reminderId string, version int32) error {
 	tag, err := r.db.Exec(ctx, discardReminderDraftSQL, reminderId, version)
 	if err != nil {
@@ -1553,242 +1585,6 @@ func (r *ReminderRepo) DiscardDraft(ctx context.Context, reminderId string, vers
 		return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrNotDraft, reminderId, version)
 	}
 	return nil
-}
-
-// RecordFromChain records one step of a version's approval, as the chain
-// reports it. Every organisation's applier calls it for every event, so the
-// history tables of all of them agree about what version a change is and how
-// it was approved.
-//
-// m carries the shared fields. Its private fields are ignored: the private
-// tier never goes on chain, so there is nothing on the event to take them
-// from, and this entity has no private tier in any case.
-//
-// version and baseVersion come from the event, not from here. A version this
-// organisation does not have yet has to be the next one it would allocate
-// (sdm.ErrVersionDrift otherwise) and has to be based on the version in effect
-// (sdm.ErrStale otherwise). One it already has — its own draft, or an earlier
-// step on someone else's proposal — has to carry the same shared values
-// (sdm.ErrChainMismatch otherwise); the step is then recorded on it.
-//
-// status is IN_APPROVAL, APPROVED or REJECTED. DRAFT is never recorded from the
-// chain — a draft is the one state that stays inside the organisation that
-// wrote it — and EFFECTIVE and SUPERSEDED stay the database's.
-//
-// It does not apply. Recording that a version is APPROVED and putting it into
-// effect are separate decisions; pass sdm.ApplyIfApproved() to make them one,
-// or call ApplyTx in the same transaction through RecordFromChainTx.
-//
-// Replaying an event is a no-op: a txHash already in the version's trail
-// returns nil without recording it twice.
-func (r *ReminderRepo) RecordFromChain(ctx context.Context, m *Reminder, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error {
-	o := sdm.ApplyProposeOptions(opts)
-	return sdmTypedErr(sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		return r.recordFromChainTx(ctx, tx, m, version, baseVersion, status, txHash, action, o)
-	}))
-}
-
-// RecordFromChainTx is RecordFromChain inside a transaction the caller is
-// driving, so an applier can record a step, read the result and apply the
-// version as one unit of work.
-func (r *ReminderRepo) RecordFromChainTx(ctx context.Context, tx pgx.Tx, m *Reminder, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, opts ...sdm.ProposeOption) error {
-	return sdmTypedErr(r.recordFromChainTx(ctx, tx, m, version, baseVersion, status, txHash, action, sdm.ApplyProposeOptions(opts)))
-}
-
-// recordFromChainTx is the body both exported forms share. It returns the
-// database's error unchanged; the callers translate it.
-func (r *ReminderRepo) recordFromChainTx(ctx context.Context, tx pgx.Tx, m *Reminder, version, baseVersion int32, status sdm.ProposalStatus, txHash []byte, action sdm.Action, o sdm.ProposeOptions) error {
-	if !status.IsChainRecordable() {
-		return fmt.Errorf("%w: RecordFromChain takes %s, %s or %s, got %q", sdm.ErrBadStatus, sdm.StatusInApproval, sdm.StatusApproved, sdm.StatusRejected, status)
-	}
-	if version < 1 {
-		return fmt.Errorf("%w: a version is numbered from 1, got %d", sdm.ErrVersionDrift, version)
-	}
-	if action.Actor == "" {
-		action.Actor = sdm.ActorFromContext(ctx)
-	}
-	if action.ActorOrg == "" {
-		action.ActorOrg = sdm.ActorOrgFromContext(ctx)
-	}
-	if action.Decision == "" {
-		action.Decision = string(status)
-	}
-	if action.TxHash == nil {
-		action.TxHash = txHash
-	}
-	if action.At.IsZero() {
-		action.At = time.Now().UTC()
-	}
-	entry, err := sdmTypedAction(action)
-	if err != nil {
-		return err
-	}
-
-	// What this organisation already holds for the version, under a row lock.
-	probe := []any{m.ReminderId, version, txHash,
-		m.InvoiceId,
-		m.Body,
-		m.Priority,
-		sdmTypedTime(m.DueAt),
-		sdmTypedJSONPtr(m.Payload),
-	}
-	var (
-		recorded string
-		replay   bool
-		matches  bool
-	)
-	switch err := tx.QueryRow(ctx, probeReminderChainVersionSQL, probe...).Scan(&recorded, &replay, &matches); {
-	case errors.Is(err, pgx.ErrNoRows):
-		// Not here yet: written below, after the version number is checked.
-	case err != nil:
-		return err
-	case !matches:
-		return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrChainMismatch, m.ReminderId, version)
-	case replay:
-		// This transaction is already in the version's trail.
-		return nil
-	default:
-		if !sdm.ProposalStatus(recorded).IsOpen() {
-			return fmt.Errorf("%w: reminders_history %v version %d is %s", sdm.ErrNotOpen, m.ReminderId, version, recorded)
-		}
-		tag, err := tx.Exec(ctx, advanceReminderChainVersionSQL, m.ReminderId, version, string(status), txHash, entry)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("%w: reminders_history %v version %d", sdm.ErrNotOpen, m.ReminderId, version)
-		}
-		return r.applyIfApproved(ctx, tx, m.ReminderId, version, status, o)
-	}
-
-	// A version this organisation does not have. It has to be the one it would
-	// allocate next: a number it has already used, or one beyond the next,
-	// means its history and the chain's have diverged.
-	var newest int32
-	switch err := tx.QueryRow(ctx, lockReminderVersionsSQL, m.ReminderId).Scan(&newest); {
-	case errors.Is(err, pgx.ErrNoRows):
-		newest = 0
-	case err != nil:
-		return err
-	}
-	if version != newest+1 {
-		return fmt.Errorf("%w: reminders_history %v: the chain says version %d, the next one here is %d", sdm.ErrVersionDrift, m.ReminderId, version, newest+1)
-	}
-
-	// And it has to be based on the version in effect, or applying it would
-	// discard whatever happened in between.
-	var current int32
-	switch err := tx.QueryRow(ctx, getReminderCurrentVersionSQL, m.ReminderId).Scan(&current); {
-	case errors.Is(err, pgx.ErrNoRows):
-		current = 0
-	case err != nil:
-		return err
-	}
-	if baseVersion != current {
-		return fmt.Errorf("%w: reminders_history %v version %d is based on %d, the version in effect is %d", sdm.ErrStale, m.ReminderId, version, baseVersion, current)
-	}
-	var base *int32
-	if baseVersion > 0 {
-		base = &baseVersion
-	}
-
-	args := []any{
-		m.ReminderId, version, base,
-		m.InvoiceId,
-		m.Body,
-		m.Priority,
-		sdmTypedTime(m.DueAt),
-		sdmTypedJSONPtr(m.Payload),
-		string(status), o.EffectiveFrom,
-		sdmTypedText(action.Actor), sdmTypedText(action.ActorOrg), o.Remark,
-		txHash, entry,
-	}
-	var written int32
-	if err := tx.QueryRow(ctx, recordReminderChainVersionSQL, args...).Scan(&written); err != nil {
-		return err
-	}
-	return r.applyIfApproved(ctx, tx, m.ReminderId, version, status, o)
-}
-
-// ApplyFromChain records a change another organisation made and puts it into
-// effect in one transaction, allocating the version number itself: the whole
-// of RecordFromChain and Apply for a caller that has the new values and the
-// transaction that carried them but not a version number to go with them.
-// Where the chain reports version numbers, RecordFromChain is the one to use —
-// it records each step and checks the numbers against the chain's.
-//
-// It is a no-op, reporting the version already in effect, when the shared
-// values equal what the current row holds: replaying the chain must not add a
-// version per replay. Only the shared values are compared — they are the whole
-// of what travels on chain — and the comparison happens in the database,
-// column by column, so a value Postgres stores in its own form (a JSONB
-// document reparsed, a numeric without its leading zeros, a padded char(n))
-// still counts as equal to the value that produced it.
-//
-// sdm.WithEffectiveDate(d) is the one option that changes what it does: the
-// version takes effect from d rather than from the day the applier caught up,
-// so an organisation replaying the chain lands on the dates the events carry.
-func (r *ReminderRepo) ApplyFromChain(ctx context.Context, m *Reminder, actor, actorOrg string, txHash []byte, remark string, opts ...sdm.ProposeOption) (int32, error) {
-	ctx = sdm.CtxWithActorOrg(sdm.CtxWithActor(ctx, actor), actorOrg)
-	o := sdm.ApplyProposeOptions(opts)
-	o.ApplyIfApproved = true
-	if remark != "" {
-		o.Remark = &remark
-	}
-	action := sdm.Action{
-		Actor:    actor,
-		ActorOrg: actorOrg,
-		Decision: string(sdm.StatusApproved),
-		Remark:   remark,
-		TxHash:   txHash,
-		At:       time.Now().UTC(),
-	}
-	var effective int32
-	err := sdmTypedTx(ctx, r.db, func(tx pgx.Tx) error {
-		matchArgs := []any{
-			m.ReminderId,
-			m.InvoiceId,
-			m.Body,
-			m.Priority,
-			sdmTypedTime(m.DueAt),
-			sdmTypedJSONPtr(m.Payload),
-		}
-		var (
-			current int32
-			matches bool
-		)
-		err := tx.QueryRow(ctx, matchReminderCurrentSQL, matchArgs...).Scan(&current, &matches)
-		var base int32
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			// No version in effect yet: this is the object's first.
-		case err != nil:
-			return err
-		case matches:
-			// Nothing changed, so there is nothing to record.
-			effective = current
-			return nil
-		default:
-			base = current
-		}
-		var newest int32
-		switch err := tx.QueryRow(ctx, lockReminderVersionsSQL, m.ReminderId).Scan(&newest); {
-		case errors.Is(err, pgx.ErrNoRows):
-			newest = 0
-		case err != nil:
-			return err
-		}
-		version := newest + 1
-		if err := r.recordFromChainTx(ctx, tx, m, version, base, sdm.StatusApproved, txHash, action, o); err != nil {
-			return err
-		}
-		effective = version
-		return nil
-	})
-	if err != nil {
-		return 0, sdmTypedErr(err)
-	}
-	return effective, nil
 }
 
 // History returns every version of one Reminder, oldest first — the drafts

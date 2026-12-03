@@ -100,12 +100,14 @@ message B {
 }
 message B {
   string b_id = 1 [(sdm.chain_identifier_key) = true];
-  int64  status = 2;
+  int64  source = 2;
 }`,
 			// A has no key annotation at all, so it is not an entity and is
 			// skipped — its reserved column name is nobody's problem. B is
 			// one, and has three: no primary key, a chain identifier key, and
-			// a field named after a column the layout writes itself.
+			// a field named after a column the layout writes itself. A field
+			// called status would not be one of them: that name is the
+			// application's.
 			wantErr: "3 problem(s)",
 		},
 	}
@@ -150,7 +152,7 @@ func TestTypedEntityKinds(t *testing.T) {
 		tables  []string
 	}{
 		{"Organisation", "shared", []string{"organisations", "organisations_history"}},
-		{"Invoice", "shared+private", []string{"invoices", "invoices_private", "invoices_history"}},
+		{"Invoice", "shared+private", []string{"invoices", "invoices_history"}},
 		{"Reminder", "local", []string{"reminders", "reminders_history"}},
 	}
 	for _, tc := range cases {
@@ -253,25 +255,18 @@ func TestTypedColumnTypes(t *testing.T) {
 	}
 }
 
-// TestTypedPrivateTierHasNoForeignKey pins the one deliberate omission: the
-// private tier does not point at the shared table, because it is written
-// before the chain confirms the shared row and has to survive a rebuild of it.
-func TestTypedPrivateTierHasNoForeignKey(t *testing.T) {
+// TestTypedHistoryHasNoConstraints pins the one deliberate omission: the
+// history table carries no foreign key and no uniqueness, because it holds
+// many versions of one object and a version that was refused has to be
+// storable whatever it says.
+func TestTypedHistoryHasNoConstraints(t *testing.T) {
 	gen := newTestPlugin(t, typedSources(), typedOrder())
 	files := generateAll(t, gen, typedOptions())
 	schema := files["billing/billing_sdm_schema.sql"]
 
-	private, _, found := strings.Cut(
-		strings.SplitN(schema, "CREATE TABLE IF NOT EXISTS invoices_private", 2)[1], ");")
-	if !found {
-		t.Fatalf("could not find the invoices_private table in:\n%s", schema)
-	}
-	if strings.Contains(private, "FOREIGN KEY") {
-		t.Errorf("invoices_private carries a foreign key:\n%s", private)
-	}
-
-	// The history table carries none either: it holds many versions of one
-	// object, and a rejected proposal has to be storable whatever it says.
+	// The private tier does carry them, now that it is columns of the same
+	// two tables: a (sdm.pii) column with (sdm.unique) on it is unique on the
+	// current table like any other.
 	history, _, _ := strings.Cut(
 		strings.SplitN(schema, "CREATE TABLE IF NOT EXISTS invoices_history", 2)[1], ");")
 	for _, unwanted := range []string{"FOREIGN KEY", "UNIQUE ("} {

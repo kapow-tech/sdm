@@ -42,70 +42,58 @@ type typedQueries struct {
 	// Versioned mirrors typedNames.Versioned: it says which half of this
 	// struct is populated, because an unversioned entity has no lifecycle
 	// statements and a versioned one is never written directly.
-	Versioned      bool
-	Get            typedQuery
-	List           typedQuery
-	Count          typedQuery
-	WithOpen       typedQuery
+	Versioned bool
+	Get       typedQuery
+	List      typedQuery
+	Count     typedQuery
+	WithOpen  typedQuery
+
+	// The lifecycle. A version is proposed as a draft, steps are recorded
+	// against it as its workflow runs, and the step that ends the workflow
+	// either puts it into effect or rejects it.
 	GetVersion     typedQuery
 	CurrentVersion typedQuery
-	Insert         typedQuery
 	Lock           typedQuery
-	Match          typedQuery
-	// The chain path: probe what this organisation already holds for a
-	// version, then either write it or record the step on it.
-	Probe         typedQuery
-	RecordChain   typedQuery
-	AdvanceChain  typedQuery
-	DiscardDraft  typedQuery
-	SetStatus     typedQuery
-	Applied       typedQuery
-	Apply         typedQuery
-	ApplyPriv     *typedQuery // nil unless the entity has a private tier
+	InsertDraft    typedQuery
+	AdoptDraft     typedQuery
+	Probe          typedQuery
+	UpdateDraftPii *typedQuery // nil unless the entity has a private tier
+	StepDraft      typedQuery
+	StepDraftData  typedQuery
+	StepEffective  typedQuery
+	Promote        typedQuery
+	Supersede      typedQuery
+	Reject         typedQuery
+	UpsertCurrent  typedQuery
+	DiscardDraft   typedQuery
+
 	History       typedQuery
 	AsOf          typedQuery
 	WithOpenList  typedQuery
 	WithOpenCount typedQuery
-	// The direct write path of an unversioned entity. One statement per
-	// current table per verb: the private ones are nil unless the entity has
-	// a private tier.
-	InsertRow  typedQuery
-	UpdateRow  typedQuery
-	UpsertRow  typedQuery
-	DeleteRow  typedQuery
-	InsertPriv *typedQuery
-	UpdatePriv *typedQuery
-	UpsertPriv *typedQuery
-	DeletePriv *typedQuery
+
+	// The direct write path of an unversioned entity, which has no lifecycle
+	// to go through.
+	InsertRow typedQuery
+	UpdateRow typedQuery
+	UpsertRow typedQuery
+	DeleteRow typedQuery
 }
 
 // All returns the statements in emission order.
 func (q typedQueries) All() []typedQuery {
 	if !q.Versioned {
-		out := []typedQuery{q.Get, q.List, q.Count}
-		for _, pair := range []struct {
-			shared typedQuery
-			priv   *typedQuery
-		}{
-			{q.InsertRow, q.InsertPriv},
-			{q.UpdateRow, q.UpdatePriv},
-			{q.UpsertRow, q.UpsertPriv},
-			{q.DeleteRow, q.DeletePriv},
-		} {
-			out = append(out, pair.shared)
-			if pair.priv != nil {
-				out = append(out, *pair.priv)
-			}
-		}
-		return out
+		return []typedQuery{q.Get, q.List, q.Count,
+			q.InsertRow, q.UpdateRow, q.UpsertRow, q.DeleteRow}
 	}
-	out := []typedQuery{q.Get, q.List, q.Count, q.WithOpen, q.GetVersion,
-		q.CurrentVersion, q.Insert, q.Lock, q.Match,
-		q.Probe, q.RecordChain, q.AdvanceChain, q.DiscardDraft,
-		q.SetStatus, q.Applied, q.Apply}
-	if q.ApplyPriv != nil {
-		out = append(out, *q.ApplyPriv)
+	out := []typedQuery{q.Get, q.List, q.Count, q.WithOpen,
+		q.GetVersion, q.CurrentVersion, q.Lock, q.InsertDraft, q.AdoptDraft,
+		q.Probe}
+	if q.UpdateDraftPii != nil {
+		out = append(out, *q.UpdateDraftPii)
 	}
+	out = append(out, q.StepDraft, q.StepDraftData, q.StepEffective,
+		q.Promote, q.Supersede, q.Reject, q.UpsertCurrent, q.DiscardDraft)
 	return append(out, q.History, q.AsOf, q.WithOpenList, q.WithOpenCount)
 }
 
@@ -114,44 +102,39 @@ func (q typedQueries) All() []typedQuery {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // typedCurrentColumns lists the select expressions of a current row, in proto
-// declaration order, followed by the bookkeeping: version — on a versioned
-// entity, which is the only kind that has the column — then tx_hash and
-// remark. Every builder and the repo's scanner read this one function, so a
-// column's position is the same everywhere.
+// declaration order, followed by the version it holds. Every builder and the
+// repo's scanner read this one function, so a column's position is the same
+// everywhere.
 //
-// sharedAlias and privateAlias qualify the two current tables. Pass an empty
-// privateAlias for an entity that has no private tier.
-func typedCurrentColumns(msg *protogen.Message, n typedNames, sharedAlias, privateAlias string) []string {
-	pk := typedPKField(msg)
-	out := []string{typedSelectExpr(pk, sharedAlias)}
+// One table, both tiers: a private column is on the current row like any
+// other, NULL where this organisation does not hold it.
+func typedCurrentColumns(msg *protogen.Message, n typedNames, alias string) []string {
+	out := []string{typedSelectExpr(typedPKField(msg), alias)}
 	for _, f := range typedSnapshotFields(msg) {
-		alias := sharedAlias
-		if typedIsPrivateField(n.Kind, f) {
-			alias = privateAlias
-		}
 		out = append(out, typedSelectExpr(f, alias))
 	}
 	q := func(c string) string {
-		if sharedAlias == "" {
+		if alias == "" {
 			return c
 		}
-		return sharedAlias + "." + c
+		return alias + "." + c
 	}
 	if n.Versioned {
-		out = append(out, q("version"))
+		return append(out, q("version"))
 	}
+	// An unversioned row names no history version, so what it knows about
+	// where it came from is on the row itself.
 	return append(out, q("tx_hash"), q("remark"))
 }
 
 // typedHistoryColumns lists the select expressions of a history row: the
 // object's identity, which version it is and what it was based on, the full
-// typed snapshot, then the proposal's own bookkeeping.
+// typed snapshot of both tiers, then the version's own lifecycle and trail.
 //
 // outPrefix renames every output column. GetWithOpen selects a current row and
-// a history row side by side, and the two share several column names (the
-// primary key, version, tx_hash, remark); renaming one side keeps the result's
-// column names distinct, which is what sqlc needs to derive a row struct from
-// it.
+// a draft side by side, and the two share most of their column names;
+// renaming one side keeps the result's column names distinct, which is what
+// sqlc needs to derive a row struct from it.
 func typedHistoryColumns(msg *protogen.Message, n typedNames, alias, outPrefix string) []string {
 	q := func(c string) string {
 		ref := c
@@ -182,20 +165,9 @@ func typedHistoryColumns(msg *protogen.Message, n typedNames, alias, outPrefix s
 		out = append(out, ref+" AS "+outPrefix+col)
 	}
 	return append(out,
-		q("status"), q("effective_from"), q("effective_to"), q("source"),
+		q("version_status"), q("effective_from"), q("effective_to"), q("source"),
 		q("tx_hashes"), q("proposed_by"), q("proposed_by_org"), q("proposed_at"),
 		q("actions"), q("remark"))
-}
-
-// typedFromClause is the current-row FROM: the shared table, left-joined to
-// the private tier when there is one. A LEFT JOIN rather than an inner one
-// because the private row is written on its own schedule and may not be there.
-func typedFromClause(n typedNames) []string {
-	out := []string{fmt.Sprintf("FROM %s s", n.Table)}
-	if n.Kind.hasPrivate() {
-		out = append(out, fmt.Sprintf("LEFT JOIN %s p ON p.%s = s.%s", n.Private, n.PKCol, n.PKCol))
-	}
-	return out
 }
 
 // typedColumnList renders a select list indented under a SELECT.
@@ -204,10 +176,10 @@ func typedColumnList(cols []string) string {
 }
 
 // tierPhrase says what a current row holds, which depends on whether the
-// entity has a private tier to read alongside the shared one.
+// entity has a private tier alongside the shared one.
 func tierPhrase(n typedNames) string {
 	if n.Kind.hasPrivate() {
-		return "the typed snapshot of both tiers"
+		return "the typed values of both tiers"
 	}
 	return "its typed values"
 }
@@ -220,68 +192,23 @@ func piiPhrase(n typedNames) string {
 	return ""
 }
 
-// typedSharedMatch renders the "are these the same values" predicate over the
-// shared columns of one alias, binding from startArg onwards. It covers the
-// shared tier only, which is the whole of what travels on chain: an
-// organisation that did not propose a version holds none of its private
-// values, so comparing those would call every version it records different.
-//
-// The comparison belongs in the database rather than in Go: a value Postgres
-// normalises does not come back as the bytes that went in — a JSONB document
-// is reparsed and re-rendered, a numeric drops its leading zeros, a char(n) is
-// padded — so comparing what was read against what is about to be written
-// would call an unchanged object changed.
-func typedSharedMatch(fields []*protogen.Field, alias string, startArg int) string {
-	var conds []string
-	arg := startArg
-	for _, f := range fields {
-		col := string(f.Desc.Name())
-		if alias != "" {
-			col = alias + "." + col
-		}
-		conds = append(conds, fmt.Sprintf("%s IS NOT DISTINCT FROM %s", col, typedBindExpr(f, arg)))
-		arg++
-	}
-	if len(conds) == 0 {
-		return "TRUE"
-	}
-	return strings.Join(conds, "\n        AND ")
-}
-
-// typedTxHashArray is the tx_hashes value of a freshly recorded version: the
-// one transaction that carried it, or an empty trail when it did not come from
-// the chain at all.
-func typedTxHashArray(arg int) string {
-	return fmt.Sprintf("CASE WHEN $%d::bytea IS NULL THEN '{}'::bytea[] ELSE ARRAY[$%d::bytea] END", arg, arg)
-}
-
 // typedCurrentSelect renders the SELECT list and FROM of a current-row read,
 // with no WHERE, no ORDER BY and no semicolon. Get and List are this plus
 // their own tail, and Repo.List appends the conditions and the ORDER BY its
 // filter and order ask for to this very string — which is why a narrowed page
-// returns the same columns, read from the same tables, as an unnarrowed one.
+// returns the same columns as an unnarrowed one.
 func typedCurrentSelect(msg *protogen.Message, n typedNames) string {
-	privAlias := ""
-	if n.Kind.hasPrivate() {
-		privAlias = "p"
-	}
 	w := &sqlWriter{}
-	w.P("SELECT ", typedColumnList(typedCurrentColumns(msg, n, "s", privAlias)))
-	for _, l := range typedFromClause(n) {
-		w.P("  ", l)
-	}
+	w.P("SELECT ", typedColumnList(typedCurrentColumns(msg, n, "s")))
+	w.P("  FROM ", n.Table, " s")
 	return w.String()
 }
 
-// typedCountSelect is typedCurrentSelect reduced to a count. It keeps the join
-// to the private tier so a filter on a private column can be counted with the
-// same conditions it was listed with.
+// typedCountSelect is typedCurrentSelect reduced to a count.
 func typedCountSelect(n typedNames) string {
 	w := &sqlWriter{}
 	w.P("SELECT COUNT(*)")
-	for _, l := range typedFromClause(n) {
-		w.P("  ", l)
-	}
+	w.P("  FROM ", n.Table, " s")
 	return w.String()
 }
 
@@ -292,13 +219,10 @@ func typedCountSelect(n typedNames) string {
 // buildTypedQueries assembles one entity's statements.
 func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 	pk := typedPKField(msg)
-	privAlias := ""
-	if n.Kind.hasPrivate() {
-		privAlias = "p"
-	}
 	snap := typedSnapshotFields(msg)
-	shared := typedSharedSnapshotFields(msg)
 	pii := typedPiiSnapshotFields(msg)
+	data := typedStepFields(msg)
+	app := typedAppStatusField(msg)
 
 	q := typedQueries{Versioned: n.Versioned}
 
@@ -312,8 +236,7 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Kind: "one",
 			Doc: []string{
 				"Reads the version of one " + n.Model + " that is in effect: " + tierPhrase(n) + ",",
-				"the version number it holds, and the transaction and remark that",
-				"produced it.",
+				"and which version they are.",
 			},
 			SQL: w.String(),
 		}
@@ -331,8 +254,8 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Doc: []string{
 				"One page of the " + n.Model + " rows in effect, ordered by primary key.",
 				"Repo.List builds on this statement, appending the conditions and the",
-				"ORDER BY its filter and order ask for; the column list and the join are",
-				"the same, so what a page returns does not depend on how it was narrowed.",
+				"ORDER BY its filter and order ask for; the column list is the same, so",
+				"what a page returns does not depend on how it was narrowed.",
 			},
 			SQL: w.String(),
 		}
@@ -346,8 +269,9 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Name: "Count" + n.Model + "s",
 			Kind: "one",
 			Doc: []string{
-				"How many " + n.Model + " objects exist. Repo.Count narrows it with the",
-				"same conditions List would apply, so a page and its total agree.",
+				"How many " + n.Model + " objects have a version in effect. Repo.Count",
+				"narrows it with the same conditions List would apply, so a page and its",
+				"total agree.",
 			},
 			SQL: w.String(),
 		}
@@ -362,29 +286,29 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 
 	// ── GetWithOpen ───────────────────────────────────────────────────────
 	// Anchored on the requested key rather than on the current table: an
-	// object whose first version is still a draft has a proposal and no
-	// current row, and that is exactly the case a caller needs to see.
+	// object whose first version is still going through its workflow has a
+	// draft and no current row, and that is exactly the case a caller needs
+	// to see.
 	{
-		openCur := typedCurrentColumns(msg, n, "s", privAlias)
+		cur := typedCurrentColumns(msg, n, "s")
 		hist := typedHistoryColumns(msg, n, "h", "open_")
 		w := &sqlWriter{}
-		w.P("SELECT ", typedColumnList(append(openCur, hist...)))
+		w.P("SELECT ", typedColumnList(append(cur, hist...)))
 		w.P("  FROM (SELECT $1::", strings.ToLower(typedColumnType(pk)), " AS id) k")
 		w.P("  LEFT JOIN ", n.Table, " s ON s.", n.PKCol, " = k.id")
-		if n.Kind.hasPrivate() {
-			w.P("  LEFT JOIN ", n.Private, " p ON p.", n.PKCol, " = k.id")
-		}
 		w.P("  LEFT JOIN ", n.History, " h ON h.", n.PKCol, " = k.id")
-		w.P("       AND h.status IN (", sqlList(typedOpenStatuses), ");")
+		w.P("       AND h.version_status = 'DRAFT';")
 		q.WithOpen = typedQuery{
 			Name: "Get" + n.Model + "WithOpen",
 			Kind: "one",
 			Doc: []string{
-				"The version in effect together with the open proposal, if there is one.",
-				"Both sides are optional: an object whose first version is still a draft",
-				"has a proposal and no current row, and an object nobody is editing has a",
-				"current row and no proposal. At most one proposal can be open, which is",
-				"what " + n.OpenIndex() + " enforces.",
+				"The version in effect together with the open draft, if there is one.",
+				"Both sides are optional: an object whose first version is still going",
+				"through its workflow has a draft and no current row, and an object nobody",
+				"is changing has a current row and no draft. At most one draft can be",
+				"open, which is what " + n.OpenIndex() + " enforces — so this join can",
+				"match at most one history row and needs no ordering to choose between",
+				"them.",
 			},
 			SQL: w.String(),
 		}
@@ -404,64 +328,21 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 		}
 	}
 
-	// ── GetCurrentVersion ─────────────────────────────────────────────────
+	// ── CurrentVersion ────────────────────────────────────────────────────
 	{
 		w := &sqlWriter{}
 		w.P("SELECT version FROM ", n.Table)
-		w.P(" WHERE ", n.PKCol, " = $1;")
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   FOR UPDATE;")
 		q.CurrentVersion = typedQuery{
 			Name: "Get" + n.Model + "CurrentVersion",
 			Kind: "one",
 			Doc: []string{
-				"Which version of one " + n.Model + " is in effect, and nothing else. The",
-				"chain path asks this to check an event's base_version against the version",
-				"it would replace. No row means the object has no version in effect yet.",
-			},
-			SQL: w.String(),
-		}
-	}
-
-	// ── InsertVersion ─────────────────────────────────────────────────────
-	// This organisation's own proposal: it holds every value, including the
-	// private tier, because it is the one making the change. source is USER
-	// and the transaction trail starts empty — a proposal has not been on
-	// chain yet. A change arriving from the chain takes the other path,
-	// Record<Model>ChainVersion.
-	{
-		cols := []string{n.PKCol, "version", "base_version"}
-		vals := []string{"$1", "$2", "$3"}
-		arg := 3
-		for _, f := range snap {
-			arg++
-			cols = append(cols, string(f.Desc.Name()))
-			vals = append(vals, typedBindExpr(f, arg))
-		}
-		for _, c := range []string{"status", "effective_from",
-			"proposed_by", "proposed_by_org", "remark"} {
-			arg++
-			cols = append(cols, c)
-			vals = append(vals, fmt.Sprintf("$%d", arg))
-		}
-		cols = append(cols, "source", "tx_hashes", "proposed_at")
-		vals = append(vals, "'USER'", "'{}'", "NOW()")
-
-		w := &sqlWriter{}
-		w.P("INSERT INTO ", n.History, " (")
-		w.P("  ", strings.Join(cols, ", "))
-		w.P(") VALUES (")
-		w.P("  ", strings.Join(vals, ", "))
-		w.P(")")
-		w.P("RETURNING version;")
-		q.Insert = typedQuery{
-			Name: "Insert" + n.Model + "Version",
-			Kind: "one",
-			Doc: []string{
-				"Writes a proposal of this organisation's own into the history table: the",
-				"full typed snapshot" + piiPhrase(n) + ", plus who proposed it and what it",
-				"was based on. The status arrives as a parameter, and " + n.GuardFn(),
-				"rejects the two values only the database may assign. actions starts empty",
-				"and SetStatus appends to it; tx_hashes starts empty and the chain path",
-				"appends to it.",
+				"Which version of one " + n.Model + " is in effect, under a row lock. It is",
+				"what a new draft is numbered after and what a finishing step checks a",
+				"draft's base_version against, and the lock is what stops two steps",
+				"deciding that at the same time. No row means the object has no version in",
+				"effect yet.",
 			},
 			SQL: w.String(),
 		}
@@ -480,103 +361,86 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Kind: "one",
 			Doc: []string{
 				"Takes a row lock on the newest version of one " + n.Model + " and returns",
-				"its number. Propose runs this before it allocates the next version, so",
+				"its number. ProposeVersion runs this before it allocates the next one, so",
 				"two proposals cannot read the same highest version and compute the same",
 				"successor. An object with no history yet locks nothing — there is no row",
 				"to lock — and there " + n.OpenIndex() + " is what serialises the writers:",
-				"the one that loses sees an open proposal.",
+				"the one that loses sees an open draft.",
 			},
 			SQL: w.String(),
 		}
 	}
 
-	// ── Match ─────────────────────────────────────────────────────────────
+	// ── InsertDraft ───────────────────────────────────────────────────────
+	// This organisation's own proposal, written by the API: it holds every
+	// value, the private tier included, because it is the one making the
+	// change. source is USER and the trail starts empty — nothing has
+	// happened to the version yet.
 	{
+		cols := []string{n.PKCol, "version", "base_version"}
+		vals := []string{"$1", "$2", "$3"}
+		arg := 3
+		for _, f := range snap {
+			arg++
+			cols = append(cols, string(f.Desc.Name()))
+			vals = append(vals, typedBindExpr(f, arg))
+		}
+		for _, c := range []string{"effective_from", "proposed_by", "proposed_by_org", "remark"} {
+			arg++
+			cols = append(cols, c)
+			vals = append(vals, fmt.Sprintf("$%d", arg))
+		}
+		cols = append(cols, "version_status", "source", "proposed_at")
+		vals = append(vals, "'DRAFT'", "'USER'", "NOW()")
+
 		w := &sqlWriter{}
-		w.P("SELECT s.version,")
-		w.P("       (", typedSharedMatch(shared, "s", 2), ") AS matches")
-		w.P("  FROM ", n.Table, " s")
-		w.P(" WHERE s.", n.PKCol, " = $1;")
-		q.Match = typedQuery{
-			Name: "Match" + n.Model + "Current",
+		w.P("INSERT INTO ", n.History, " (")
+		w.P("  ", strings.Join(cols, ", "))
+		w.P(") VALUES (")
+		w.P("  ", strings.Join(vals, ", "))
+		w.P(")")
+		w.P("RETURNING version;")
+		q.InsertDraft = typedQuery{
+			Name: "Insert" + n.Model + "Draft",
 			Kind: "one",
 			Doc: []string{
-				"The version of one " + n.Model + " in effect, and whether its shared values",
-				"are already the ones supplied. ApplyFromChain asks this to tell a replayed",
-				"chain change from a real one: equal values mean there is nothing to",
-				"record, and different ones mean the version in effect is what the new one",
-				"is based on. No row means the object has no version in effect yet.",
-				"",
-				"Only the shared columns are compared. They are the whole of what travels",
-				"on chain; the private tier never does, so an organisation that did not",
-				"propose a version holds none of its private values and comparing those",
-				"would call every change it receives different.",
+				"Writes a proposal of this organisation's own into the history table: the",
+				"full typed snapshot" + piiPhrase(n) + ", plus who proposed it and what it",
+				"was based on. It is a DRAFT and nothing else — " + n.GuardFn() + " refuses",
+				"a version inserted in any other status — so nothing about the object in",
+				"effect changes until a step says the workflow is over.",
 			},
 			SQL: w.String(),
 		}
 	}
 
-	// ── Probe ─────────────────────────────────────────────────────────────
-	// What this organisation already holds for one version, under a row lock:
-	// its status, whether this transaction has been recorded against it
-	// before, and whether the shared values are the ones the event carries.
-	{
-		w := &sqlWriter{}
-		w.P("SELECT h.status,")
-		w.P("       COALESCE($3::bytea = ANY(h.tx_hashes), FALSE) AS replay,")
-		w.P("       (", typedSharedMatch(shared, "h", 4), ") AS matches")
-		w.P("  FROM ", n.History, " h")
-		w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
-		w.P("   FOR UPDATE;")
-		q.Probe = typedQuery{
-			Name: "Probe" + n.Model + "ChainVersion",
-			Kind: "one",
-			Doc: []string{
-				"What this organisation already holds for one version of " + article(n.Model),
-				n.Model + ", taking a row lock on it: the status it is in, whether the",
-				"transaction being recorded is already in its trail, and whether its shared",
-				"values are the ones the event carries. RecordFromChain asks this first —",
-				"no row means the version is new here and has to be written; a replay means",
-				"there is nothing to do; and values that differ mean the two organisations",
-				"are not looking at the same proposal.",
-			},
-			SQL: w.String(),
-		}
-	}
-
-	// ── RecordChain ───────────────────────────────────────────────────────
-	// A version this organisation does not have yet, arriving from the chain.
+	// ── AdoptDraft ────────────────────────────────────────────────────────
+	// A version this organisation has no row for, arriving from the chain.
 	// The shared values come from the event; the private ones are carried
-	// forward from this organisation's own current private row, which is
-	// where they are if it holds any — and NULL, through the outer join, if it
-	// does not.
+	// forward from the current row, which is where this organisation's own
+	// private values are if it holds any — and NULL, through the outer join,
+	// if it does not.
 	{
 		cols := []string{n.PKCol, "version", "base_version"}
 		vals := []string{"k.id", "$2", "$3"}
 		arg := 3
 		for _, f := range pii {
-			cols = append(cols, string(f.Desc.Name()))
-			vals = append(vals, "p."+string(f.Desc.Name()))
+			col := string(f.Desc.Name())
+			cols = append(cols, col)
+			vals = append(vals, "c."+col)
 		}
-		for _, f := range shared {
+		for _, f := range data {
 			arg++
 			cols = append(cols, string(f.Desc.Name()))
 			vals = append(vals, typedBindExpr(f, arg))
 		}
-		for _, c := range []string{"status", "effective_from",
-			"proposed_by", "proposed_by_org", "remark"} {
+		if app != nil {
 			arg++
-			cols = append(cols, c)
-			vals = append(vals, fmt.Sprintf("$%d", arg))
+			cols = append(cols, string(app.Desc.Name()))
+			vals = append(vals, typedBindExpr(app, arg))
 		}
-		arg++
-		cols = append(cols, "tx_hashes")
-		vals = append(vals, typedTxHashArray(arg))
-		arg++
-		cols = append(cols, "actions")
-		vals = append(vals, fmt.Sprintf("$%d::jsonb", arg))
-		cols = append(cols, "source", "proposed_at")
-		vals = append(vals, "'CHAIN'", "NOW()")
+		cols = append(cols, "version_status", "source", "proposed_at")
+		vals = append(vals, "'DRAFT'", "'CHAIN'", "NOW()")
 
 		w := &sqlWriter{}
 		w.P("INSERT INTO ", n.History, " (")
@@ -584,53 +448,296 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 		w.P(")")
 		w.P("SELECT ", strings.Join(vals, ", "))
 		w.P("  FROM (SELECT $1::", strings.ToLower(typedColumnType(pk)), " AS id) k")
-		if n.Kind.hasPrivate() {
-			w.P("  LEFT JOIN ", n.Private, " p ON p.", n.PKCol, " = k.id")
-		}
+		w.P("  LEFT JOIN ", n.Table, " c ON c.", n.PKCol, " = k.id")
 		w.P("RETURNING version;")
-		piiDoc := []string{}
-		if n.Kind.hasPrivate() {
-			piiDoc = []string{
-				"The private tier is not on the event and never is: it is carried forward",
-				"from this organisation's own " + n.Private + " row, so an organisation",
-				"that holds the private data keeps holding it across a change made",
-				"elsewhere, and one that does not records NULL rather than a blank.",
-			}
-		}
-		q.RecordChain = typedQuery{
-			Name: "Record" + n.Model + "ChainVersion",
+		q.AdoptDraft = typedQuery{
+			Name: "Adopt" + n.Model + "Draft",
 			Kind: "one",
-			Doc: append([]string{
-				"Writes a version that arrived from the chain: the shared values from the",
-				"event, source CHAIN, the status the chain says it is in, and the one",
-				"transaction that carried it as the start of its trail.",
-			}, piiDoc...),
+			Doc: []string{
+				"Writes a version this organisation has no row for, from a chain step that",
+				"names it. Another organisation proposed it, so the shared values are the",
+				"ones the step carries and source is CHAIN.",
+			},
+			SQL: w.String(),
+		}
+		if len(pii) > 0 {
+			q.AdoptDraft.Doc = append(q.AdoptDraft.Doc, "",
+				"The private tier is carried forward from the current row — this",
+				"organisation's own values for the version in effect, which the new version",
+				"is a change to. Where there is no current row, or this organisation holds",
+				"no private values for the object, the outer join leaves them NULL, which",
+				"is how a history row records not holding them.")
+		}
+	}
+
+	// ── Probe ─────────────────────────────────────────────────────────────
+	{
+		w := &sqlWriter{}
+		w.P("SELECT h.version_status, h.base_version, h.effective_from,")
+		w.P("       EXISTS (")
+		w.P("         SELECT 1 FROM jsonb_array_elements(h.actions) a")
+		w.P("          WHERE decode(a->>'tx_hash', 'base64') = $3::bytea")
+		w.P("       ) AS replay")
+		w.P("  FROM ", n.History, " h")
+		w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
+		w.P("   FOR UPDATE;")
+		q.Probe = typedQuery{
+			Name: "Probe" + n.Model + "Version",
+			Kind: "one",
+			Doc: []string{
+				"What this organisation holds for one version of " + article(n.Model) + " " + n.Model + ",",
+				"under a row lock: where the version stands, what it was based on, when it",
+				"took effect, and whether the transaction now being recorded is already in",
+				"its trail.",
+				"",
+				"That last column is what makes ApplyStep safe to call twice. A chain event",
+				"can arrive again — a replayed stream, a retried handler — and the second",
+				"call has to do nothing rather than append a second decision. The trail is",
+				"where the hashes are, so the trail is what is asked.",
+				"",
+				"No row at all means this organisation has never seen the version: another",
+				"organisation proposed it, and Adopt" + n.Model + "Draft is what writes it.",
+			},
 			SQL: w.String(),
 		}
 	}
 
-	// ── AdvanceChain ──────────────────────────────────────────────────────
+	// ── UpdateDraftPii ────────────────────────────────────────────────────
+	if len(pii) > 0 {
+		var sets []string
+		arg := 2
+		for _, f := range pii {
+			arg++
+			sets = append(sets, fmt.Sprintf("%s = %s", f.Desc.Name(), typedBindExpr(f, arg)))
+		}
+		w := &sqlWriter{}
+		w.P("UPDATE ", n.History)
+		w.P("   SET ", strings.Join(sets, ",\n       "))
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   AND version = $2")
+		w.P("   AND version_status = 'DRAFT';")
+		stmt := typedQuery{
+			Name: "Update" + n.Model + "DraftPii",
+			Kind: "execrows",
+			Doc: []string{
+				"Changes the private values of an open draft, and only of an open draft.",
+				"The private tier is local to this organisation: it is on no chain event",
+				"and no other organisation holds it, so correcting it is not a change",
+				"anyone else has to agree to. Affects no rows when the version is not a",
+				"DRAFT, which is what tells the caller to propose a new version instead.",
+			},
+			SQL: w.String(),
+		}
+		q.UpdateDraftPii = &stmt
+	}
+
+	// ── Steps ─────────────────────────────────────────────────────────────
+	// One statement per shape a step can have. The data columns are written
+	// or they are not — there is no "leave this one alone" value to pass,
+	// since NULL is a value a column may legitimately take.
+	stepSet := func(withData bool, firstArg int) ([]string, int) {
+		arg := firstArg
+		var sets []string
+		if app != nil {
+			sets = append(sets, fmt.Sprintf("%s = %s", app.Desc.Name(), typedBindExpr(app, arg)))
+			arg++
+		}
+		if withData {
+			for _, f := range data {
+				sets = append(sets, fmt.Sprintf("%s = %s", f.Desc.Name(), typedBindExpr(f, arg)))
+				arg++
+			}
+		}
+		sets = append(sets, fmt.Sprintf("actions = actions || $%d::jsonb", arg))
+		arg++
+		sets = append(sets, fmt.Sprintf(
+			"tx_hashes = CASE WHEN $%d::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $%d::bytea END", arg, arg))
+		return sets, arg
+	}
+
+	{
+		sets, _ := stepSet(false, 3)
+		w := &sqlWriter{}
+		w.P("UPDATE ", n.History)
+		w.P("   SET ", strings.Join(sets, ",\n       "))
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   AND version = $2")
+		w.P("   AND version_status = 'DRAFT';")
+		q.StepDraft = typedQuery{
+			Name: "Step" + n.Model + "Draft",
+			Kind: "execrows",
+			Doc: []string{
+				"Records a step on a draft that carries no new values: the application's",
+				"own status, the decision, and the transaction it was made in.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	{
+		sets, _ := stepSet(true, 3)
+		w := &sqlWriter{}
+		w.P("UPDATE ", n.History)
+		w.P("   SET ", strings.Join(sets, ",\n       "))
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   AND version = $2")
+		w.P("   AND version_status = 'DRAFT';")
+		q.StepDraftData = typedQuery{
+			Name: "Step" + n.Model + "DraftData",
+			Kind: "execrows",
+			Doc: []string{
+				"The same, for a step that carries shared values as well. A draft is the",
+				"one place they can change: once a version has taken effect its data is",
+				"what took effect, and " + n.GuardFn() + " refuses to edit it.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	{
+		arg := 3
+		var sets []string
+		if app != nil {
+			sets = append(sets, fmt.Sprintf("%s = %s", app.Desc.Name(), typedBindExpr(app, arg)))
+			arg++
+		}
+		sets = append(sets, fmt.Sprintf("actions = actions || $%d::jsonb", arg))
+		arg++
+		sets = append(sets, fmt.Sprintf(
+			"tx_hashes = CASE WHEN $%d::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $%d::bytea END", arg, arg))
+		w := &sqlWriter{}
+		w.P("UPDATE ", n.History)
+		w.P("   SET ", strings.Join(sets, ",\n       "))
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   AND version = $2")
+		w.P("   AND version_status = 'EFFECTIVE';")
+		q.StepEffective = typedQuery{
+			Name: "Step" + n.Model + "Effective",
+			Kind: "execrows",
+			Doc: []string{
+				"Records a step on the version in effect. Only the application's own",
+				"status and the trail may change here: what the object is doing moves on",
+				"without the object's data changing, and changing the data means proposing",
+				"a new version.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	// ── Promote ───────────────────────────────────────────────────────────
 	{
 		w := &sqlWriter{}
 		w.P("UPDATE ", n.History)
-		w.P("   SET status = $3,")
-		w.P("       tx_hashes = CASE WHEN $4::bytea IS NULL THEN tx_hashes ELSE tx_hashes || $4::bytea END,")
-		w.P("       actions = actions || $5::jsonb")
+		w.P("   SET version_status = 'EFFECTIVE',")
+		w.P("       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)")
 		w.P(" WHERE ", n.PKCol, " = $1")
 		w.P("   AND version = $2")
-		w.P("   AND status IN (", sqlList(typedOpenStatuses), ");")
-		q.AdvanceChain = typedQuery{
-			Name: "Advance" + n.Model + "ChainVersion",
+		w.P("   AND version_status = 'DRAFT'")
+		w.P("RETURNING effective_from;")
+		q.Promote = typedQuery{
+			Name: "Promote" + n.Model + "Version",
+			Kind: "one",
+			Doc: []string{
+				"Takes a draft into effect, and returns the date it takes effect from: the",
+				"date the step named, else the date the proposal asked for, else today. The",
+				"applier's own date wins so that replaying a chain writes the dates the",
+				"events carry rather than the day the replay happens to run on, which is",
+				"what lets two organisations that have seen the same events hold the same",
+				"periods.",
+				"",
+				"Returning the date is what the next statement needs: the version this one",
+				"replaces is closed exactly where this one opens.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	// ── Supersede ─────────────────────────────────────────────────────────
+	{
+		w := &sqlWriter{}
+		w.P("UPDATE ", n.History)
+		w.P("   SET version_status = 'SUPERSEDED', effective_to = $3")
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   AND version_status = 'EFFECTIVE'")
+		w.P("   AND version <> $2;")
+		q.Supersede = typedQuery{
+			Name: "Supersede" + n.Model + "Version",
 			Kind: "execrows",
 			Doc: []string{
-				"Records one chain step on a version this organisation already holds: the",
-				"status it has reached, the transaction appended to its trail and the",
-				"decision appended to its actions. The snapshot is not touched — whoever",
-				"proposed the version is who holds its values, and " + n.GuardFn(),
-				"would refuse a change to them past DRAFT anyway.",
+				"Retires the version that was in effect, closing its period where the new",
+				"one opens. The periods are half-open, so a date is covered by exactly one",
+				"version and AsOf has exactly one answer. Affects no rows for the first",
+				"version of an object, which replaces nothing.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	// ── Reject ────────────────────────────────────────────────────────────
+	{
+		w := &sqlWriter{}
+		w.P("UPDATE ", n.History)
+		w.P("   SET version_status = 'REJECTED'")
+		w.P(" WHERE ", n.PKCol, " = $1")
+		w.P("   AND version = $2")
+		w.P("   AND version_status = 'DRAFT';")
+		q.Reject = typedQuery{
+			Name: "Reject" + n.Model + "Version",
+			Kind: "execrows",
+			Doc: []string{
+				"Ends a draft's workflow without it taking effect. The current row is not",
+				"touched: nothing about the object in effect changes, because this version",
+				"never was in effect. The version is kept — a change that was proposed and",
+				"refused is part of the record — and the next proposal gets the next",
+				"number.",
+			},
+			SQL: w.String(),
+		}
+	}
+
+	// ── UpsertCurrent ─────────────────────────────────────────────────────
+	// The values are copied from the history row inside the database rather
+	// than sent back down, so the current row cannot disagree with the
+	// version it names — and <table>_check_version, which compares the two,
+	// could refuse it if it did.
+	{
+		cols := []string{n.PKCol}
+		for _, f := range snap {
+			cols = append(cols, string(f.Desc.Name()))
+		}
+		cols = append(cols, "version")
+		sel := make([]string, len(cols))
+		for i, c := range cols {
+			sel[i] = "h." + c
+		}
+		var sets []string
+		for _, c := range cols[1:] {
+			sets = append(sets, fmt.Sprintf("%s = EXCLUDED.%s", c, c))
+		}
+
+		w := &sqlWriter{}
+		w.P("INSERT INTO ", n.Table, " (")
+		w.P("  ", strings.Join(cols, ", "))
+		w.P(")")
+		w.P("SELECT ", strings.Join(sel, ", "))
+		w.P("  FROM ", n.History, " h")
+		w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
+		w.P("   AND h.version_status = 'EFFECTIVE'")
+		w.P("    ON CONFLICT (", n.PKCol, ") DO UPDATE SET")
+		w.P("       ", strings.Join(sets, ",\n       "), ";")
+		q.UpsertCurrent = typedQuery{
+			Name: "Upsert" + n.Model + "Current",
+			Kind: "execrows",
+			Doc: []string{
+				"Writes the current row from the version in effect — every column of",
+				"both tiers and the version number, copied from the history row inside the",
+				"database. The conflict target is the primary key, so the first version of",
+				"an object inserts and every later one updates.",
 				"",
-				"The WHERE narrows to the open statuses, so a step can never reopen a",
-				"version that was rejected or one the database has already applied.",
+				"This is the only write to " + n.Table + " sdm generates. It affects no rows",
+				"unless the version it names is EFFECTIVE, and " + n.CheckFn() + " refuses",
+				"any row that does not hold that version's own values, so the current table",
+				"cannot drift from the history it is derived from.",
 			},
 			SQL: w.String(),
 		}
@@ -642,7 +749,7 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 		w.P("DELETE FROM ", n.History)
 		w.P(" WHERE ", n.PKCol, " = $1")
 		w.P("   AND version = $2")
-		w.P("   AND status = 'DRAFT';")
+		w.P("   AND version_status = 'DRAFT';")
 		q.DiscardDraft = typedQuery{
 			Name: "Discard" + n.Model + "Draft",
 			Kind: "execrows",
@@ -650,72 +757,10 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 				"Deletes an abandoned draft, and only a draft. A draft that is thrown away",
 				"should not hold the version number it was given — the next proposal takes",
 				"it instead, so the numbers this organisation allocates stay the ones the",
-				"chain will carry. Every other version is kept: a proposal that was",
-				"submitted, even one that was rejected, is part of the record.",
+				"chain will carry. Every version whose workflow ended is kept.",
 			},
 			SQL: w.String(),
 		}
-	}
-
-	// ── SetStatus ─────────────────────────────────────────────────────────
-	// The WHERE narrows to the statuses the application owns, so this
-	// statement can never move a version out of EFFECTIVE or SUPERSEDED,
-	// whatever it is asked to set.
-	{
-		w := &sqlWriter{}
-		w.P("UPDATE ", n.History)
-		w.P("   SET status = $3,")
-		w.P("       actions = actions || $4::jsonb")
-		w.P(" WHERE ", n.PKCol, " = $1")
-		w.P("   AND version = $2")
-		w.P("   AND status IN (", sqlList(typedAppStatuses), ");")
-		q.SetStatus = typedQuery{
-			Name: "Set" + n.Model + "Status",
-			Kind: "execrows",
-			Doc: []string{
-				"Moves one version between the statuses the application owns and appends",
-				"the decision to actions. Which transitions are legal, who may make them",
-				"and how many approvals a change needs are the application's to decide;",
-				"the database only keeps the set of values closed and refuses to touch a",
-				"version it has already applied.",
-			},
-			SQL: w.String(),
-		}
-	}
-
-	// ── Apply ─────────────────────────────────────────────────────────────
-	// The snapshot is copied inside the database rather than sent back down,
-	// so the current row cannot disagree with the version it claims to hold,
-	// and applying is one statement per current table.
-	// ── Applied ───────────────────────────────────────────────────────────
-	{
-		w := &sqlWriter{}
-		w.P("SELECT h.status, h.effective_from")
-		w.P("  FROM ", n.History, " h")
-		w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
-		w.P("   FOR UPDATE;")
-		q.Applied = typedQuery{
-			Name: "Probe" + n.Model + "Applied",
-			Kind: "one",
-			Doc: []string{
-				"What one version's status and effective date are, under a row lock.",
-				"Apply asks this before it writes anything, because what it should do",
-				"depends on the answer: promote an APPROVED version, rewrite the current",
-				"row of one that is already EFFECTIVE — which is how a rebuild restores a",
-				"truncated current table — and do nothing at all for a SUPERSEDED one,",
-				"which is not the version in effect and must not become it again.",
-				"",
-				"The lock is the same row " + n.ApplyFn() + " takes, so the decision",
-				"and the write it leads to cannot be separated by another applier.",
-			},
-			SQL: w.String(),
-		}
-	}
-
-	q.Apply = typedApplyQuery(msg, n, false)
-	if n.Kind.hasPrivate() {
-		p := typedApplyQuery(msg, n, true)
-		q.ApplyPriv = &p
 	}
 
 	// ── History ───────────────────────────────────────────────────────────
@@ -729,9 +774,9 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Name: "List" + n.Model + "History",
 			Kind: "many",
 			Doc: []string{
-				"Every version of one " + n.Model + ", oldest first: the proposals that",
-				"were rejected and the drafts that were abandoned as well as the ones that",
-				"took effect. Nothing is ever deleted from this table.",
+				"Every version of one " + n.Model + ", oldest first: the ones that were",
+				"rejected as well as the ones that took effect. Nothing is ever deleted",
+				"from this table except a draft nobody finished.",
 			},
 			SQL: w.String(),
 		}
@@ -740,15 +785,15 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 	buildTypedWithOpenQueries(msg, n, &q)
 
 	// ── AsOf ──────────────────────────────────────────────────────────────
-	// Periods are half-open — [effective_from, effective_to) — because
-	// applying a version sets the outgoing one's effective_to to where the
+	// Periods are half-open — [effective_from, effective_to) — because a
+	// version taking effect sets the outgoing one's effective_to to where the
 	// incoming one starts. So a date is covered by exactly one version.
 	{
 		w := &sqlWriter{}
 		w.P("SELECT ", typedColumnList(typedHistoryColumns(msg, n, "h", "")))
 		w.P("  FROM ", n.History, " h")
 		w.P(" WHERE h.", n.PKCol, " = $1")
-		w.P("   AND h.status IN ('EFFECTIVE', 'SUPERSEDED')")
+		w.P("   AND h.version_status IN ('EFFECTIVE', 'SUPERSEDED')")
 		w.P("   AND h.effective_from <= $2")
 		w.P("   AND (h.effective_to IS NULL OR h.effective_to > $2)")
 		w.P(" ORDER BY h.version DESC")
@@ -758,104 +803,16 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Kind: "one",
 			Doc: []string{
 				"The version of one " + n.Model + " that was in effect on a given date.",
-				"Only applied versions have a period, so drafts and rejected proposals are",
-				"not candidates. The periods abut and do not overlap, so a date before the",
-				"first version returns nothing and any later date returns exactly one row.",
+				"Only a version that took effect has a period, so drafts and rejected",
+				"versions are not candidates. The periods abut and do not overlap, so a",
+				"date before the first version returns nothing and any later date returns",
+				"exactly one row.",
 			},
 			SQL: w.String(),
 		}
 	}
 
 	return q
-}
-
-// typedApplyQuery builds the statement that writes an approved snapshot into
-// one current table. The upsert's conflict target is the primary key, so the
-// first version of an object inserts and every later one updates;
-// <table>_apply_version does the promotion from the trigger either way.
-func typedApplyQuery(msg *protogen.Message, n typedNames, private bool) typedQuery {
-	table, name := n.Table, "Apply"+n.Model
-	tier := "shared"
-	if private {
-		table, name = n.Private, "Apply"+n.Model+"Private"
-		tier = "private"
-	}
-
-	cols := []string{n.PKCol}
-	for _, f := range typedTierFields(msg, private) {
-		cols = append(cols, string(f.Desc.Name()))
-	}
-	cols = append(cols, "version")
-	if !private {
-		cols = append(cols, "tx_hash", "remark")
-	}
-
-	sel := make([]string, len(cols))
-	for i, c := range cols {
-		if c == "tx_hash" {
-			// The current row carries the transaction that finished the
-			// version, which is the last one recorded against it.
-			sel[i] = typedLastTxHash("h")
-			continue
-		}
-		sel[i] = "h." + c
-	}
-	// The primary key is the conflict target, so it is not in the update set.
-	var sets []string
-	for _, c := range cols[1:] {
-		sets = append(sets, fmt.Sprintf("%s = EXCLUDED.%s", c, c))
-	}
-
-	// The private tier is written only where its values exist. Every other
-	// organisation records the same version with its private columns NULL,
-	// and inserting a row of blanks there would turn "we do not hold this"
-	// into "the holder has no name".
-	var held string
-	if private {
-		var any []string
-		for _, f := range typedPiiSnapshotFields(msg) {
-			any = append(any, fmt.Sprintf("h.%s IS NOT NULL", f.Desc.Name()))
-		}
-		if len(any) > 0 {
-			held = strings.Join(any, " OR ")
-		}
-	}
-
-	w := &sqlWriter{}
-	w.P("INSERT INTO ", table, " (")
-	w.P("  ", strings.Join(cols, ", "))
-	w.P(")")
-	w.P("SELECT ", strings.Join(sel, ", "))
-	w.P("  FROM ", n.History, " h")
-	w.P(" WHERE h.", n.PKCol, " = $1 AND h.version = $2")
-	w.P("   AND h.status IN ('APPROVED', 'EFFECTIVE')")
-	if held != "" {
-		w.P("   AND (", held, ")")
-	}
-	w.P("    ON CONFLICT (", n.PKCol, ") DO UPDATE SET")
-	w.P("       ", strings.Join(sets, ",\n       "), ";")
-
-	doc := []string{
-		"Writes the " + tier + " tier of one approved version into " + table + ".",
-		"The values are copied from the history row inside the database, so the",
-		"current row holds exactly what was approved; " + n.ApplyFn() + " then",
-		"checks that the version may take effect and marks it EFFECTIVE, retiring",
-		"the one it replaces. Affects no rows when that version does not exist.",
-	}
-	if held != "" {
-		doc = append(doc, "",
-			"It also affects no rows when the version's private columns are all NULL:",
-			"this organisation does not hold the private data for it, which is the",
-			"normal case for a change another organisation proposed. The shared row is",
-			"written either way, and that is what puts the version into effect.")
-	}
-
-	return typedQuery{
-		Name: name,
-		Kind: "execrows",
-		Doc:  doc,
-		SQL:  w.String(),
-	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

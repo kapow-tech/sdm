@@ -7,8 +7,6 @@ CREATE TABLE IF NOT EXISTS organisations (
   country char(2) NOT NULL CHECK (country = upper(country)),
   active BOOLEAN NOT NULL,
   version INTEGER NOT NULL,
-  tx_hash BYTEA,
-  remark TEXT,
   PRIMARY KEY (org_id),
   UNIQUE (name)
 );
@@ -20,7 +18,7 @@ CREATE TABLE IF NOT EXISTS organisations_history (
   name TEXT NOT NULL,
   country char(2) NOT NULL CHECK (country = upper(country)),
   active BOOLEAN NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED', 'EFFECTIVE', 'SUPERSEDED')),
+  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),
   effective_from DATE,
   effective_to DATE,
   source TEXT CHECK (source IN ('USER', 'CHAIN')),
@@ -35,59 +33,86 @@ CREATE TABLE IF NOT EXISTS organisations_history (
 
 CREATE UNIQUE INDEX IF NOT EXISTS organisations_history_one_open
   ON organisations_history (org_id)
-  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED');
+  WHERE version_status = 'DRAFT';
 
 CREATE INDEX IF NOT EXISTS organisations_history_effective_idx
   ON organisations_history (org_id, effective_from DESC)
-  WHERE status IN ('EFFECTIVE', 'SUPERSEDED');
-
-CREATE INDEX IF NOT EXISTS organisations_history_pending_idx
-  ON organisations_history (org_id, (status = 'REJECTED'), version DESC)
-  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
+  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');
 
 CREATE INDEX IF NOT EXISTS organisations_history_name_idx
   ON organisations_history (name)
-  WHERE status IN ('DRAFT', 'IN_APPROVAL', 'APPROVED', 'REJECTED');
+  WHERE version_status = 'DRAFT';
 
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION organisations_history_guard()
 RETURNS TRIGGER AS $$
 BEGIN
+  -- A version is born a draft. There is no way to insert one that is
+  -- already in effect: taking effect is a step, and a step is recorded.
   IF TG_OP = 'INSERT' THEN
-    IF NEW.status IN ('EFFECTIVE', 'SUPERSEDED') THEN
-      RAISE EXCEPTION 'sdm: organisations_history.status % is set by the database when a version is applied, not by the application', NEW.status
+    IF NEW.version_status <> 'DRAFT' THEN
+      RAISE EXCEPTION 'sdm: organisations_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.org_id, NEW.version, NEW.version_status
         USING ERRCODE = 'SD003';
     END IF;
     RETURN NEW;
   END IF;
 
-  -- organisations_apply_version sets sdm.promoting for the duration of the
-  -- promotion it performs; nothing else may move a row into either of
-  -- the two statuses the database owns.
-  IF NEW.status IS DISTINCT FROM OLD.status
-     AND NEW.status IN ('EFFECTIVE', 'SUPERSEDED')
-     AND COALESCE(current_setting('sdm.promoting', true), '') <> '1' THEN
-    RAISE EXCEPTION 'sdm: organisations_history.status % is set by the database when a version is applied, not by the application', NEW.status
-      USING ERRCODE = 'SD003';
-  END IF;
-
   -- tx_hashes records the chain transactions this version went through,
-  -- in order. A step may be appended; nothing may rewrite or drop one,
-  -- so the trail of how a version was approved cannot be edited after
-  -- the fact.
+  -- in order. A step may be appended; nothing may rewrite or drop one.
   IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]
      IS DISTINCT FROM OLD.tx_hashes THEN
     RAISE EXCEPTION 'sdm: organisations_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes
       USING ERRCODE = 'SD006';
   END IF;
 
-  -- A draft is editable; once it is in approval or beyond, the values
-  -- under review are what everyone approved or rejected.
-  IF OLD.status <> 'DRAFT'
-     AND (NEW.org_id, NEW.version, NEW.base_version, NEW.name, NEW.country, NEW.active)
-         IS DISTINCT FROM
-         (OLD.org_id, OLD.version, OLD.base_version, OLD.name, OLD.country, OLD.active) THEN
-    RAISE EXCEPTION 'sdm: the snapshot of organisations_history % version % cannot change once it leaves DRAFT', OLD.org_id, OLD.version
+  -- And the decision trail the same way: a step is appended, and what
+  -- was recorded stays recorded.
+  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)
+        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)
+       WHERE i <= jsonb_array_length(OLD.actions))
+     IS DISTINCT FROM OLD.actions THEN
+    RAISE EXCEPTION 'sdm: organisations_history.actions is append-only for % version %', OLD.org_id, OLD.version
+      USING ERRCODE = 'SD007';
+  END IF;
+
+  -- Where a version may go: a draft takes effect or is rejected, and
+  -- the version in effect is superseded by a newer one. Nothing else,
+  -- and nothing at all out of SUPERSEDED or REJECTED.
+  IF NEW.version_status IS DISTINCT FROM OLD.version_status
+     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN
+    RAISE EXCEPTION 'sdm: organisations_history % version % cannot go from % to %', OLD.org_id, OLD.version, OLD.version_status, NEW.version_status
+      USING ERRCODE = 'SD003';
+  END IF;
+
+  -- A draft is editable: that is what a draft is for.
+  IF OLD.version_status = 'DRAFT' THEN
+    RETURN NEW;
+  END IF;
+
+  IF OLD.version_status = 'EFFECTIVE' THEN
+    -- In effect: the application's own status may still be written, and
+    -- effective_to is set when a newer version supersedes this one.
+    -- The data is what took effect.
+    IF (NEW.org_id, NEW.version, NEW.base_version, NEW.name, NEW.country, NEW.active, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)
+       IS DISTINCT FROM
+       (OLD.org_id, OLD.version, OLD.base_version, OLD.name, OLD.country, OLD.active, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN
+      RAISE EXCEPTION 'sdm: organisations_history % version % is in effect: its data cannot change, propose a new version instead', OLD.org_id, OLD.version
+        USING ERRCODE = 'SD004';
+    END IF;
+    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to
+       AND NEW.version_status <> 'SUPERSEDED' THEN
+      RAISE EXCEPTION 'sdm: organisations_history % version % closes its period when it is superseded, not before', OLD.org_id, OLD.version
+        USING ERRCODE = 'SD004';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the
+  -- version is part of the record: only the trail still grows.
+  IF (NEW.org_id, NEW.version, NEW.base_version, NEW.name, NEW.country, NEW.active, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.effective_to, NEW.tx_hashes)
+     IS DISTINCT FROM
+     (OLD.org_id, OLD.version, OLD.base_version, OLD.name, OLD.country, OLD.active, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.effective_to, OLD.tx_hashes) THEN
+    RAISE EXCEPTION 'sdm: organisations_history % version % is %: nothing but its actions can change', OLD.org_id, OLD.version, OLD.version_status
       USING ERRCODE = 'SD004';
   END IF;
 
@@ -102,95 +127,43 @@ BEFORE INSERT OR UPDATE ON organisations_history
 FOR EACH ROW EXECUTE FUNCTION organisations_history_guard();
 
 -- +goose StatementBegin
-CREATE OR REPLACE FUNCTION organisations_apply_version()
+CREATE OR REPLACE FUNCTION organisations_check_version()
 RETURNS TRIGGER AS $$
 DECLARE
-  h            organisations_history;
-  cur_version  INTEGER;
-  eff_from     DATE;
+  h organisations_history;
 BEGIN
   SELECT * INTO h FROM organisations_history
-   WHERE org_id = NEW.org_id AND version = NEW.version
-   FOR UPDATE;
+   WHERE org_id = NEW.org_id AND version = NEW.version;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'sdm: no organisations_history row for % version %', NEW.org_id, NEW.version
       USING ERRCODE = 'SD001';
   END IF;
 
-  -- Apply copies these from the history row, so a disagreement means
-  -- the current row was written by something else. tx_hash is the last
-  -- transaction recorded against the version: a version goes through
-  -- several on chain, and the current row carries the one that finished
-  -- it.
-  IF TG_TABLE_NAME = 'organisations' THEN
-    IF NEW.tx_hash IS DISTINCT FROM h.tx_hashes[array_length(h.tx_hashes, 1)] OR NEW.remark IS DISTINCT FROM h.remark THEN
-      RAISE EXCEPTION 'sdm: organisations.tx_hash must be the last entry of organisations_history.tx_hashes, and remark must match, for % version %', NEW.org_id, NEW.version
-        USING ERRCODE = 'SD005';
-    END IF;
+  IF h.version_status <> 'EFFECTIVE' THEN
+    RAISE EXCEPTION 'sdm: organisations % cannot hold version %: it is %, not the version in effect', NEW.org_id, NEW.version, h.version_status
+      USING ERRCODE = 'SD005';
   END IF;
 
-  -- Already promoted: either the other current table of this entity is
-  -- being written for the same version in the same transaction, or an
-  -- apply is being replayed. Allowed, but only with this version's own
-  -- values: a current row may never drift from the version it names, so
-  -- an in-place edit that keeps the version number is refused here.
-  IF h.status = 'EFFECTIVE' THEN
-    IF TG_TABLE_NAME = 'organisations' THEN
-      IF (NEW.name, NEW.country, NEW.active)
-         IS DISTINCT FROM
-         (h.name, h.country, h.active) THEN
-        RAISE EXCEPTION 'sdm: organisations % holds version %, which is in effect: its values cannot be changed without proposing a new version', NEW.org_id, NEW.version
-          USING ERRCODE = 'SD005';
-      END IF;
-    END IF;
-    RETURN NEW;
+  IF (NEW.name, NEW.country, NEW.active)
+     IS DISTINCT FROM
+     (h.name, h.country, h.active) THEN
+    RAISE EXCEPTION 'sdm: organisations % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.org_id, NEW.version
+      USING ERRCODE = 'SD005';
   END IF;
-
-  IF h.status <> 'APPROVED' THEN
-    RAISE EXCEPTION 'sdm: organisations_history % version % is %, not APPROVED', NEW.org_id, NEW.version, h.status
-      USING ERRCODE = 'SD001';
-  END IF;
-
-  -- The current version is read from the shared table whichever table
-  -- is being written, and read rather than taken from OLD: an
-  -- INSERT ... ON CONFLICT DO UPDATE fires this trigger on its INSERT
-  -- pass too, where OLD does not exist although the row does.
-  SELECT version INTO cur_version FROM organisations
-   WHERE org_id = NEW.org_id FOR UPDATE;
-  IF cur_version IS DISTINCT FROM h.base_version THEN
-    RAISE EXCEPTION 'sdm: stale proposal: organisations % is at version %, version % was based on %', NEW.org_id, cur_version, NEW.version, h.base_version
-      USING ERRCODE = 'SD002';
-  END IF;
-
-  -- The date the version takes effect from: the applier's own, where it
-  -- set one for this transaction with sdm.WithEffectiveDate; otherwise
-  -- the date the proposal asked for, otherwise today. The applier's wins
-  -- so that replaying a chain writes the dates the events carry rather
-  -- than the day the replay happens to run on.
-  eff_from := COALESCE(
-    NULLIF(current_setting('sdm.effective_date', true), '')::DATE,
-    h.effective_from,
-    CURRENT_DATE);
-
-  PERFORM set_config('sdm.promoting', '1', true);
-  UPDATE organisations_history SET status = 'SUPERSEDED', effective_to = eff_from
-   WHERE org_id = NEW.org_id AND status = 'EFFECTIVE' AND version <> NEW.version;
-  UPDATE organisations_history SET status = 'EFFECTIVE', effective_from = eff_from
-   WHERE org_id = NEW.org_id AND version = NEW.version;
-  PERFORM set_config('sdm.promoting', '', true);
 
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
 -- +goose StatementEnd
 
-DROP TRIGGER IF EXISTS organisations_apply_version_trigger ON organisations;
-CREATE TRIGGER organisations_apply_version_trigger
+DROP TRIGGER IF EXISTS organisations_check_version_trigger ON organisations;
+CREATE TRIGGER organisations_check_version_trigger
 BEFORE INSERT OR UPDATE ON organisations
-FOR EACH ROW EXECUTE FUNCTION organisations_apply_version();
+FOR EACH ROW EXECUTE FUNCTION organisations_check_version();
 
 CREATE TABLE IF NOT EXISTS ledgers (
   ledger_id TEXT NOT NULL,
+  account_ref TEXT,
   org_id TEXT NOT NULL,
   label TEXT NOT NULL,
   currency char(3) NOT NULL CHECK (currency = upper(currency)),
@@ -203,13 +176,7 @@ CREATE TABLE IF NOT EXISTS ledgers (
   UNIQUE (label)
 );
 
-CREATE TABLE IF NOT EXISTS ledgers_private (
-  ledger_id TEXT NOT NULL,
-  account_ref TEXT NOT NULL,
-  PRIMARY KEY (ledger_id)
-);
-
-CREATE INDEX IF NOT EXISTS ledgers_private_account_ref_idx ON ledgers_private (account_ref);
+CREATE INDEX IF NOT EXISTS ledgers_account_ref_idx ON ledgers (account_ref);
 
 CREATE INDEX IF NOT EXISTS ledgers_org_id_idx ON ledgers (org_id);
 
@@ -227,9 +194,9 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE INDEX IF NOT EXISTS devices_last_seen_ms_idx ON devices (last_seen_ms);
 
 -- +goose Down
-DROP TRIGGER IF EXISTS organisations_apply_version_trigger ON organisations;
+DROP TRIGGER IF EXISTS organisations_check_version_trigger ON organisations;
 
-DROP FUNCTION IF EXISTS organisations_apply_version();
+DROP FUNCTION IF EXISTS organisations_check_version();
 
 DROP TRIGGER IF EXISTS organisations_history_guard_trigger ON organisations_history;
 
@@ -239,19 +206,15 @@ DROP INDEX IF EXISTS devices_last_seen_ms_idx;
 
 DROP INDEX IF EXISTS ledgers_org_id_idx;
 
-DROP INDEX IF EXISTS ledgers_private_account_ref_idx;
+DROP INDEX IF EXISTS ledgers_account_ref_idx;
 
 DROP INDEX IF EXISTS organisations_history_name_idx;
-
-DROP INDEX IF EXISTS organisations_history_pending_idx;
 
 DROP INDEX IF EXISTS organisations_history_effective_idx;
 
 DROP INDEX IF EXISTS organisations_history_one_open;
 
 DROP TABLE IF EXISTS devices;
-
-DROP TABLE IF EXISTS ledgers_private;
 
 DROP TABLE IF EXISTS ledgers;
 

@@ -124,6 +124,116 @@ func (Invoice_Kind) EnumDescriptor() ([]byte, []int) {
 	return file_registry_registry_proto_rawDescGZIP(), []int{2, 1}
 }
 
+type Invoice_Status int32
+
+const (
+	Invoice_STATUS_UNSPECIFIED Invoice_Status = 0
+	Invoice_CREATED            Invoice_Status = 1
+	Invoice_SELLER_APPROVED    Invoice_Status = 2
+	Invoice_BUYER_APPROVED     Invoice_Status = 3
+	Invoice_REFUSED            Invoice_Status = 4
+)
+
+// Enum value maps for Invoice_Status.
+var (
+	Invoice_Status_name = map[int32]string{
+		0: "STATUS_UNSPECIFIED",
+		1: "CREATED",
+		2: "SELLER_APPROVED",
+		3: "BUYER_APPROVED",
+		4: "REFUSED",
+	}
+	Invoice_Status_value = map[string]int32{
+		"STATUS_UNSPECIFIED": 0,
+		"CREATED":            1,
+		"SELLER_APPROVED":    2,
+		"BUYER_APPROVED":     3,
+		"REFUSED":            4,
+	}
+)
+
+func (x Invoice_Status) Enum() *Invoice_Status {
+	p := new(Invoice_Status)
+	*p = x
+	return p
+}
+
+func (x Invoice_Status) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Invoice_Status) Descriptor() protoreflect.EnumDescriptor {
+	return file_registry_registry_proto_enumTypes[2].Descriptor()
+}
+
+func (Invoice_Status) Type() protoreflect.EnumType {
+	return &file_registry_registry_proto_enumTypes[2]
+}
+
+func (x Invoice_Status) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Invoice_Status.Descriptor instead.
+func (Invoice_Status) EnumDescriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{2, 2}
+}
+
+type Mandate_State int32
+
+const (
+	Mandate_STATE_UNSPECIFIED Mandate_State = 0
+	Mandate_REQUESTED         Mandate_State = 1
+	Mandate_ACTIVE            Mandate_State = 2
+	Mandate_DECLINED          Mandate_State = 3
+	Mandate_WITHDRAWN         Mandate_State = 4
+)
+
+// Enum value maps for Mandate_State.
+var (
+	Mandate_State_name = map[int32]string{
+		0: "STATE_UNSPECIFIED",
+		1: "REQUESTED",
+		2: "ACTIVE",
+		3: "DECLINED",
+		4: "WITHDRAWN",
+	}
+	Mandate_State_value = map[string]int32{
+		"STATE_UNSPECIFIED": 0,
+		"REQUESTED":         1,
+		"ACTIVE":            2,
+		"DECLINED":          3,
+		"WITHDRAWN":         4,
+	}
+)
+
+func (x Mandate_State) Enum() *Mandate_State {
+	p := new(Mandate_State)
+	*p = x
+	return p
+}
+
+func (x Mandate_State) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (Mandate_State) Descriptor() protoreflect.EnumDescriptor {
+	return file_registry_registry_proto_enumTypes[3].Descriptor()
+}
+
+func (Mandate_State) Type() protoreflect.EnumType {
+	return &file_registry_registry_proto_enumTypes[3]
+}
+
+func (x Mandate_State) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use Mandate_State.Descriptor instead.
+func (Mandate_State) EnumDescriptor() ([]byte, []int) {
+	return file_registry_registry_proto_rawDescGZIP(), []int{6, 0}
+}
+
 type Money struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Amount        string                 `protobuf:"bytes,1,opt,name=amount,proto3" json:"amount,omitempty"`
@@ -263,6 +373,7 @@ type Invoice struct {
 	Total         *Money                 `protobuf:"bytes,15,opt,name=total,proto3,oneof" json:"total,omitempty"`
 	Lines         []*Money               `protobuf:"bytes,16,rep,name=lines,proto3" json:"lines,omitempty"`
 	Metadata      string                 `protobuf:"bytes,17,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	Status        Invoice_Status         `protobuf:"varint,18,opt,name=status,proto3,enum=registry.Invoice_Status" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -414,6 +525,13 @@ func (x *Invoice) GetMetadata() string {
 		return x.Metadata
 	}
 	return ""
+}
+
+func (x *Invoice) GetStatus() Invoice_Status {
+	if x != nil {
+		return x.Status
+	}
+	return Invoice_STATUS_UNSPECIFIED
 }
 
 type Reminder struct {
@@ -666,6 +784,7 @@ type Mandate struct {
 	LedgerId      string                 `protobuf:"bytes,2,opt,name=ledger_id,json=ledgerId,proto3" json:"ledger_id,omitempty"`
 	StatusNote    string                 `protobuf:"bytes,3,opt,name=status_note,json=statusNote,proto3" json:"status_note,omitempty"`
 	Holder        *string                `protobuf:"bytes,4,opt,name=holder,proto3,oneof" json:"holder,omitempty"`
+	State         Mandate_State          `protobuf:"varint,5,opt,name=state,proto3,enum=registry.Mandate_State" json:"state,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -728,6 +847,13 @@ func (x *Mandate) GetHolder() string {
 	return ""
 }
 
+func (x *Mandate) GetState() Mandate_State {
+	if x != nil {
+		return x.State
+	}
+	return Mandate_STATE_UNSPECIFIED
+}
+
 var File_registry_registry_proto protoreflect.FileDescriptor
 
 const file_registry_registry_proto_rawDesc = "" +
@@ -740,7 +866,7 @@ const file_registry_registry_proto_rawDesc = "" +
 	"\x06org_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\x05orgId\x12\x18\n" +
 	"\x04name\x18\x02 \x01(\tB\x04\xa8\xb5\x18\x01R\x04name\x12A\n" +
 	"\acountry\x18\x03 \x01(\tB'ʵ\x18\achar(2)ҵ\x18\x18country = upper(country)R\acountry\x12\x16\n" +
-	"\x06active\x18\x04 \x01(\bR\x06active\"\x9c\a\n" +
+	"\x06active\x18\x04 \x01(\bR\x06active\"\xc5\b\n" +
 	"\aInvoice\x12#\n" +
 	"\n" +
 	"invoice_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\tinvoiceId\x12'\n" +
@@ -764,7 +890,8 @@ const file_registry_registry_proto_rawDesc = "" +
 	"\x04kind\x18\x0e \x01(\x0e2\x16.registry.Invoice.KindR\x04kind\x12*\n" +
 	"\x05total\x18\x0f \x01(\v2\x0f.registry.MoneyH\x02R\x05total\x88\x01\x01\x12%\n" +
 	"\x05lines\x18\x10 \x03(\v2\x0f.registry.MoneyR\x05lines\x12 \n" +
-	"\bmetadata\x18\x11 \x01(\tB\x04\xc0\xb5\x18\x01R\bmetadata\"U\n" +
+	"\bmetadata\x18\x11 \x01(\tB\x04\xc0\xb5\x18\x01R\bmetadata\x126\n" +
+	"\x06status\x18\x12 \x01(\x0e2\x18.registry.Invoice.StatusB\x04\xe0\xb5\x18\x01R\x06status\"U\n" +
 	"\rApprovalStage\x12\x1e\n" +
 	"\x1aAPPROVAL_STAGE_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05MAKER\x10\x01\x12\v\n" +
@@ -773,7 +900,13 @@ const file_registry_registry_proto_rawDesc = "" +
 	"\x04Kind\x12\x14\n" +
 	"\x10KIND_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05GOODS\x10\x01\x12\f\n" +
-	"\bSERVICES\x10\x02B\a\n" +
+	"\bSERVICES\x10\x02\"o\n" +
+	"\x06Status\x12\x16\n" +
+	"\x12STATUS_UNSPECIFIED\x10\x00\x12\v\n" +
+	"\aCREATED\x10\x01\x12\x13\n" +
+	"\x0fSELLER_APPROVED\x10\x02\x12\x18\n" +
+	"\x0eBUYER_APPROVED\x10\x03\x1a\x04\xc0\xc1\x18\x01\x12\x11\n" +
+	"\aREFUSED\x10\x04\x1a\x04\xc8\xc1\x18\x01B\a\n" +
 	"\x05_noteB\r\n" +
 	"\v_settled_atB\b\n" +
 	"\x06_total\"\x9e\x02\n" +
@@ -803,14 +936,21 @@ const file_registry_registry_proto_rawDesc = "" +
 	"\tdevice_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\bdeviceId\x12\x1a\n" +
 	"\x05owner\x18\x02 \x01(\tB\x04\x90\xb5\x18\x01R\x05owner\x12\x1a\n" +
 	"\x05label\x18\x03 \x01(\tB\x04\xa8\xb5\x18\x01R\x05label\x129\n" +
-	"\aseen_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\x04\x98\xb5\x18\x01R\x06seenAt:\b\xa0\xbb\x18\x01\xa8\xbb\x18\x00\"\xb0\x01\n" +
+	"\aseen_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampB\x04\x98\xb5\x18\x01R\x06seenAt:\b\xa0\xbb\x18\x01\xa8\xbb\x18\x00\"\xcf\x02\n" +
 	"\aMandate\x12#\n" +
 	"\n" +
 	"mandate_id\x18\x01 \x01(\tB\x04\x80\xb5\x18\x01R\tmandateId\x121\n" +
 	"\tledger_id\x18\x02 \x01(\tB\x14\xb2\xb5\x18\x10Ledger.ledger_idR\bledgerId\x12\x1f\n" +
 	"\vstatus_note\x18\x03 \x01(\tR\n" +
 	"statusNote\x12!\n" +
-	"\x06holder\x18\x04 \x01(\tB\x04\x90\xb5\x18\x01H\x00R\x06holder\x88\x01\x01B\t\n" +
+	"\x06holder\x18\x04 \x01(\tB\x04\x90\xb5\x18\x01H\x00R\x06holder\x88\x01\x01\x123\n" +
+	"\x05state\x18\x05 \x01(\x0e2\x17.registry.Mandate.StateB\x04\xe0\xb5\x18\x01R\x05state\"h\n" +
+	"\x05State\x12\x15\n" +
+	"\x11STATE_UNSPECIFIED\x10\x00\x12\r\n" +
+	"\tREQUESTED\x10\x01\x12\x10\n" +
+	"\x06ACTIVE\x10\x02\x1a\x04\xc0\xc1\x18\x01\x12\x12\n" +
+	"\bDECLINED\x10\x03\x1a\x04\xc8\xc1\x18\x01\x12\x13\n" +
+	"\tWITHDRAWN\x10\x04\x1a\x04\xc8\xc1\x18\x01B\t\n" +
 	"\a_holderB.Z,github.com/kapow-tech/sdm/exp/typed/registryb\x06proto3"
 
 var (
@@ -825,33 +965,37 @@ func file_registry_registry_proto_rawDescGZIP() []byte {
 	return file_registry_registry_proto_rawDescData
 }
 
-var file_registry_registry_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_registry_registry_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
 var file_registry_registry_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_registry_registry_proto_goTypes = []any{
 	(Invoice_ApprovalStage)(0),    // 0: registry.Invoice.ApprovalStage
 	(Invoice_Kind)(0),             // 1: registry.Invoice.Kind
-	(*Money)(nil),                 // 2: registry.Money
-	(*Organisation)(nil),          // 3: registry.Organisation
-	(*Invoice)(nil),               // 4: registry.Invoice
-	(*Reminder)(nil),              // 5: registry.Reminder
-	(*Ledger)(nil),                // 6: registry.Ledger
-	(*Device)(nil),                // 7: registry.Device
-	(*Mandate)(nil),               // 8: registry.Mandate
-	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
+	(Invoice_Status)(0),           // 2: registry.Invoice.Status
+	(Mandate_State)(0),            // 3: registry.Mandate.State
+	(*Money)(nil),                 // 4: registry.Money
+	(*Organisation)(nil),          // 5: registry.Organisation
+	(*Invoice)(nil),               // 6: registry.Invoice
+	(*Reminder)(nil),              // 7: registry.Reminder
+	(*Ledger)(nil),                // 8: registry.Ledger
+	(*Device)(nil),                // 9: registry.Device
+	(*Mandate)(nil),               // 10: registry.Mandate
+	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
 }
 var file_registry_registry_proto_depIdxs = []int32{
-	9, // 0: registry.Invoice.issued_at:type_name -> google.protobuf.Timestamp
-	9, // 1: registry.Invoice.settled_at:type_name -> google.protobuf.Timestamp
-	1, // 2: registry.Invoice.kind:type_name -> registry.Invoice.Kind
-	2, // 3: registry.Invoice.total:type_name -> registry.Money
-	2, // 4: registry.Invoice.lines:type_name -> registry.Money
-	9, // 5: registry.Reminder.due_at:type_name -> google.protobuf.Timestamp
-	9, // 6: registry.Device.seen_at:type_name -> google.protobuf.Timestamp
-	7, // [7:7] is the sub-list for method output_type
-	7, // [7:7] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	11, // 0: registry.Invoice.issued_at:type_name -> google.protobuf.Timestamp
+	11, // 1: registry.Invoice.settled_at:type_name -> google.protobuf.Timestamp
+	1,  // 2: registry.Invoice.kind:type_name -> registry.Invoice.Kind
+	4,  // 3: registry.Invoice.total:type_name -> registry.Money
+	4,  // 4: registry.Invoice.lines:type_name -> registry.Money
+	2,  // 5: registry.Invoice.status:type_name -> registry.Invoice.Status
+	11, // 6: registry.Reminder.due_at:type_name -> google.protobuf.Timestamp
+	11, // 7: registry.Device.seen_at:type_name -> google.protobuf.Timestamp
+	3,  // 8: registry.Mandate.state:type_name -> registry.Mandate.State
+	9,  // [9:9] is the sub-list for method output_type
+	9,  // [9:9] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_registry_registry_proto_init() }
@@ -868,7 +1012,7 @@ func file_registry_registry_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_registry_registry_proto_rawDesc), len(file_registry_registry_proto_rawDesc)),
-			NumEnums:      2,
+			NumEnums:      4,
 			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,

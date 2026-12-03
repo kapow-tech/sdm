@@ -18,9 +18,9 @@ import (
 // (sdm.local) x (sdm.versioned), and both foreign-key directions between a
 // versioned entity and an unversioned one.
 
-// TestUnversionedTables is the shape of it: an unversioned entity has its
-// current tables and nothing else — no history table, no triggers on the
-// tables it does have, and no version column on them.
+// TestUnversionedTables is the shape of it: an unversioned entity has its one
+// current table and nothing else — no history table, no trigger on the table
+// it does have, and no version column on it.
 func TestUnversionedTables(t *testing.T) {
 	ctx := context.Background()
 
@@ -29,7 +29,6 @@ func TestUnversionedTables(t *testing.T) {
 		history bool
 	}{
 		{"ledgers", false},
-		{"ledgers_private", false},
 		{"devices", false},
 		{"mandates", true},
 		{"mandates_history", true},
@@ -45,7 +44,7 @@ func TestUnversionedTables(t *testing.T) {
 			t.Errorf("table %s does not exist", tc.table)
 		}
 	}
-	for _, table := range []string{"ledgers_history", "devices_history"} {
+	for _, table := range []string{"ledgers_history", "devices_history", "ledgers_private"} {
 		var exists bool
 		if err := pool.QueryRow(ctx,
 			`SELECT EXISTS (SELECT 1 FROM information_schema.tables
@@ -54,12 +53,12 @@ func TestUnversionedTables(t *testing.T) {
 			t.Fatal(err)
 		}
 		if exists {
-			t.Errorf("table %s exists: an unversioned entity should have no history table", table)
+			t.Errorf("table %s exists: an unversioned entity has one table and no history", table)
 		}
 	}
 
 	// No version column, and no trigger, on either unversioned table.
-	for _, table := range []string{"ledgers", "ledgers_private", "devices"} {
+	for _, table := range []string{"ledgers", "devices"} {
 		var hasVersion bool
 		if err := pool.QueryRow(ctx,
 			`SELECT EXISTS (SELECT 1 FROM information_schema.columns
@@ -186,17 +185,17 @@ func TestUnversionedWrites(t *testing.T) {
 		t.Errorf("pointing at an Organisation that is not there: err = %v, want a foreign-key violation", err)
 	}
 
-	// Delete removes both tiers and reports an object that was not there.
+	// Delete removes the row and reports an object that was not there.
 	if err := repo.Delete(ctx, id); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	var left int
 	if err := pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM ledgers_private WHERE ledger_id = $1`, id).Scan(&left); err != nil {
+		`SELECT count(*) FROM ledgers WHERE ledger_id = $1`, id).Scan(&left); err != nil {
 		t.Fatal(err)
 	}
 	if left != 0 {
-		t.Errorf("after delete, ledgers_private holds %d row(s)", left)
+		t.Errorf("after delete, ledgers holds %d row(s)", left)
 	}
 	if err := repo.Delete(ctx, id); !errors.Is(err, sdm.ErrNoSuchObject) {
 		t.Errorf("deleting twice: err = %v, want sdm.ErrNoSuchObject", err)
@@ -274,27 +273,23 @@ func TestForeignKeysBothWays(t *testing.T) {
 	holder := "Asha Rao"
 	mandateID := uniqueID("man")
 	good := &registry.Mandate{MandateId: mandateID, LedgerId: ledgerID, StatusNote: "live", Holder: &holder}
-	v, err := mandates.Propose(ctx, good, 0, sdm.StatusInApproval)
+	v, err := mandates.ProposeVersion(ctx, mandateID, good, good)
 	if err != nil {
 		t.Fatalf("propose: %v", err)
 	}
-	if err := mandates.SetStatus(ctx, mandateID, v, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := mandates.Apply(ctx, mandateID, v); err != nil {
+	if err := mandates.ApplyStep(ctx, mandateID, v, registry.Mandate_ACTIVE, nil,
+		sdm.Action{TxHash: txHash("fk-good", mandateID)}); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 
 	badID := uniqueID("man")
 	bad := &registry.Mandate{MandateId: badID, LedgerId: uniqueID("nosuchledger"), StatusNote: "live"}
-	bv, err := mandates.Propose(ctx, bad, 0, sdm.StatusInApproval)
+	bv, err := mandates.ProposeVersion(ctx, badID, bad, bad)
 	if err != nil {
 		t.Fatalf("proposing a Mandate against a Ledger that does not exist should be storable: %v", err)
 	}
-	if err := mandates.SetStatus(ctx, badID, bv, sdm.StatusApproved, sdm.Action{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := mandates.Apply(ctx, badID, bv); !containsCode(err, "23503") {
+	if err := mandates.ApplyStep(ctx, badID, bv, registry.Mandate_ACTIVE, nil,
+		sdm.Action{TxHash: txHash("fk-bad", badID)}); !containsCode(err, "23503") {
 		t.Errorf("applying it: err = %v, want a foreign-key violation", err)
 	}
 

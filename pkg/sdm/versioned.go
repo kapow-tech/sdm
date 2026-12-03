@@ -8,88 +8,111 @@ import (
 
 // The vocabulary of the typed-versioned storage mode, shared by every repo
 // sdm generates for it. It lives here rather than in the generated helpers for
-// the same reason the actor context key does: a status an application sets in
+// the same reason the actor context key does: a value an application passes in
 // one package has to be the same value the repo in another package compares
 // against, and errors.Is has to work across packages.
 
-// ProposalStatus is the status of one version of an object.
+// VersionStatus is where one version of an object stands in its own
+// lifecycle — not where the transaction that carries it stands, and not what
+// the application thinks the object is doing.
 //
-// The application owns the first four and moves between them as its approval
-// flow requires; the database only keeps the set closed. The last two are the
-// database's: it assigns them when a version is applied, and rejects an
-// application that tries to set them.
-type ProposalStatus string
+// Those are three different things, and sdm only owns this one. The
+// application's own status is an ordinary enum column on the entity, marked
+// with (sdm.app_status). Whether a transaction is in flight, sent or failed is
+// the application's outbox's business: sdm has no column for it and makes no
+// assumption about it.
+type VersionStatus string
 
-// The statuses of a version.
+// The four statuses a version can have.
 const (
-	// StatusDraft is an editable proposal: its snapshot may still change.
-	StatusDraft ProposalStatus = "DRAFT"
-	// StatusInApproval is a proposal under review. From here on the snapshot
-	// is frozen — what was submitted is what is being decided on.
-	StatusInApproval ProposalStatus = "IN_APPROVAL"
-	// StatusApproved is a proposal cleared to take effect. Apply is what makes
-	// it do so.
-	StatusApproved ProposalStatus = "APPROVED"
-	// StatusRejected is a proposal that will not take effect. It is kept.
-	StatusRejected ProposalStatus = "REJECTED"
-	// StatusEffective is the version in effect. Set by the database when a
-	// version is applied; there is at most one per object.
-	StatusEffective ProposalStatus = "EFFECTIVE"
-	// StatusSuperseded is a version that was in effect and has been replaced.
-	// Set by the database, with effective_to closing its period.
-	StatusSuperseded ProposalStatus = "SUPERSEDED"
+	// StatusDraft is a version going through its workflow. It is not in force,
+	// its data may still change, and at most one version per object may be in
+	// this status at a time.
+	StatusDraft VersionStatus = "DRAFT"
+	// StatusEffective is the version in force: its workflow finished with a
+	// value marked (sdm.effective). There is at most one per object, and it is
+	// the version the current row holds.
+	//
+	// It says the workflow is done, not that the chain has confirmed
+	// anything — confirmation is what made the applier write the step that
+	// finished it.
+	StatusEffective VersionStatus = "EFFECTIVE"
+	// StatusSuperseded is a version that was in force until a newer one took
+	// effect. Its effective_to is where the newer one starts.
+	StatusSuperseded VersionStatus = "SUPERSEDED"
+	// StatusRejected is a version whose workflow ended without it taking
+	// effect. It is kept: a proposal that was made and refused is part of the
+	// record.
+	StatusRejected VersionStatus = "REJECTED"
 )
 
-// IsOpen reports whether a version is an open proposal: at most one version
-// per object may be open at a time.
-func (s ProposalStatus) IsOpen() bool {
-	return s == StatusDraft || s == StatusInApproval || s == StatusApproved
-}
-
-// IsApplicationOwned reports whether the application may set this status. The
-// two it may not are assigned by the database when a version is applied.
-func (s ProposalStatus) IsApplicationOwned() bool {
+// Valid reports whether s is one of the four statuses the history table's
+// CHECK constraint permits.
+func (s VersionStatus) Valid() bool {
 	switch s {
-	case StatusDraft, StatusInApproval, StatusApproved, StatusRejected:
+	case StatusDraft, StatusEffective, StatusSuperseded, StatusRejected:
 		return true
 	}
 	return false
 }
 
-// IsChainRecordable reports whether RecordFromChain may record this status.
-// Approvals happen on chain, so what arrives from it is a proposal under
-// review, one that was approved, or one that was rejected. DRAFT never does:
-// a draft is the one state that stays inside the organisation that wrote it.
-// EFFECTIVE and SUPERSEDED never do either — those are the database's, set
-// when a version is applied.
-func (s ProposalStatus) IsChainRecordable() bool {
-	switch s {
-	case StatusInApproval, StatusApproved, StatusRejected:
+// Settled reports whether a version's workflow is over. A settled version's
+// data can no longer change; only its decision trail grows.
+func (s VersionStatus) Settled() bool {
+	return s == StatusSuperseded || s == StatusRejected
+}
+
+// StepOutcome is what a step does to a version's own lifecycle, for an entity
+// that has no (sdm.app_status) field to read it from.
+//
+// An entity that has one does not use this: its ApplyStep takes a value of
+// that enum, and the (sdm.effective) and (sdm.rejected) markers on the value
+// say the same thing. This is the same choice, made explicitly, for an entity
+// whose workflow is not modelled as a status column.
+type StepOutcome string
+
+// The three things a step can do to a version.
+const (
+	// StepOngoing leaves the version where it is. The step is recorded and
+	// the draft stays open.
+	StepOngoing StepOutcome = "ONGOING"
+	// StepEffective finishes the workflow: the draft takes effect, the version
+	// it replaces is superseded, and the current row is written from it.
+	StepEffective StepOutcome = "EFFECTIVE"
+	// StepRejected ends the workflow without the version taking effect. The
+	// current row is left alone.
+	StepRejected StepOutcome = "REJECTED"
+)
+
+// Valid reports whether o is one of the three outcomes.
+func (o StepOutcome) Valid() bool {
+	switch o {
+	case StepOngoing, StepEffective, StepRejected:
 		return true
 	}
 	return false
-}
-
-// Valid reports whether s is one of the six statuses the history table's CHECK
-// constraint permits.
-func (s ProposalStatus) Valid() bool {
-	return s.IsApplicationOwned() || s == StatusEffective || s == StatusSuperseded
 }
 
 // Action is one entry in a version's actions list: who did what to the
-// proposal, and when. The generated SetStatus appends one per call, so the
-// list is the decision trail of the version.
+// version, when, and in which chain transaction. ApplyStep appends exactly one
+// per call, so the list is the version's decision trail.
 //
 // What the decisions mean, who may make them and how many are needed is the
 // application's to define — sdm only stores them.
+//
+// A decision's free-text note belongs in Remark here, not in a field of the
+// entity. Recording a decision then never produces a new version: the entity's
+// data is what a version is, and a note about a decision is not data about the
+// object.
 type Action struct {
 	Actor    string `json:"actor,omitempty"`
 	ActorOrg string `json:"actor_org,omitempty"`
 	Decision string `json:"decision,omitempty"`
 	Remark   string `json:"remark,omitempty"`
-	// TxHash is the chain transaction this decision was made in, for a
-	// decision that was. The version's tx_hashes holds the same hashes in
-	// order; this says which action each one belongs to.
+	// TxHash is the chain transaction this step was made in. ApplyStep is
+	// idempotent on it: a second call carrying a hash the version's trail
+	// already holds does nothing at all, which is what makes replaying an
+	// event stream safe.
 	TxHash []byte    `json:"tx_hash,omitempty"`
 	At     time.Time `json:"at"`
 }
@@ -100,93 +123,75 @@ type Page struct {
 	Offset int32
 }
 
-// ProposeOptions carries the parts of a proposal that are not the snapshot,
-// the base version or the status. Set them with the With* options.
-type ProposeOptions struct {
-	// EffectiveFrom is the date the version should take effect from, for a
-	// change agreed now and due later. Left unset, applying the version makes
-	// it effective from the day it is applied. Nothing schedules a future
-	// date: the version becomes EFFECTIVE when Apply runs, and
-	// effective_from is what AsOf reads. Applying with WithEffectiveDate
-	// overrides it.
+// WriteOptions carries the parts of a write that are neither the values nor
+// the identity. Set them with the With* options.
+type WriteOptions struct {
+	// EffectiveFrom is the date a proposed version should take effect from,
+	// for a change agreed now and due later. Left unset, the step that
+	// finishes the workflow makes the version effective from the day it runs.
+	// Nothing schedules a future date: the version becomes EFFECTIVE when the
+	// step says so, and effective_from is what AsOf reads.
 	EffectiveFrom *time.Time
-	// Remark is the note that travels with the version and ends up on the
-	// current row once the version is in effect.
+	// Remark is the note that travels with the version itself. A note about a
+	// decision belongs on the Action instead.
 	Remark *string
-	// ApplyIfApproved makes RecordFromChain apply the version, in the same
-	// transaction, when the status it recorded is APPROVED. Without it
-	// recording and applying are separate: the gateway records every chain
-	// step and decides for itself when the organisation wants the version in
-	// effect. Propose ignores it — a proposal is never applied by writing it.
-	ApplyIfApproved bool
-	// EffectiveDate is the date the applier puts the version into effect
-	// from, overriding both the effective_from the proposal carries and the
-	// date the apply happens on. Set it with WithEffectiveDate. Propose
-	// ignores it: the date a proposer asks for is EffectiveFrom, and this is
-	// the date the version is actually given when it goes into effect.
+	// EffectiveDate is the date the step that finishes a workflow puts the
+	// version into effect from, overriding both the date the proposal asked
+	// for and the day the step runs on. Set it with WithEffectiveDate.
+	//
+	// It is what makes applying deterministic: an applier replaying the chain
+	// writes the date the event carries rather than the day it happens to
+	// catch up, so two organisations that have seen the same events hold the
+	// same periods.
 	EffectiveDate *time.Time
 	// TxHash is the chain transaction a row came from, for the direct writes
 	// of an unversioned entity — (sdm.versioned) = false — which have no
 	// version to hang a transaction trail on and store it on the row itself.
-	// Set it with WithTxHash. The versioned path ignores it: there, a
-	// transaction is recorded against a version by RecordFromChain and the
-	// current row's tx_hash is copied from it by Apply.
+	// The versioned path ignores it: there, a transaction is recorded against
+	// a version by the Action that ApplyStep appends.
 	TxHash []byte
 }
 
-// ProposeOption configures one proposal.
-type ProposeOption func(*ProposeOptions)
+// WriteOption configures one write.
+type WriteOption func(*WriteOptions)
 
 // WithEffectiveFrom sets the date the proposed version takes effect from.
-func WithEffectiveFrom(d time.Time) ProposeOption {
-	return func(o *ProposeOptions) { o.EffectiveFrom = &d }
+func WithEffectiveFrom(d time.Time) WriteOption {
+	return func(o *WriteOptions) { o.EffectiveFrom = &d }
 }
 
-// ApplyIfApproved makes RecordFromChain put the version into effect, in the
-// transaction it recorded it in, when the status it recorded is APPROVED.
-func ApplyIfApproved() ProposeOption {
-	return func(o *ProposeOptions) { o.ApplyIfApproved = true }
-}
-
-// WithEffectiveDate sets the date an apply puts the version into effect from —
-// the date part of d, read in UTC. The version becomes EFFECTIVE from that
-// date and the version it replaces is closed there, so the two periods still
-// abut and AsOf still has exactly one answer.
+// WithEffectiveDate sets the date a finishing step puts the version into
+// effect from — the date part of d, read in UTC. The version becomes EFFECTIVE
+// from that date and the version it replaces is closed there, so the two
+// periods still abut and AsOf still has exactly one answer.
 //
-// It overrides what the proposal asked for with WithEffectiveFrom, and it
-// overrides the date the apply runs on, which is what makes applying
-// deterministic: an applier replaying the chain writes the date the event
-// carries rather than the day it happens to catch up, so two organisations
-// that have seen the same chain hold the same periods.
-//
-// Without it nothing changes: the version's own effective_from, or the current
-// date where the proposal named none.
-func WithEffectiveDate(d time.Time) ProposeOption {
-	return func(o *ProposeOptions) {
+// Without it: the version's own effective_from, or the current date where the
+// proposal named none.
+func WithEffectiveDate(d time.Time) WriteOption {
+	return func(o *WriteOptions) {
 		d = d.UTC()
 		day := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC)
 		o.EffectiveDate = &day
 	}
 }
 
-// WithRemark sets the remark stored with the proposed version, or, for an
-// unversioned entity, on the row itself.
-func WithRemark(s string) ProposeOption {
-	return func(o *ProposeOptions) { o.Remark = &s }
+// WithRemark sets the remark stored with the version itself, or, for an
+// unversioned entity, on the row.
+func WithRemark(s string) WriteOption {
+	return func(o *WriteOptions) { o.Remark = &s }
 }
 
 // WithTxHash sets the chain transaction an unversioned entity's row came from.
 // It applies to Insert, Update and Upsert — the writes of an entity declared
-// (sdm.versioned) = false — and is ignored everywhere else, because a
-// versioned row's tx_hash is copied from the version it holds.
-func WithTxHash(h []byte) ProposeOption {
-	return func(o *ProposeOptions) { o.TxHash = h }
+// (sdm.versioned) = false — and is ignored everywhere else.
+func WithTxHash(h []byte) WriteOption {
+	return func(o *WriteOptions) { o.TxHash = h }
 }
 
-// ApplyProposeOptions folds a list of options into a ProposeOptions. Called by
-// the generated repos.
-func ApplyProposeOptions(opts []ProposeOption) ProposeOptions {
-	var o ProposeOptions
+// ApplyWriteOptions folds a list of options into a WriteOptions. Called by the
+// generated repos.
+func ApplyWriteOptions(opts []WriteOption) WriteOptions {
+	var o WriteOptions
 	for _, fn := range opts {
 		if fn != nil {
 			fn(&o)
@@ -199,61 +204,57 @@ func ApplyProposeOptions(opts []ProposeOption) ProposeOptions {
 // returned error wraps one of these around the message the database produced,
 // so a caller can branch on the kind and still log what happened.
 var (
-	// ErrOpenProposal means the object already has a proposal that is open —
-	// DRAFT, IN_APPROVAL or APPROVED. Only one may be open at a time, so the
-	// way forward is to apply, reject or finish the one that is there. It is
-	// also what a race between two first proposals reports to the loser.
-	ErrOpenProposal = errors.New("sdm: the object already has an open proposal")
+	// ErrDraftOpen means the object already has a draft going through its
+	// workflow. One at a time: the way forward is to finish the one that is
+	// there — a step that takes it effective or rejects it — or to discard it.
+	// It is also what a race between two first proposals reports to the loser.
+	ErrDraftOpen = errors.New("sdm: the object already has an open draft")
 
-	// ErrNotApproved means Apply was asked to put a version into effect that
-	// is not APPROVED — it may still be in approval, it may have been
-	// rejected, or it may not exist.
-	ErrNotApproved = errors.New("sdm: the version is not APPROVED")
+	// ErrStale means the object moved on while the draft was going through its
+	// workflow: the version in effect is no longer the one the draft was based
+	// on, so taking it effective would silently discard what happened in
+	// between. Reread the object and propose again from where it now is.
+	ErrStale = errors.New("sdm: the draft was based on a version that is no longer in effect")
 
-	// ErrStale means the object moved on after the proposal was written: the
-	// version in effect is no longer the one the proposal was based on, so
-	// applying it would silently discard whatever happened in between. Reread
-	// the object and propose again from where it now is.
-	ErrStale = errors.New("sdm: the proposal was based on a version that is no longer in effect")
+	// ErrBadTransition means something tried to move a version's
+	// version_status somewhere it cannot go. Only three moves exist: a draft
+	// takes effect, a draft is rejected, and the version in effect is
+	// superseded. A version is also always born a DRAFT.
+	ErrBadTransition = errors.New("sdm: not an allowed version_status transition")
 
-	// ErrReservedStatus means something tried to set EFFECTIVE or SUPERSEDED
-	// directly. The database assigns those when a version is applied.
-	ErrReservedStatus = errors.New("sdm: EFFECTIVE and SUPERSEDED are set by the database, not by the application")
+	// ErrFrozen means something tried to change the data of a version that is
+	// no longer a draft. Once a version's workflow is over, what it holds is
+	// what was decided on: changing the object means proposing a new version.
+	//
+	// The application's own status column is exempt while the version is in
+	// effect — that is the one thing a step may still write — and nothing but
+	// the decision trail may change on a superseded or rejected version.
+	ErrFrozen = errors.New("sdm: the data of a version that has left DRAFT cannot change")
 
-	// ErrSnapshotFrozen means something tried to change the values of a
-	// version that has left DRAFT. A proposal under review, approved or
-	// applied holds what was decided on.
-	ErrSnapshotFrozen = errors.New("sdm: the snapshot of a version that has left DRAFT cannot change")
-
-	// ErrVersionMismatch means a current row was written with a tx_hash or a
-	// remark that does not match the history version it claims to hold. Apply
-	// copies both from the history row, so this points at a write that did
-	// not go through it.
+	// ErrVersionMismatch means a current row was written holding values that
+	// are not those of the version it names, or naming a version that is not
+	// EFFECTIVE. ApplyStep writes the current row from the version, so this
+	// points at a write that did not go through it.
 	ErrVersionMismatch = errors.New("sdm: the current row disagrees with the history version it holds")
 
-	// ErrChainMismatch means a chain step names a version this organisation
-	// already holds, but with different shared values. The snapshot of a
-	// version is what was proposed; a step that disagrees about it is not a
-	// step on the same version, and recording it would quietly rewrite what
-	// is under approval. Either the event is for another object, or the two
-	// organisations are not looking at the same proposal.
-	ErrChainMismatch = errors.New("sdm: the chain step's shared values differ from the recorded version's")
+	// ErrNotDraft means a draft-only write found a version that is not a
+	// draft: UpdateDraftPII, which may only touch an open draft, or
+	// DiscardDraft, which may only drop one.
+	ErrNotDraft = errors.New("sdm: only an open DRAFT can be changed or discarded")
 
-	// ErrVersionDrift means the version number on a chain event is not the one
-	// this organisation would allocate next — it has a version the chain does
-	// not, or it is missing one the chain has. Recording it anyway would leave
-	// the history tables of two organisations disagreeing about what version a
-	// change is, so the applier has to catch up or be repaired first.
-	ErrVersionDrift = errors.New("sdm: the chain event's version is not the next one here")
+	// ErrStepNotAllowed means ApplyStep was given shared fields to write on a
+	// version that is already in effect. A step on an effective version may
+	// write the application's own status and nothing else: changing data after
+	// a version has taken effect means proposing a new version.
+	ErrStepNotAllowed = errors.New("sdm: a step on an EFFECTIVE version may not change data")
 
-	// ErrNotDraft means DiscardDraft was asked to drop a version that is not a
-	// DRAFT. Every other version is kept: a proposal that was submitted, even
-	// one that was rejected, is part of the record.
-	ErrNotDraft = errors.New("sdm: only a DRAFT can be discarded")
+	// ErrActionsAppendOnly means something tried to rewrite or shorten a
+	// version's decision trail. A step may be appended; what was recorded
+	// cannot be edited after the fact. The same holds for tx_hashes.
+	ErrActionsAppendOnly = errors.New("sdm: a version's actions is append-only")
 
 	// ErrTxHashesAppendOnly means something tried to rewrite or shorten a
-	// version's tx_hashes. A chain step may be appended; the trail of how a
-	// version was approved cannot be edited after the fact.
+	// version's tx_hashes.
 	ErrTxHashesAppendOnly = errors.New("sdm: a version's tx_hashes is append-only")
 
 	// ErrNoSuchVersion means the named version of the object does not exist.
@@ -265,14 +266,8 @@ var (
 	// already is the opposite problem.
 	ErrNoSuchObject = errors.New("sdm: no such object")
 
-	// ErrNotOpen means SetStatus found nothing to change: either the version
-	// does not exist, or it has already been applied and its status is the
-	// database's to set.
-	ErrNotOpen = errors.New("sdm: no open version to change the status of")
-
-	// ErrBadStatus means a status was passed where it is not allowed — a
-	// status outside the set, or one of the database's own where the
-	// application's was expected.
+	// ErrBadStatus means a status or an outcome was passed that is not one of
+	// the values sdm knows.
 	ErrBadStatus = errors.New("sdm: status not allowed here")
 )
 
@@ -282,9 +277,10 @@ var (
 type actorOrgKey struct{}
 
 // CtxWithActorOrg returns a derived context carrying the organisation the
-// actor belongs to. The generated Propose stores it in proposed_by_org, and
-// SetStatus puts it on the action it appends, so a decision trail says which
-// organisation each decision came from.
+// actor belongs to. The generated ProposeVersion stores it in
+// proposed_by_org, and ApplyStep fills it in on the action it appends where
+// the action did not name one, so a decision trail says which organisation
+// each step came from.
 //
 // Pair it with CtxWithActor:
 //

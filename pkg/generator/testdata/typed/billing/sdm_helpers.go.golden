@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,49 +48,51 @@ func sdmTypedTx(ctx context.Context, db SdmDB, fn func(pgx.Tx) error) error {
 	return tx.Commit(ctx)
 }
 
-// sdmTypedEffectiveDate installs the date sdm.WithEffectiveDate asked for as a
-// transaction-local setting, where the apply trigger reads it; a nil d clears
-// it again. The date travels this way rather than as a parameter because the
-// trigger, not the statement, decides the periods: the statement writes a
-// current row, and the trigger it fires is what marks the version EFFECTIVE
-// and closes the one it supersedes.
-func sdmTypedEffectiveDate(ctx context.Context, tx pgx.Tx, d *time.Time) error {
-	v := ""
-	if d != nil {
-		v = d.UTC().Format("2006-01-02")
+// sdmTypedOptionalVersion runs a statement that returns one version number
+// and treats no row as no version. Two things ask it: which version an object
+// has in effect, which is nothing at all for an object that has never had
+// one, and what the highest version allocated so far is, which is nothing for
+// an object with no history.
+func sdmTypedOptionalVersion(ctx context.Context, tx pgx.Tx, stmt string, key any) (*int32, error) {
+	var v int32
+	switch err := tx.QueryRow(ctx, stmt, key).Scan(&v); {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, nil
+	case err != nil:
+		return nil, err
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('sdm.effective_date', $1, true)`, v)
-	return err
+	return &v, nil
 }
 
-// sdmTypedSameDate reports whether two optional dates are the same day. The
-// recorded one comes back from a DATE column and the given one from
-// sdm.WithEffectiveDate, so they are compared as dates and not as instants.
-func sdmTypedSameDate(a, b *time.Time) bool {
+// sdmTypedSameVersion reports whether two optional version numbers are the
+// same, counting absent as equal to absent: a draft based on nothing matches
+// an object with nothing in effect.
+func sdmTypedSameVersion(a, b *int32) bool {
 	if a == nil || b == nil {
-		return a == b
+		return a == nil && b == nil
 	}
-	return sdmTypedDay(a) == sdmTypedDay(b)
+	return *a == *b
 }
 
-// sdmTypedDay renders an optional date for a comparison or a message.
-func sdmTypedDay(t *time.Time) string {
-	if t == nil {
+// sdmTypedVersionText renders an optional version number for a message.
+func sdmTypedVersionText(v *int32) string {
+	if v == nil {
 		return "(none)"
 	}
-	return t.UTC().Format("2006-01-02")
+	return strconv.FormatInt(int64(*v), 10)
 }
 
 // The SQLSTATEs the generated triggers raise. They are sdm's own, in a class
 // Postgres leaves to applications, so each condition arrives as itself rather
 // than as a message to match on.
 const (
-	sdmCodeNotApproved     = "SD001"
+	sdmCodeNoVersion       = "SD001"
 	sdmCodeStale           = "SD002"
-	sdmCodeReservedStatus  = "SD003"
+	sdmCodeTransition      = "SD003"
 	sdmCodeFrozen          = "SD004"
 	sdmCodeMismatch        = "SD005"
 	sdmCodeTxHashes        = "SD006"
+	sdmCodeActions         = "SD007"
 	sdmCodeUniqueViolation = "23505"
 )
 
@@ -106,27 +109,29 @@ func sdmTypedErr(err error) error {
 		return err
 	}
 	switch pg.Code {
-	case sdmCodeNotApproved:
-		return fmt.Errorf("%w: %s", sdm.ErrNotApproved, pg.Message)
+	case sdmCodeNoVersion:
+		return fmt.Errorf("%w: %s", sdm.ErrNoSuchVersion, pg.Message)
 	case sdmCodeStale:
 		return fmt.Errorf("%w: %s", sdm.ErrStale, pg.Message)
-	case sdmCodeReservedStatus:
-		return fmt.Errorf("%w: %s", sdm.ErrReservedStatus, pg.Message)
+	case sdmCodeTransition:
+		return fmt.Errorf("%w: %s", sdm.ErrBadTransition, pg.Message)
 	case sdmCodeFrozen:
-		return fmt.Errorf("%w: %s", sdm.ErrSnapshotFrozen, pg.Message)
+		return fmt.Errorf("%w: %s", sdm.ErrFrozen, pg.Message)
 	case sdmCodeMismatch:
 		return fmt.Errorf("%w: %s", sdm.ErrVersionMismatch, pg.Message)
 	case sdmCodeTxHashes:
 		return fmt.Errorf("%w: %s", sdm.ErrTxHashesAppendOnly, pg.Message)
+	case sdmCodeActions:
+		return fmt.Errorf("%w: %s", sdm.ErrActionsAppendOnly, pg.Message)
 	case sdmCodeUniqueViolation:
-		// The partial unique index on the open statuses is the usual one. The
-		// primary key of a history table is the other: two writers proposing a
-		// first version at the same moment have no row to lock between them, so
-		// the one that loses collides on (id, version) — and by then the other's
-		// proposal is open, which is what the error says.
+		// The partial unique index on DRAFT is the usual one. The primary key of
+		// a history table is the other: two writers proposing a first version at
+		// the same moment have no row to lock between them, so the one that loses
+		// collides on (id, version) — and by then the other's draft is open,
+		// which is what the error says.
 		if strings.HasSuffix(pg.ConstraintName, "_one_open") ||
 			(strings.HasSuffix(pg.TableName, "_history") && strings.HasSuffix(pg.ConstraintName, "_pkey")) {
-			return fmt.Errorf("%w: %s", sdm.ErrOpenProposal, pg.Message)
+			return fmt.Errorf("%w: %s", sdm.ErrDraftOpen, pg.Message)
 		}
 	}
 	return err
@@ -171,14 +176,14 @@ func sdmTypedJSONPtr(s *string) []byte {
 	return sdmTypedJSON(*s)
 }
 
-// sdmTypedAction renders one action as the single-element JSON array the
-// SetStatus statement concatenates onto the version's actions.
+// sdmTypedAction renders one action as the single-element JSON array a step
+// statement concatenates onto the version's decision trail.
 func sdmTypedAction(a sdm.Action) ([]byte, error) {
 	return json.Marshal([]sdm.Action{a})
 }
 
-// sdmTypedActions reads a version's actions back. An empty column is an empty
-// trail, not an error.
+// sdmTypedActions reads a version's decision trail back. An empty column is
+// an empty trail, not an error.
 func sdmTypedActions(raw []byte) ([]sdm.Action, error) {
 	if len(raw) == 0 {
 		return nil, nil
