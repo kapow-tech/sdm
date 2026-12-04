@@ -1,0 +1,309 @@
+[
+  {
+    "proto": "org",
+    "entities": [
+      {
+        "message": "Organisation",
+        "kind": "shared",
+        "table": "organisations",
+        "history": "organisations_history",
+        "fields": [
+          {
+            "name": "org_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "name",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "country",
+            "tier": "shared",
+            "column_type": "char(2)",
+            "sql_type": "char(2)",
+            "check": "country = upper(country)"
+          },
+          {
+            "name": "active",
+            "tier": "shared",
+            "column_type": "BOOLEAN"
+          }
+        ]
+      },
+      {
+        "message": "Ledger",
+        "kind": "shared+private",
+        "table": "ledgers",
+        "unversioned": true,
+        "fields": [
+          {
+            "name": "ledger_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "account_ref",
+            "tier": "private",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "org_id",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "label",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "currency",
+            "tier": "shared",
+            "column_type": "char(3)",
+            "sql_type": "char(3)",
+            "check": "currency = upper(currency)"
+          },
+          {
+            "name": "balance",
+            "tier": "shared",
+            "column_type": "BIGINT",
+            "check": "balance \u003e= 0"
+          },
+          {
+            "name": "note",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "nullable": true
+          }
+        ]
+      },
+      {
+        "message": "Device",
+        "kind": "local",
+        "table": "devices",
+        "unversioned": true,
+        "fields": [
+          {
+            "name": "device_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "owner",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "label",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "last_seen_ms",
+            "tier": "shared",
+            "column_type": "BIGINT"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "proto": "billing",
+    "entities": [
+      {
+        "message": "Invoice",
+        "kind": "shared+private",
+        "table": "invoices",
+        "history": "invoices_history",
+        "fields": [
+          {
+            "name": "invoice_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "seller_gst",
+            "tier": "private",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "buyer_name",
+            "tier": "private",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "org_id",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "amount",
+            "tier": "shared",
+            "column_type": "numeric(78,0)",
+            "sql_type": "numeric(78,0)",
+            "field_group": "money"
+          },
+          {
+            "name": "currency",
+            "tier": "shared",
+            "column_type": "char(3)",
+            "sql_type": "char(3)",
+            "check": "currency = upper(currency)",
+            "field_group": "money"
+          },
+          {
+            "name": "line_count",
+            "tier": "shared",
+            "column_type": "BIGINT",
+            "check": "line_count \u003e= 0"
+          },
+          {
+            "name": "note",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "nullable": true
+          },
+          {
+            "name": "disputed",
+            "tier": "shared",
+            "column_type": "BOOLEAN"
+          },
+          {
+            "name": "doc_hash",
+            "tier": "shared",
+            "column_type": "BYTEA"
+          },
+          {
+            "name": "issued_at",
+            "tier": "shared",
+            "column_type": "TIMESTAMPTZ"
+          },
+          {
+            "name": "settled_at",
+            "tier": "shared",
+            "column_type": "TIMESTAMPTZ",
+            "nullable": true
+          },
+          {
+            "name": "tags",
+            "tier": "shared",
+            "column_type": "TEXT[]"
+          },
+          {
+            "name": "kind",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "total",
+            "tier": "shared",
+            "column_type": "JSONB",
+            "nullable": true
+          },
+          {
+            "name": "lines",
+            "tier": "shared",
+            "column_type": "JSONB"
+          },
+          {
+            "name": "metadata",
+            "tier": "shared",
+            "column_type": "JSONB"
+          },
+          {
+            "name": "status",
+            "tier": "shared",
+            "column_type": "TEXT"
+          }
+        ]
+      },
+      {
+        "message": "Mandate",
+        "kind": "shared+private",
+        "table": "mandates",
+        "history": "mandates_history",
+        "fields": [
+          {
+            "name": "mandate_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "ledger_id",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "status_note",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "holder",
+            "tier": "private",
+            "column_type": "TEXT",
+            "nullable": true
+          },
+          {
+            "name": "state",
+            "tier": "shared",
+            "column_type": "TEXT"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "proto": "reminder",
+    "entities": [
+      {
+        "message": "Reminder",
+        "kind": "local",
+        "table": "reminders",
+        "history": "reminders_history",
+        "fields": [
+          {
+            "name": "reminder_id",
+            "tier": "shared",
+            "column_type": "TEXT",
+            "primary_key": true
+          },
+          {
+            "name": "invoice_id",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "body",
+            "tier": "shared",
+            "column_type": "TEXT"
+          },
+          {
+            "name": "priority",
+            "tier": "shared",
+            "column_type": "INTEGER",
+            "nullable": true
+          },
+          {
+            "name": "due_at",
+            "tier": "shared",
+            "column_type": "TIMESTAMPTZ"
+          },
+          {
+            "name": "payload",
+            "tier": "shared",
+            "column_type": "JSONB",
+            "nullable": true
+          }
+        ]
+      }
+    ]
+  }
+]

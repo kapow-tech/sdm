@@ -188,22 +188,15 @@ func generateRepo(gen *protogen.Plugin, file *protogen.File, opts Options) {
 		// For chain-only messages: skip only the chain identifier key itself (it IS the key,
 		// not a field_value row); references fields have no PII table to live in, so they
 		// go into chain too.
-		var chainAccept func(*protogen.Field, SdmOptions) bool
-		if chainOnly {
-			chainAccept = func(field *protogen.Field, opts SdmOptions) bool {
-				return !opts.ChainIdentifierKey
-			}
-		} else {
-			chainAccept = func(field *protogen.Field, opts SdmOptions) bool {
-				return !opts.PrimaryKey && !opts.Pii && opts.References == ""
-			}
+		chainAccept := func(field *protogen.Field, opts SdmOptions) bool {
+			return isChainColumn(opts, chainOnly)
 		}
 
 		emitPiiStruct := func() {
 			g.P("    pii := ", modelName, "Pii{")
 			for _, field := range msg.Fields {
 				opts := getFieldOptions(field)
-				if !(opts.Pii || opts.PrimaryKey || opts.References != "") {
+				if !isPiiColumn(opts) {
 					continue
 				}
 				if opts.AutoIncrement {
@@ -296,15 +289,7 @@ func generateRepo(gen *protogen.Plugin, file *protogen.File, opts Options) {
 				// Note this is independent from the Hashed sidecar below: a PII
 				// field can still produce a `hashed_X` chain row even though its
 				// main value lives only in the PII table.
-				emitMain := true
-				if chainOnly && opts.ChainIdentifierKey {
-					emitMain = false
-				}
-				if !chainOnly {
-					if opts.PrimaryKey || opts.References != "" || opts.Pii {
-						emitMain = false
-					}
-				}
+				emitMain := isChainColumn(opts, chainOnly)
 
 				if emitMain {
 					var fieldValueExpr string

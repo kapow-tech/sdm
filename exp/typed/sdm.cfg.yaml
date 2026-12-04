@@ -1,0 +1,34 @@
+# Experiment: the sqlc engine with storage: typed-versioned.
+#
+#   registry/registry.proto
+#     -> sql/schema/registry_sdm_schema.sql   typed tables, indexes, triggers
+#     -> sql/query/registry_sdm_queries.sql   the statements the repo runs
+#     -> sql/migrations/                      goose migrations (declarative)
+#     -> sqlc generate
+#     -> sdmdb/                               typed Go bindings
+#     -> registry/registry_sdm_repo.go        propose / approve / apply
+#
+# Run `make generate` in this directory.
+
+sdm: "dev"
+
+# The annotation protos live in the parent repo (imported as
+# "sdmprotos/annotations.proto"), so there is no need to buf export them.
+sdm-proto: "../.."
+
+user-protos:
+  - "registry/registry.proto"
+
+output: "."
+output-sql: "sql"
+
+engine: "sqlc"
+storage: "typed-versioned"
+
+sqlc:
+  out: "sdmdb"
+  package: "sdmdb"
+
+# chain-drafts is not supported with storage: typed-versioned, and the audit
+# tables belong to the chain layout — the history table is the audit trail here.
+create-audit-tables: false

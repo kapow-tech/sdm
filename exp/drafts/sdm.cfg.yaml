@@ -1,0 +1,25 @@
+# The same pipeline as ../sdm.cfg.yaml, with chain-drafts turned on.
+#
+# Its own directory because sdm writes sqlc.yaml next to the config, and sqlc
+# compiles every query file it finds into one Queries type — two configurations
+# sharing a query directory would collide on the generated method names.
+
+sdm: "dev"
+
+# Relative to this file, so the annotation protos are two levels up.
+sdm-proto: "../.."
+
+user-protos:
+  - "ledger/ledger.proto"
+
+output: "."
+output-sql: "sql"
+
+engine: "sqlc"
+
+sqlc:
+  out: "sdmdb"
+  package: "sdmdb"
+
+create-audit-tables: true
+chain-drafts: true

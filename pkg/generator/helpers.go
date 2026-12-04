@@ -11,12 +11,16 @@ import (
 // GenerateFile runs once per proto file; calling this inside it would produce
 // one helpers file per message type, causing "pgArrayLiteral redeclared" errors.
 func GenerateHelpers(gen *protogen.Plugin, file *protogen.File, opts Options) {
-	// Derive the package directory from the file prefix, e.g.:
-	//   file.GeneratedFilenamePrefix = "ttf/users"  →  dir = "ttf"
-	// Using path.Dir (not filepath) because protogen paths are always forward-slash.
-	dir := path.Dir(file.GeneratedFilenamePrefix)
-	filename := path.Join(dir, "sdm_helpers.go")
-	g := gen.NewGeneratedFile(filename, file.GoImportPath)
+	if opts.engine() == EngineSqlc {
+		if opts.typed() {
+			generateTypedHelpers(gen, file, opts)
+			return
+		}
+		generateSqlcHelpers(gen, file, opts)
+		return
+	}
+
+	g := gen.NewGeneratedFile(sdmHelpersPath(file), file.GoImportPath)
 
 	needProtojson := packageHasMessageJsonField(gen)
 	needProtojsonArray := packageHasRepeatedMessageField(gen)
@@ -94,6 +98,20 @@ func GenerateHelpers(gen *protogen.Plugin, file *protogen.File, opts Options) {
 		g.P()
 		emitProtojsonArraySerializer(g)
 	}
+}
+
+// PackageDir is the output directory a proto file's generated Go lands in,
+// which stands in for "the Go package" when deciding what to emit once per
+// package: "ttf/users" -> "ttf". path.Dir rather than filepath.Dir because
+// protogen paths are always forward-slash.
+func PackageDir(file *protogen.File) string {
+	return path.Dir(file.GeneratedFilenamePrefix)
+}
+
+// sdmHelpersPath is where the once-per-package helpers file goes: alongside the
+// generated code for the package, e.g. "ttf/users" -> "ttf/sdm_helpers.go".
+func sdmHelpersPath(file *protogen.File) string {
+	return path.Join(PackageDir(file), "sdm_helpers.go")
 }
 
 // emitProtojsonSerializer writes a GORM serializer that marshals/unmarshals

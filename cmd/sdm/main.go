@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -27,7 +26,13 @@ var (
 	cfgFile   string
 	protoFile string
 	outputDir string
-	version   = "dev"
+	engine    string
+	storage   string
+	// allowDropHistory answers the one destructive change the generator
+	// refuses on its own: a (sdm.versioned) entity that stops being one, so
+	// its history table goes.
+	allowDropHistory bool
+	version          = "dev"
 )
 
 func main() {
@@ -69,6 +74,10 @@ func newRootCmd() *cobra.Command {
 	generateCmd.Flags().StringVar(&outputDir, "out", "", "Directory to output the generated files")
 	generateCmd.Flags().StringVar(&protoFile, "proto", "", "Input proto file")
 	generateCmd.Flags().StringVar(&cfgFile, "cfg", "sdm.cfg.yaml", "Config file sdm.cfg.yaml")
+	generateCmd.Flags().StringVar(&engine, "engine", "", "Persistence engine to generate for: gorm (default) or sqlc")
+	generateCmd.Flags().StringVar(&storage, "storage", "", "Table layout for the sqlc engine: chain (default) or typed-versioned")
+	generateCmd.Flags().BoolVar(&allowDropHistory, "allow-drop-history", false,
+		"Allow a migration that drops an entity's history table, which switching it to (sdm.versioned) = false asks for. Every version of every object in it is lost and nothing recreates it")
 
 	rootCmd.AddCommand(configCmd)
 	rootCmd.AddCommand(setupCmd)
@@ -168,6 +177,47 @@ sdm: "%s"
 # additional 'drafted bool' parameter, and two views are emitted (committed
 # and with-drafts). Defaults to false.
 # chain-drafts: false
+
+# Persistence layer to generate for: "gorm" (the default) or "sqlc".
+#
+# With "sqlc" the generator writes the DDL as usual, adds a query file with a
+# sqlc "-- name:" tag per operation, writes sqlc.yaml, and runs sqlc to produce
+# typed pgx bindings; the repo is built on those instead of on GORM. The
+# repository surface is the same either way.
+# engine: "gorm"
+
+# Only read when engine is "sqlc".
+# sqlc:
+#   # Where sqlc writes its bindings (default: <output>/sdmdb)
+#   out: "gen/sdmdb"
+#   # Their Go package name (default: the last element of out)
+#   package: "sdmdb"
+#   # Their import path. Derived from the nearest enclosing go.mod when
+#   # omitted; set it for an unusual layout (a nested module, say).
+#   import: "github.com/acme/app/gen/sdmdb"
+
+# Goose migrations written for the sqlc engine; sqlc.yaml reads them as its
+# schema. Only read when engine is "sqlc".
+# migrations:
+#   # Where the migration files go (default: <output-sql>/migrations)
+#   dir: "gen/sql/migrations"
+#   # per-proto: one migration per proto file, regenerated every run (default,
+#   #   except with storage typed-versioned, where declarative is the default).
+#   # declarative: new migrations are diffed against the last generated schema.
+#   mode: "per-proto"
+
+# Table layout for the sqlc engine: "chain" (the default) or "typed-versioned".
+#
+# "chain" keeps each shared field as a row of (key, field_name, field_value,
+# version) in chain_<name>s and rebuilds the object through a view.
+#
+# "typed-versioned" gives every entity typed tables instead: <name>s holds one
+# row per object (plus <name>s_private for its (sdm.pii) fields), and
+# <name>s_history holds every proposal and version as a full typed snapshot.
+# Writes go through Propose / SetStatus / Apply rather than Save, real column
+# types and constraints apply, and a filtered or sorted page is an index scan.
+# Not compatible with chain-drafts.
+# storage: "chain"
 `, version)
 	if err := os.WriteFile("sdm.cfg.yaml", []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write sdm.cfg.yaml: %w", err)
@@ -342,17 +392,26 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
+		// Pick the shortest path that stays inside an import root, so the proto
+		// is named the way it is imported. The candidate must be seeded from the
+		// first match rather than from f, and tracked per file — keying off
+		// whether the result slice is still empty made every import root after
+		// the first overwrite the best candidate, so the last root won instead
+		// of the shortest.
 		bestRel := f
+		haveRel := false
 		for _, ip := range importPaths {
 			absIP, err := filepath.Abs(ip)
 			if err != nil {
 				continue
 			}
 			rel, err := filepath.Rel(absIP, absF)
-			if err == nil && !strings.HasPrefix(rel, "..") {
-				if resolvedFilesToGenerate == nil || len(rel) < len(bestRel) {
-					bestRel = rel
-				}
+			if err != nil || strings.HasPrefix(rel, "..") {
+				continue
+			}
+			if !haveRel || len(rel) < len(bestRel) {
+				bestRel = rel
+				haveRel = true
 			}
 		}
 		resolvedFilesToGenerate = append(resolvedFilesToGenerate, bestRel)
@@ -398,9 +457,110 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 	// Effective generator options. `create-audit-tables` defaults to true
 	// and `chain-drafts` defaults to false when the YAML keys are absent —
 	// preserves behavior for configs written before these knobs existed.
+	// The --engine flag wins over the config key so a single proto set can be
+	// generated both ways (e.g. to diff the two repos) without editing config.
+	effEngine := cfg.EngineOrDefault()
+	if engine != "" {
+		effEngine = engine
+	}
+	switch effEngine {
+	case config.EngineGorm, config.EngineSqlc:
+	default:
+		return fmt.Errorf("unknown engine %q: expected %q or %q", effEngine, config.EngineGorm, config.EngineSqlc)
+	}
+
+	// Table layout. Same precedence as the engine: the flag wins over the
+	// config key, so one proto set can be generated both ways without editing
+	// the config.
+	effStorage := cfg.StorageOrDefault()
+	if storage != "" {
+		effStorage = storage
+	}
+	switch effStorage {
+	case config.StorageChain, config.StorageTypedVersioned:
+	default:
+		return fmt.Errorf("unknown storage %q: expected %q or %q",
+			effStorage, config.StorageChain, config.StorageTypedVersioned)
+	}
+	if effStorage == config.StorageTypedVersioned {
+		if effEngine != config.EngineSqlc {
+			return fmt.Errorf("storage %q needs engine %q: the gorm generator has only the %q layout",
+				config.StorageTypedVersioned, config.EngineSqlc, config.StorageChain)
+		}
+		if cfg.ChainDraftsEnabled() {
+			return fmt.Errorf("chain-drafts is not supported with storage %q: the draft/commit workflow "+
+				"stages per-field chain rows, and the typed layout proposes whole versions instead "+
+				"(see Propose / SetStatus / Apply). Turn one of the two off in %s",
+				config.StorageTypedVersioned, cfgFile)
+		}
+	}
+
 	genOpts := generator.Options{
 		CreateAuditTables: cfg.AuditTablesEnabled(),
 		ChainDrafts:       cfg.ChainDraftsEnabled(),
+		Engine:            effEngine,
+		Storage:           effStorage,
+	}
+
+	// The typed layout has rules the chain layout does not — a single-column
+	// primary key above all — and reporting them here, against the proto, is
+	// far kinder than letting the generated SQL fail to compile.
+	if effStorage == config.StorageTypedVersioned {
+		if err := generator.ValidateTypedStorage(gen.Files); err != nil {
+			return err
+		}
+	}
+
+	// sqlc layout. Schema and query SQL go into sibling directories under the
+	// SQL output root because sqlc wants them separated: it loads one as the
+	// schema it type-checks against and the other as the queries to compile.
+	var sqlcOutDir string
+	var migrationsDir, migrationsMode string
+	if effEngine == config.EngineSqlc {
+		migrationsDir, migrationsMode, err = resolveMigrations(cfg, configDir, outSQL, effStorage)
+		if err != nil {
+			return err
+		}
+
+		sqlcOut := cfg.Sqlc.Out
+		if sqlcOut == "" {
+			if out == "" {
+				return fmt.Errorf("engine sqlc needs an output directory: set output (or --out), or sqlc.out, in %s", cfgFile)
+			}
+			sqlcOut = filepath.Join(out, "sdmdb")
+		} else if !filepath.IsAbs(sqlcOut) {
+			sqlcOut = filepath.Join(configDir, sqlcOut)
+		}
+		sqlcOutDir = sqlcOut
+
+		sqlcPkg := cfg.Sqlc.Package
+		if sqlcPkg == "" {
+			sqlcPkg = filepath.Base(sqlcOut)
+		}
+
+		sqlcImport := cfg.Sqlc.Import
+		if sqlcImport == "" {
+			derived, err := generator.DeriveSqlcImportPath(sqlcOut)
+			if err != nil {
+				return fmt.Errorf("could not work out the import path for the sqlc bindings: %w", err)
+			}
+			sqlcImport = derived
+		}
+
+		genOpts.SqlcImport = sqlcImport
+		genOpts.SqlcPackage = sqlcPkg
+
+		if err := generator.WriteSqlcConfig(generator.SqlcConfigParams{
+			ConfigPath: filepath.Join(configDir, "sqlc.yaml"),
+			SchemaDir:  migrationsDir,
+			QueryDir:   filepath.Join(outSQL, "query"),
+			OutDir:     sqlcOut,
+			Package:    sqlcPkg,
+			SQLPackage: cfg.Sqlc.SQLPackage,
+		}); err != nil {
+			return fmt.Errorf("failed to write sqlc.yaml: %w", err)
+		}
+		fmt.Printf("Generated: %s\n", filepath.Join(configDir, "sqlc.yaml"))
 	}
 
 	// Emit sdm_helpers.go once per output directory (≈ Go package). Using a single
@@ -413,10 +573,30 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 			continue
 		}
 		generator.GenerateFile(gen, f, genOpts)
-		dir := path.Dir(f.GeneratedFilenamePrefix)
+		dir := generator.PackageDir(f)
 		if !emittedHelpers[dir] {
 			generator.GenerateHelpers(gen, f, genOpts)
 			emittedHelpers[dir] = true
+		}
+	}
+
+	// sqlc compiles every query file into one Queries type, so the queries that
+	// aren't per-message are emitted exactly once for the whole run.
+	if effEngine == config.EngineSqlc {
+		generator.GenerateSqlcSharedQueries(gen, genOpts)
+	}
+
+	var migrationFiles []generator.MigrationFile
+	var migrationSchemas []generator.ProtoSchema
+	if effEngine == config.EngineSqlc {
+		schemas, err := generator.BuildProtoSchemas(generator.FilesInRequestOrder(gen), genOpts)
+		if err != nil {
+			return fmt.Errorf("failed to build schema model: %w", err)
+		}
+		if migrationsMode == config.MigrationsModePerProto {
+			migrationFiles = generator.RenderPerProtoMigrations(schemas)
+		} else {
+			migrationSchemas = schemas
 		}
 	}
 
@@ -434,9 +614,19 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		name := file.GetName()
 		targetDir := out
 		if strings.HasSuffix(name, ".sql") {
+			// SQL files are flattened — the proto directory structure carries no
+			// meaning for SQL, and sqlc reads each directory as a flat set.
+			name = filepath.Base(name)
 			targetDir = outSQL
-			// Flatten the path for SQL files and prepend timestamp
-			name = fmt.Sprintf("%s", filepath.Base(name))
+			if effEngine == config.EngineSqlc {
+				// sqlc needs the schema it type-checks against kept apart from
+				// the queries it compiles, so they land in sibling directories.
+				if strings.HasSuffix(name, "_sdm_schema.sql") {
+					targetDir = filepath.Join(outSQL, "schema")
+				} else {
+					targetDir = filepath.Join(outSQL, "query")
+				}
+			}
 		}
 
 		if targetDir != "" {
@@ -453,6 +643,117 @@ func runGenerate(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Generated: %s\n", name)
 	}
 
+	// Migrations are written after everything else and before sqlc runs, since
+	// sqlc reads them as its schema.
+	if migrationFiles != nil {
+		written, removed, err := generator.WritePerProtoMigrations(migrationsDir, migrationFiles)
+		if err != nil {
+			return fmt.Errorf("failed to write migrations: %w", err)
+		}
+		for _, p := range written {
+			fmt.Printf("Generated: %s\n", p)
+		}
+		for _, p := range removed {
+			fmt.Printf("Removed: %s\n", p)
+		}
+	}
+
+	if effEngine == config.EngineSqlc && migrationsMode == config.MigrationsModeDeclarative {
+		written, warnings, err := generator.WriteDeclarativeMigrations(migrationsDir, migrationSchemas,
+			generator.DeclarativeOptions{AllowDropHistory: allowDropHistory})
+		if err != nil {
+			return fmt.Errorf("failed to write migrations: %w", err)
+		}
+		for _, p := range written {
+			fmt.Printf("Generated: %s\n", p)
+		}
+		if len(written) == 0 {
+			fmt.Println("No schema changes; no migration written.")
+		}
+		for _, w := range warnings {
+			fmt.Printf("warning: %s\n", w)
+		}
+	}
+
+	// Close the loop: the SQL we just wrote is sqlc's input, so run sqlc here
+	// rather than leaving the user with half a pipeline. A missing binary is a
+	// warning, not an error — the SQL and the repo are still valid output, and
+	// CI images that install sqlc separately should not fail generation.
+	if effEngine == config.EngineSqlc {
+		if err := runSqlcGenerate(configDir); err != nil {
+			fmt.Printf("warning: %v\n", err)
+			fmt.Printf("         run `sqlc generate` yourself to produce the bindings in %s\n", sqlcOutDir)
+		} else {
+			fmt.Printf("Generated: sqlc bindings in %s\n", sqlcOutDir)
+		}
+	}
+
+	return nil
+}
+
+// resolveMigrations works out the goose migrations directory and mode for the
+// sqlc engine. The directory must not be the schema or query directory, since
+// sqlc would then see duplicate definitions.
+func resolveMigrations(cfg *config.Config, configDir, outSQL, storage string) (dir, mode string, err error) {
+	mode = cfg.MigrationsModeOrDefault()
+	// The typed layout defaults to declarative: its migrations have to carry
+	// a column onto the current and the history table together, which is a
+	// diff against the previous schema, and a run that changes no proto should
+	// write no migration. per-proto still works if a project asks for it, with
+	// the behaviour it always has — every migration rewritten every run.
+	if storage == config.StorageTypedVersioned && cfg.Migrations.Mode == "" {
+		mode = config.MigrationsModeDeclarative
+	}
+	switch mode {
+	case config.MigrationsModePerProto, config.MigrationsModeDeclarative:
+	default:
+		return "", "", fmt.Errorf("unknown migrations mode %q: expected %q or %q",
+			mode, config.MigrationsModePerProto, config.MigrationsModeDeclarative)
+	}
+
+	dir = cfg.Migrations.Dir
+	if dir == "" {
+		dir = filepath.Join(outSQL, "migrations")
+	} else if !filepath.IsAbs(dir) {
+		dir = filepath.Join(configDir, dir)
+	}
+	dir = filepath.Clean(dir)
+
+	for _, reserved := range []string{filepath.Join(outSQL, "schema"), filepath.Join(outSQL, "query")} {
+		if dir == filepath.Clean(reserved) {
+			return "", "", fmt.Errorf("migrations dir %s must differ from %s: sqlc would see duplicate definitions", dir, reserved)
+		}
+	}
+	return dir, mode, nil
+}
+
+// runSqlcGenerate shells out to `sqlc generate` in dir, where sqlc.yaml was just
+// written. Falls back to GOPATH/bin when sqlc is not on PATH, which is where
+// `go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest` puts it.
+func runSqlcGenerate(dir string) error {
+	bin := "sqlc"
+	if _, err := exec.LookPath(bin); err != nil {
+		goPath := os.Getenv("GOPATH")
+		if goPath == "" {
+			homeDir, _ := os.UserHomeDir()
+			goPath = filepath.Join(homeDir, "go")
+		}
+		candidate := filepath.Join(goPath, "bin", "sqlc")
+		if _, err := os.Stat(candidate); err != nil {
+			return fmt.Errorf("sqlc not found on PATH (install it with `go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest`)")
+		}
+		bin = candidate
+	}
+
+	cmd := exec.Command(bin, "generate")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("sqlc generate failed: %v\n%s", err, out)
+	}
+	if len(out) > 0 {
+		fmt.Print(string(out))
+	}
 	return nil
 }
 

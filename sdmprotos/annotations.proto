@@ -16,4 +16,73 @@ extend google.protobuf.FieldOptions {
   string references = 50006; // FK annotation, format "MessageName.field_name" e.g. "Organisation.id"
   bool auto_increment = 50007; // generates BIGSERIAL in SQL and autoIncrement GORM tag
   bool json = 50008; // string field stored as Postgres JSONB and Go datatypes.JSON
+
+  // sql_type overrides the Postgres column type sdm would derive from the
+  // proto type, e.g. "numeric(78,0)", "date", "char(3)". Read only by the
+  // typed-versioned storage mode, where columns are real typed columns; the
+  // chain storage mode keeps every shared value in a TEXT field_value and
+  // ignores it.
+  string sql_type = 50009;
+
+  // check is a CHECK constraint expression for this column, e.g.
+  // "amount >= 0". Emitted verbatim after the column definition, so it may
+  // name only this column. Read only by the typed-versioned storage mode.
+  string check = 50010;
+
+  // field_group names the group of fields this one belongs to. It is accepted
+  // and recorded in sdm.migrations.state.json but has no effect on the
+  // generated schema yet; it exists so a later move from one open proposal
+  // per object to one per field group is a plain migration.
+  string field_group = 50011;
+
+  // app_status marks the enum field that holds the application's own status —
+  // what an invoice or a mandate is doing, as the application understands it.
+  // It is the application's column: sdm neither defines its values nor
+  // enforces an order between them.
+  //
+  // At most one field per entity may carry it, it must be an enum field, and
+  // the entity must be versioned. What sdm reads is the two markers on that
+  // enum's values, (sdm.effective) and (sdm.rejected): they are how a step
+  // arriving from the chain says that a version's workflow has finished.
+  //
+  // Read only by the typed-versioned storage mode.
+  bool app_status = 50012;
+}
+
+extend google.protobuf.EnumValueOptions {
+  // effective marks a value of an (sdm.app_status) enum as one that finishes a
+  // workflow successfully. When ApplyStep writes it, the draft becomes
+  // EFFECTIVE, the version it replaces becomes SUPERSEDED, and the current row
+  // is written from the version — all in one transaction.
+  bool effective = 50200;
+
+  // rejected marks a value that ends a workflow without the version taking
+  // effect. When ApplyStep writes it, the draft becomes REJECTED and the
+  // current row is left alone.
+  //
+  // A value may carry one marker or neither. Carrying both, or carrying either
+  // on an enum no (sdm.app_status) field uses, fails generation.
+  bool rejected = 50201;
+}
+
+extend google.protobuf.MessageOptions {
+  // local marks an entity whose rows never leave this organisation: there is
+  // no shared tier and no chain, so the typed-versioned storage mode emits a
+  // single current table plus the history table, and tx_hash stays NULL.
+  //
+  // It says nothing about versioning: a local entity is versioned like any
+  // other unless (sdm.versioned) turns that off.
+  bool local = 50100;
+
+  // versioned selects whether the entity has the proposal lifecycle, and
+  // defaults to true when it is not set. Read only by the typed-versioned
+  // storage mode.
+  //
+  // False means the entity is a plain table: the current table(s) without a
+  // version column, no <name>s_history, no apply or guard trigger, and a repo
+  // of Get / List / Count / Insert / Update / Upsert / Delete. Every column
+  // annotation still applies — the types, CHECKs, NOT NULLs, UNIQUEs, foreign
+  // keys and indexes are the same ones a versioned entity's current table
+  // gets. It is independent of (sdm.local): the four combinations all exist.
+  bool versioned = 50101;
 }

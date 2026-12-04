@@ -1,0 +1,1650 @@
+{
+  "version": 1,
+  "last_number": 5,
+  "protos": [
+    {
+      "name": "registry",
+      "proto_path": "registry/registry.proto",
+      "objects": [
+        {
+          "kind": "table",
+          "name": "organisations",
+          "create": "CREATE TABLE IF NOT EXISTS organisations (\n  org_id TEXT NOT NULL,\n  name TEXT NOT NULL,\n  country char(2) NOT NULL CHECK (country = upper(country)),\n  active BOOLEAN NOT NULL,\n  version INTEGER NOT NULL,\n  PRIMARY KEY (org_id),\n  UNIQUE (name)\n);",
+          "drop": "DROP TABLE IF EXISTS organisations;",
+          "columns": [
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "name",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "country",
+              "definition": "char(2) NOT NULL CHECK (country = upper(country))"
+            },
+            {
+              "name": "active",
+              "definition": "BOOLEAN NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (org_id)",
+            "UNIQUE (name)"
+          ]
+        },
+        {
+          "kind": "table",
+          "name": "organisations_history",
+          "create": "CREATE TABLE IF NOT EXISTS organisations_history (\n  org_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  name TEXT NOT NULL,\n  country char(2) NOT NULL CHECK (country = upper(country)),\n  active BOOLEAN NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (org_id, version)\n);",
+          "drop": "DROP TABLE IF EXISTS organisations_history;",
+          "columns": [
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            },
+            {
+              "name": "base_version",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "name",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "country",
+              "definition": "char(2) NOT NULL CHECK (country = upper(country))"
+            },
+            {
+              "name": "active",
+              "definition": "BOOLEAN NOT NULL"
+            },
+            {
+              "name": "version_status",
+              "definition": "TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED'))"
+            },
+            {
+              "name": "effective_from",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "effective_to",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "source",
+              "definition": "TEXT CHECK (source IN ('USER', 'CHAIN'))"
+            },
+            {
+              "name": "tx_hashes",
+              "definition": "BYTEA[] NOT NULL DEFAULT '{}'"
+            },
+            {
+              "name": "proposed_by",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_by_org",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "actions",
+              "definition": "JSONB NOT NULL DEFAULT '[]'"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (org_id, version)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_one_open",
+          "table": "organisations_history",
+          "create": "CREATE UNIQUE INDEX IF NOT EXISTS organisations_history_one_open\n  ON organisations_history (org_id)\n  WHERE version_status = 'DRAFT';",
+          "drop": "DROP INDEX IF EXISTS organisations_history_one_open;"
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_effective_idx",
+          "table": "organisations_history",
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_effective_idx\n  ON organisations_history (org_id, effective_from DESC)\n  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');",
+          "drop": "DROP INDEX IF EXISTS organisations_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_pending_idx",
+          "table": "organisations_history",
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_pending_idx\n  ON organisations_history (org_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS organisations_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "organisations_history_rejected_idx",
+          "table": "organisations_history",
+          "create": "CREATE INDEX IF NOT EXISTS organisations_history_rejected_idx\n  ON organisations_history (org_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS organisations_history_rejected_idx;"
+        },
+        {
+          "kind": "function",
+          "name": "organisations_history_guard",
+          "create": "CREATE OR REPLACE FUNCTION organisations_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  -- A version is born a draft. There is no way to insert one that is\n  -- already in effect: taking effect is a step, and a step is recorded.\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.version_status <> 'DRAFT' THEN\n      RAISE EXCEPTION 'sdm: organisations_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.org_id, NEW.version, NEW.version_status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: organisations_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- And the decision trail the same way: a step is appended, and what\n  -- was recorded stays recorded.\n  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)\n        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)\n       WHERE i <= jsonb_array_length(OLD.actions))\n     IS DISTINCT FROM OLD.actions THEN\n    RAISE EXCEPTION 'sdm: organisations_history.actions is append-only for % version %', OLD.org_id, OLD.version\n      USING ERRCODE = 'SD007';\n  END IF;\n\n  -- Where a version may go: a draft takes effect or is rejected, and\n  -- the version in effect is superseded by a newer one. Nothing else,\n  -- and nothing at all out of SUPERSEDED or REJECTED.\n  IF NEW.version_status IS DISTINCT FROM OLD.version_status\n     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN\n    RAISE EXCEPTION 'sdm: organisations_history % version % cannot go from % to %', OLD.org_id, OLD.version, OLD.version_status, NEW.version_status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- A draft is editable: that is what a draft is for.\n  IF OLD.version_status = 'DRAFT' THEN\n    RETURN NEW;\n  END IF;\n\n  IF OLD.version_status = 'EFFECTIVE' THEN\n    -- In effect: the application's own status may still be written, and\n    -- effective_to is set when a newer version supersedes this one.\n    -- The data is what took effect.\n    IF (NEW.org_id, NEW.version, NEW.base_version, NEW.name, NEW.country, NEW.active, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)\n       IS DISTINCT FROM\n       (OLD.org_id, OLD.version, OLD.base_version, OLD.name, OLD.country, OLD.active, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN\n      RAISE EXCEPTION 'sdm: organisations_history % version % is in effect: its data cannot change, propose a new version instead', OLD.org_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to\n       AND NEW.version_status <> 'SUPERSEDED' THEN\n      RAISE EXCEPTION 'sdm: organisations_history % version % closes its period when it is superseded, not before', OLD.org_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the\n  -- version is part of the record: only the trail still grows.\n  IF (NEW.org_id, NEW.version, NEW.base_version, NEW.name, NEW.country, NEW.active, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.effective_to, NEW.tx_hashes)\n     IS DISTINCT FROM\n     (OLD.org_id, OLD.version, OLD.base_version, OLD.name, OLD.country, OLD.active, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.effective_to, OLD.tx_hashes) THEN\n    RAISE EXCEPTION 'sdm: organisations_history % version % is %: nothing but its actions can change', OLD.org_id, OLD.version, OLD.version_status\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS organisations_history_guard();"
+        },
+        {
+          "kind": "trigger",
+          "name": "organisations_history_guard_trigger",
+          "table": "organisations_history",
+          "create": "DROP TRIGGER IF EXISTS organisations_history_guard_trigger ON organisations_history;\nCREATE TRIGGER organisations_history_guard_trigger\nBEFORE INSERT OR UPDATE ON organisations_history\nFOR EACH ROW EXECUTE FUNCTION organisations_history_guard();",
+          "drop": "DROP TRIGGER IF EXISTS organisations_history_guard_trigger ON organisations_history;"
+        },
+        {
+          "kind": "function",
+          "name": "organisations_check_version",
+          "create": "CREATE OR REPLACE FUNCTION organisations_check_version()\nRETURNS TRIGGER AS $$\nDECLARE\n  h organisations_history;\nBEGIN\n  SELECT * INTO h FROM organisations_history\n   WHERE org_id = NEW.org_id AND version = NEW.version;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'sdm: no organisations_history row for % version %', NEW.org_id, NEW.version\n      USING ERRCODE = 'SD001';\n  END IF;\n\n  IF h.version_status <> 'EFFECTIVE' THEN\n    RAISE EXCEPTION 'sdm: organisations % cannot hold version %: it is %, not the version in effect', NEW.org_id, NEW.version, h.version_status\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  IF (NEW.name, NEW.country, NEW.active)\n     IS DISTINCT FROM\n     (h.name, h.country, h.active) THEN\n    RAISE EXCEPTION 'sdm: organisations % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.org_id, NEW.version\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS organisations_check_version();"
+        },
+        {
+          "kind": "trigger",
+          "name": "organisations_check_version_trigger",
+          "table": "organisations",
+          "create": "DROP TRIGGER IF EXISTS organisations_check_version_trigger ON organisations;\nCREATE TRIGGER organisations_check_version_trigger\nBEFORE INSERT OR UPDATE ON organisations\nFOR EACH ROW EXECUTE FUNCTION organisations_check_version();",
+          "drop": "DROP TRIGGER IF EXISTS organisations_check_version_trigger ON organisations;"
+        },
+        {
+          "kind": "table",
+          "name": "invoices",
+          "create": "CREATE TABLE IF NOT EXISTS invoices (\n  invoice_id TEXT NOT NULL,\n  seller_gst TEXT,\n  buyer_name TEXT,\n  org_id TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  currency char(3) NOT NULL CHECK (currency = upper(currency)),\n  line_count BIGINT NOT NULL CHECK (line_count >= 0),\n  note TEXT,\n  disputed BOOLEAN NOT NULL,\n  doc_hash BYTEA NOT NULL,\n  issued_at TIMESTAMPTZ NOT NULL,\n  settled_at TIMESTAMPTZ,\n  tags TEXT[] NOT NULL,\n  kind TEXT NOT NULL,\n  total JSONB,\n  lines JSONB NOT NULL,\n  metadata JSONB NOT NULL,\n  status TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  PRIMARY KEY (invoice_id),\n  FOREIGN KEY (org_id) REFERENCES organisations(org_id)\n);",
+          "drop": "DROP TABLE IF EXISTS invoices;",
+          "columns": [
+            {
+              "name": "invoice_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "seller_gst",
+              "definition": "TEXT"
+            },
+            {
+              "name": "buyer_name",
+              "definition": "TEXT"
+            },
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "amount",
+              "definition": "numeric(78,0) NOT NULL"
+            },
+            {
+              "name": "currency",
+              "definition": "char(3) NOT NULL CHECK (currency = upper(currency))"
+            },
+            {
+              "name": "line_count",
+              "definition": "BIGINT NOT NULL CHECK (line_count >= 0)"
+            },
+            {
+              "name": "note",
+              "definition": "TEXT"
+            },
+            {
+              "name": "disputed",
+              "definition": "BOOLEAN NOT NULL"
+            },
+            {
+              "name": "doc_hash",
+              "definition": "BYTEA NOT NULL"
+            },
+            {
+              "name": "issued_at",
+              "definition": "TIMESTAMPTZ NOT NULL"
+            },
+            {
+              "name": "settled_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "tags",
+              "definition": "TEXT[] NOT NULL"
+            },
+            {
+              "name": "kind",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "total",
+              "definition": "JSONB"
+            },
+            {
+              "name": "lines",
+              "definition": "JSONB NOT NULL"
+            },
+            {
+              "name": "metadata",
+              "definition": "JSONB NOT NULL"
+            },
+            {
+              "name": "status",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (invoice_id)",
+            "FOREIGN KEY (org_id) REFERENCES organisations(org_id)"
+          ]
+        },
+        {
+          "kind": "table",
+          "name": "invoices_history",
+          "create": "CREATE TABLE IF NOT EXISTS invoices_history (\n  invoice_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  seller_gst TEXT,\n  buyer_name TEXT,\n  org_id TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  currency char(3) NOT NULL CHECK (currency = upper(currency)),\n  line_count BIGINT NOT NULL CHECK (line_count >= 0),\n  note TEXT,\n  disputed BOOLEAN NOT NULL,\n  doc_hash BYTEA NOT NULL,\n  issued_at TIMESTAMPTZ NOT NULL,\n  settled_at TIMESTAMPTZ,\n  tags TEXT[] NOT NULL,\n  kind TEXT NOT NULL,\n  total JSONB,\n  lines JSONB NOT NULL,\n  metadata JSONB NOT NULL,\n  status TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (invoice_id, version)\n);",
+          "drop": "DROP TABLE IF EXISTS invoices_history;",
+          "columns": [
+            {
+              "name": "invoice_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            },
+            {
+              "name": "base_version",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "seller_gst",
+              "definition": "TEXT"
+            },
+            {
+              "name": "buyer_name",
+              "definition": "TEXT"
+            },
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "amount",
+              "definition": "numeric(78,0) NOT NULL"
+            },
+            {
+              "name": "currency",
+              "definition": "char(3) NOT NULL CHECK (currency = upper(currency))"
+            },
+            {
+              "name": "line_count",
+              "definition": "BIGINT NOT NULL CHECK (line_count >= 0)"
+            },
+            {
+              "name": "note",
+              "definition": "TEXT"
+            },
+            {
+              "name": "disputed",
+              "definition": "BOOLEAN NOT NULL"
+            },
+            {
+              "name": "doc_hash",
+              "definition": "BYTEA NOT NULL"
+            },
+            {
+              "name": "issued_at",
+              "definition": "TIMESTAMPTZ NOT NULL"
+            },
+            {
+              "name": "settled_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "tags",
+              "definition": "TEXT[] NOT NULL"
+            },
+            {
+              "name": "kind",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "total",
+              "definition": "JSONB"
+            },
+            {
+              "name": "lines",
+              "definition": "JSONB NOT NULL"
+            },
+            {
+              "name": "metadata",
+              "definition": "JSONB NOT NULL"
+            },
+            {
+              "name": "status",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version_status",
+              "definition": "TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED'))"
+            },
+            {
+              "name": "effective_from",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "effective_to",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "source",
+              "definition": "TEXT CHECK (source IN ('USER', 'CHAIN'))"
+            },
+            {
+              "name": "tx_hashes",
+              "definition": "BYTEA[] NOT NULL DEFAULT '{}'"
+            },
+            {
+              "name": "proposed_by",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_by_org",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "actions",
+              "definition": "JSONB NOT NULL DEFAULT '[]'"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (invoice_id, version)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "invoices_seller_gst_idx",
+          "table": "invoices",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_seller_gst_idx ON invoices (seller_gst);",
+          "drop": "DROP INDEX IF EXISTS invoices_seller_gst_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_org_id_idx",
+          "table": "invoices",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_org_id_idx ON invoices (org_id);",
+          "drop": "DROP INDEX IF EXISTS invoices_org_id_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_issued_at_idx",
+          "table": "invoices",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_issued_at_idx ON invoices (issued_at);",
+          "drop": "DROP INDEX IF EXISTS invoices_issued_at_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_one_open",
+          "table": "invoices_history",
+          "create": "CREATE UNIQUE INDEX IF NOT EXISTS invoices_history_one_open\n  ON invoices_history (invoice_id)\n  WHERE version_status = 'DRAFT';",
+          "drop": "DROP INDEX IF EXISTS invoices_history_one_open;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_effective_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_effective_idx\n  ON invoices_history (invoice_id, effective_from DESC)\n  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_pending_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_pending_idx\n  ON invoices_history (invoice_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS invoices_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "invoices_history_rejected_idx",
+          "table": "invoices_history",
+          "create": "CREATE INDEX IF NOT EXISTS invoices_history_rejected_idx\n  ON invoices_history (invoice_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS invoices_history_rejected_idx;"
+        },
+        {
+          "kind": "function",
+          "name": "invoices_history_guard",
+          "create": "CREATE OR REPLACE FUNCTION invoices_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  -- A version is born a draft. There is no way to insert one that is\n  -- already in effect: taking effect is a step, and a step is recorded.\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.version_status <> 'DRAFT' THEN\n      RAISE EXCEPTION 'sdm: invoices_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.invoice_id, NEW.version, NEW.version_status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: invoices_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- And the decision trail the same way: a step is appended, and what\n  -- was recorded stays recorded.\n  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)\n        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)\n       WHERE i <= jsonb_array_length(OLD.actions))\n     IS DISTINCT FROM OLD.actions THEN\n    RAISE EXCEPTION 'sdm: invoices_history.actions is append-only for % version %', OLD.invoice_id, OLD.version\n      USING ERRCODE = 'SD007';\n  END IF;\n\n  -- Where a version may go: a draft takes effect or is rejected, and\n  -- the version in effect is superseded by a newer one. Nothing else,\n  -- and nothing at all out of SUPERSEDED or REJECTED.\n  IF NEW.version_status IS DISTINCT FROM OLD.version_status\n     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN\n    RAISE EXCEPTION 'sdm: invoices_history % version % cannot go from % to %', OLD.invoice_id, OLD.version, OLD.version_status, NEW.version_status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- A draft is editable: that is what a draft is for.\n  IF OLD.version_status = 'DRAFT' THEN\n    RETURN NEW;\n  END IF;\n\n  IF OLD.version_status = 'EFFECTIVE' THEN\n    -- In effect: the application's own status may still be written, and\n    -- effective_to is set when a newer version supersedes this one.\n    -- The data is what took effect.\n    IF (NEW.invoice_id, NEW.version, NEW.base_version, NEW.seller_gst, NEW.buyer_name, NEW.org_id, NEW.amount, NEW.currency, NEW.line_count, NEW.note, NEW.disputed, NEW.doc_hash, NEW.issued_at, NEW.settled_at, NEW.tags, NEW.kind, NEW.total, NEW.lines, NEW.metadata, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)\n       IS DISTINCT FROM\n       (OLD.invoice_id, OLD.version, OLD.base_version, OLD.seller_gst, OLD.buyer_name, OLD.org_id, OLD.amount, OLD.currency, OLD.line_count, OLD.note, OLD.disputed, OLD.doc_hash, OLD.issued_at, OLD.settled_at, OLD.tags, OLD.kind, OLD.total, OLD.lines, OLD.metadata, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN\n      RAISE EXCEPTION 'sdm: invoices_history % version % is in effect: its data cannot change, propose a new version instead', OLD.invoice_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to\n       AND NEW.version_status <> 'SUPERSEDED' THEN\n      RAISE EXCEPTION 'sdm: invoices_history % version % closes its period when it is superseded, not before', OLD.invoice_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the\n  -- version is part of the record: only the trail still grows.\n  IF (NEW.invoice_id, NEW.version, NEW.base_version, NEW.seller_gst, NEW.buyer_name, NEW.org_id, NEW.amount, NEW.currency, NEW.line_count, NEW.note, NEW.disputed, NEW.doc_hash, NEW.issued_at, NEW.settled_at, NEW.tags, NEW.kind, NEW.total, NEW.lines, NEW.metadata, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.status, NEW.effective_to, NEW.tx_hashes)\n     IS DISTINCT FROM\n     (OLD.invoice_id, OLD.version, OLD.base_version, OLD.seller_gst, OLD.buyer_name, OLD.org_id, OLD.amount, OLD.currency, OLD.line_count, OLD.note, OLD.disputed, OLD.doc_hash, OLD.issued_at, OLD.settled_at, OLD.tags, OLD.kind, OLD.total, OLD.lines, OLD.metadata, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.status, OLD.effective_to, OLD.tx_hashes) THEN\n    RAISE EXCEPTION 'sdm: invoices_history % version % is %: nothing but its actions can change', OLD.invoice_id, OLD.version, OLD.version_status\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS invoices_history_guard();"
+        },
+        {
+          "kind": "trigger",
+          "name": "invoices_history_guard_trigger",
+          "table": "invoices_history",
+          "create": "DROP TRIGGER IF EXISTS invoices_history_guard_trigger ON invoices_history;\nCREATE TRIGGER invoices_history_guard_trigger\nBEFORE INSERT OR UPDATE ON invoices_history\nFOR EACH ROW EXECUTE FUNCTION invoices_history_guard();",
+          "drop": "DROP TRIGGER IF EXISTS invoices_history_guard_trigger ON invoices_history;"
+        },
+        {
+          "kind": "function",
+          "name": "invoices_check_version",
+          "create": "CREATE OR REPLACE FUNCTION invoices_check_version()\nRETURNS TRIGGER AS $$\nDECLARE\n  h invoices_history;\nBEGIN\n  SELECT * INTO h FROM invoices_history\n   WHERE invoice_id = NEW.invoice_id AND version = NEW.version;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'sdm: no invoices_history row for % version %', NEW.invoice_id, NEW.version\n      USING ERRCODE = 'SD001';\n  END IF;\n\n  IF h.version_status <> 'EFFECTIVE' THEN\n    RAISE EXCEPTION 'sdm: invoices % cannot hold version %: it is %, not the version in effect', NEW.invoice_id, NEW.version, h.version_status\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  IF (NEW.seller_gst, NEW.buyer_name, NEW.org_id, NEW.amount, NEW.currency, NEW.line_count, NEW.note, NEW.disputed, NEW.doc_hash, NEW.issued_at, NEW.settled_at, NEW.tags, NEW.kind, NEW.total, NEW.lines, NEW.metadata, NEW.status)\n     IS DISTINCT FROM\n     (h.seller_gst, h.buyer_name, h.org_id, h.amount, h.currency, h.line_count, h.note, h.disputed, h.doc_hash, h.issued_at, h.settled_at, h.tags, h.kind, h.total, h.lines, h.metadata, h.status) THEN\n    RAISE EXCEPTION 'sdm: invoices % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.invoice_id, NEW.version\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS invoices_check_version();"
+        },
+        {
+          "kind": "trigger",
+          "name": "invoices_check_version_trigger",
+          "table": "invoices",
+          "create": "DROP TRIGGER IF EXISTS invoices_check_version_trigger ON invoices;\nCREATE TRIGGER invoices_check_version_trigger\nBEFORE INSERT OR UPDATE ON invoices\nFOR EACH ROW EXECUTE FUNCTION invoices_check_version();",
+          "drop": "DROP TRIGGER IF EXISTS invoices_check_version_trigger ON invoices;"
+        },
+        {
+          "kind": "table",
+          "name": "reminders",
+          "create": "CREATE TABLE IF NOT EXISTS reminders (\n  reminder_id TEXT NOT NULL,\n  invoice_id TEXT NOT NULL,\n  body TEXT NOT NULL,\n  priority INTEGER,\n  due_at TIMESTAMPTZ NOT NULL,\n  payload JSONB,\n  version INTEGER NOT NULL,\n  PRIMARY KEY (reminder_id),\n  FOREIGN KEY (invoice_id) REFERENCES invoices(invoice_id)\n);",
+          "drop": "DROP TABLE IF EXISTS reminders;",
+          "columns": [
+            {
+              "name": "reminder_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "invoice_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "body",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "priority",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "due_at",
+              "definition": "TIMESTAMPTZ NOT NULL"
+            },
+            {
+              "name": "payload",
+              "definition": "JSONB"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (reminder_id)",
+            "FOREIGN KEY (invoice_id) REFERENCES invoices(invoice_id)"
+          ]
+        },
+        {
+          "kind": "table",
+          "name": "reminders_history",
+          "create": "CREATE TABLE IF NOT EXISTS reminders_history (\n  reminder_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  invoice_id TEXT NOT NULL,\n  body TEXT NOT NULL,\n  priority INTEGER,\n  due_at TIMESTAMPTZ NOT NULL,\n  payload JSONB,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (reminder_id, version)\n);",
+          "drop": "DROP TABLE IF EXISTS reminders_history;",
+          "columns": [
+            {
+              "name": "reminder_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            },
+            {
+              "name": "base_version",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "invoice_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "body",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "priority",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "due_at",
+              "definition": "TIMESTAMPTZ NOT NULL"
+            },
+            {
+              "name": "payload",
+              "definition": "JSONB"
+            },
+            {
+              "name": "version_status",
+              "definition": "TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED'))"
+            },
+            {
+              "name": "effective_from",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "effective_to",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "source",
+              "definition": "TEXT CHECK (source IN ('USER', 'CHAIN'))"
+            },
+            {
+              "name": "tx_hashes",
+              "definition": "BYTEA[] NOT NULL DEFAULT '{}'"
+            },
+            {
+              "name": "proposed_by",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_by_org",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "actions",
+              "definition": "JSONB NOT NULL DEFAULT '[]'"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (reminder_id, version)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "reminders_invoice_id_idx",
+          "table": "reminders",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_invoice_id_idx ON reminders (invoice_id);",
+          "drop": "DROP INDEX IF EXISTS reminders_invoice_id_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_due_at_idx",
+          "table": "reminders",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_due_at_idx ON reminders (due_at);",
+          "drop": "DROP INDEX IF EXISTS reminders_due_at_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_one_open",
+          "table": "reminders_history",
+          "create": "CREATE UNIQUE INDEX IF NOT EXISTS reminders_history_one_open\n  ON reminders_history (reminder_id)\n  WHERE version_status = 'DRAFT';",
+          "drop": "DROP INDEX IF EXISTS reminders_history_one_open;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_effective_idx",
+          "table": "reminders_history",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_effective_idx\n  ON reminders_history (reminder_id, effective_from DESC)\n  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');",
+          "drop": "DROP INDEX IF EXISTS reminders_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_pending_idx",
+          "table": "reminders_history",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_pending_idx\n  ON reminders_history (reminder_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS reminders_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "reminders_history_rejected_idx",
+          "table": "reminders_history",
+          "create": "CREATE INDEX IF NOT EXISTS reminders_history_rejected_idx\n  ON reminders_history (reminder_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS reminders_history_rejected_idx;"
+        },
+        {
+          "kind": "function",
+          "name": "reminders_history_guard",
+          "create": "CREATE OR REPLACE FUNCTION reminders_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  -- A version is born a draft. There is no way to insert one that is\n  -- already in effect: taking effect is a step, and a step is recorded.\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.version_status <> 'DRAFT' THEN\n      RAISE EXCEPTION 'sdm: reminders_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.reminder_id, NEW.version, NEW.version_status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: reminders_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- And the decision trail the same way: a step is appended, and what\n  -- was recorded stays recorded.\n  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)\n        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)\n       WHERE i <= jsonb_array_length(OLD.actions))\n     IS DISTINCT FROM OLD.actions THEN\n    RAISE EXCEPTION 'sdm: reminders_history.actions is append-only for % version %', OLD.reminder_id, OLD.version\n      USING ERRCODE = 'SD007';\n  END IF;\n\n  -- Where a version may go: a draft takes effect or is rejected, and\n  -- the version in effect is superseded by a newer one. Nothing else,\n  -- and nothing at all out of SUPERSEDED or REJECTED.\n  IF NEW.version_status IS DISTINCT FROM OLD.version_status\n     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN\n    RAISE EXCEPTION 'sdm: reminders_history % version % cannot go from % to %', OLD.reminder_id, OLD.version, OLD.version_status, NEW.version_status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- A draft is editable: that is what a draft is for.\n  IF OLD.version_status = 'DRAFT' THEN\n    RETURN NEW;\n  END IF;\n\n  IF OLD.version_status = 'EFFECTIVE' THEN\n    -- In effect: the application's own status may still be written, and\n    -- effective_to is set when a newer version supersedes this one.\n    -- The data is what took effect.\n    IF (NEW.reminder_id, NEW.version, NEW.base_version, NEW.invoice_id, NEW.body, NEW.priority, NEW.due_at, NEW.payload, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)\n       IS DISTINCT FROM\n       (OLD.reminder_id, OLD.version, OLD.base_version, OLD.invoice_id, OLD.body, OLD.priority, OLD.due_at, OLD.payload, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN\n      RAISE EXCEPTION 'sdm: reminders_history % version % is in effect: its data cannot change, propose a new version instead', OLD.reminder_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to\n       AND NEW.version_status <> 'SUPERSEDED' THEN\n      RAISE EXCEPTION 'sdm: reminders_history % version % closes its period when it is superseded, not before', OLD.reminder_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the\n  -- version is part of the record: only the trail still grows.\n  IF (NEW.reminder_id, NEW.version, NEW.base_version, NEW.invoice_id, NEW.body, NEW.priority, NEW.due_at, NEW.payload, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.effective_to, NEW.tx_hashes)\n     IS DISTINCT FROM\n     (OLD.reminder_id, OLD.version, OLD.base_version, OLD.invoice_id, OLD.body, OLD.priority, OLD.due_at, OLD.payload, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.effective_to, OLD.tx_hashes) THEN\n    RAISE EXCEPTION 'sdm: reminders_history % version % is %: nothing but its actions can change', OLD.reminder_id, OLD.version, OLD.version_status\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS reminders_history_guard();"
+        },
+        {
+          "kind": "trigger",
+          "name": "reminders_history_guard_trigger",
+          "table": "reminders_history",
+          "create": "DROP TRIGGER IF EXISTS reminders_history_guard_trigger ON reminders_history;\nCREATE TRIGGER reminders_history_guard_trigger\nBEFORE INSERT OR UPDATE ON reminders_history\nFOR EACH ROW EXECUTE FUNCTION reminders_history_guard();",
+          "drop": "DROP TRIGGER IF EXISTS reminders_history_guard_trigger ON reminders_history;"
+        },
+        {
+          "kind": "function",
+          "name": "reminders_check_version",
+          "create": "CREATE OR REPLACE FUNCTION reminders_check_version()\nRETURNS TRIGGER AS $$\nDECLARE\n  h reminders_history;\nBEGIN\n  SELECT * INTO h FROM reminders_history\n   WHERE reminder_id = NEW.reminder_id AND version = NEW.version;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'sdm: no reminders_history row for % version %', NEW.reminder_id, NEW.version\n      USING ERRCODE = 'SD001';\n  END IF;\n\n  IF h.version_status <> 'EFFECTIVE' THEN\n    RAISE EXCEPTION 'sdm: reminders % cannot hold version %: it is %, not the version in effect', NEW.reminder_id, NEW.version, h.version_status\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  IF (NEW.invoice_id, NEW.body, NEW.priority, NEW.due_at, NEW.payload)\n     IS DISTINCT FROM\n     (h.invoice_id, h.body, h.priority, h.due_at, h.payload) THEN\n    RAISE EXCEPTION 'sdm: reminders % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.reminder_id, NEW.version\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS reminders_check_version();"
+        },
+        {
+          "kind": "trigger",
+          "name": "reminders_check_version_trigger",
+          "table": "reminders",
+          "create": "DROP TRIGGER IF EXISTS reminders_check_version_trigger ON reminders;\nCREATE TRIGGER reminders_check_version_trigger\nBEFORE INSERT OR UPDATE ON reminders\nFOR EACH ROW EXECUTE FUNCTION reminders_check_version();",
+          "drop": "DROP TRIGGER IF EXISTS reminders_check_version_trigger ON reminders;"
+        },
+        {
+          "kind": "table",
+          "name": "ledgers",
+          "create": "CREATE TABLE IF NOT EXISTS ledgers (\n  ledger_id TEXT NOT NULL,\n  account_ref TEXT,\n  org_id TEXT NOT NULL,\n  label TEXT NOT NULL,\n  currency char(3) NOT NULL CHECK (currency = upper(currency)),\n  balance BIGINT NOT NULL CHECK (balance >= 0),\n  note TEXT,\n  tx_hash BYTEA,\n  remark TEXT,\n  PRIMARY KEY (ledger_id),\n  FOREIGN KEY (org_id) REFERENCES organisations(org_id),\n  UNIQUE (label)\n);",
+          "drop": "DROP TABLE IF EXISTS ledgers;",
+          "columns": [
+            {
+              "name": "ledger_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "account_ref",
+              "definition": "TEXT"
+            },
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "label",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "currency",
+              "definition": "char(3) NOT NULL CHECK (currency = upper(currency))"
+            },
+            {
+              "name": "balance",
+              "definition": "BIGINT NOT NULL CHECK (balance >= 0)"
+            },
+            {
+              "name": "note",
+              "definition": "TEXT"
+            },
+            {
+              "name": "tx_hash",
+              "definition": "BYTEA"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (ledger_id)",
+            "FOREIGN KEY (org_id) REFERENCES organisations(org_id)",
+            "UNIQUE (label)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "ledgers_account_ref_idx",
+          "table": "ledgers",
+          "create": "CREATE INDEX IF NOT EXISTS ledgers_account_ref_idx ON ledgers (account_ref);",
+          "drop": "DROP INDEX IF EXISTS ledgers_account_ref_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "ledgers_org_id_idx",
+          "table": "ledgers",
+          "create": "CREATE INDEX IF NOT EXISTS ledgers_org_id_idx ON ledgers (org_id);",
+          "drop": "DROP INDEX IF EXISTS ledgers_org_id_idx;"
+        },
+        {
+          "kind": "table",
+          "name": "devices",
+          "create": "CREATE TABLE IF NOT EXISTS devices (\n  device_id TEXT NOT NULL,\n  owner TEXT NOT NULL,\n  label TEXT NOT NULL,\n  seen_at TIMESTAMPTZ NOT NULL,\n  tx_hash BYTEA,\n  remark TEXT,\n  PRIMARY KEY (device_id),\n  UNIQUE (label)\n);",
+          "drop": "DROP TABLE IF EXISTS devices;",
+          "columns": [
+            {
+              "name": "device_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "owner",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "label",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "seen_at",
+              "definition": "TIMESTAMPTZ NOT NULL"
+            },
+            {
+              "name": "tx_hash",
+              "definition": "BYTEA"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (device_id)",
+            "UNIQUE (label)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "devices_seen_at_idx",
+          "table": "devices",
+          "create": "CREATE INDEX IF NOT EXISTS devices_seen_at_idx ON devices (seen_at);",
+          "drop": "DROP INDEX IF EXISTS devices_seen_at_idx;"
+        },
+        {
+          "kind": "table",
+          "name": "mandates",
+          "create": "CREATE TABLE IF NOT EXISTS mandates (\n  mandate_id TEXT NOT NULL,\n  ledger_id TEXT NOT NULL,\n  status_note TEXT NOT NULL,\n  holder TEXT,\n  state TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  PRIMARY KEY (mandate_id),\n  FOREIGN KEY (ledger_id) REFERENCES ledgers(ledger_id)\n);",
+          "drop": "DROP TABLE IF EXISTS mandates;",
+          "columns": [
+            {
+              "name": "mandate_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "ledger_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "status_note",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "holder",
+              "definition": "TEXT"
+            },
+            {
+              "name": "state",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (mandate_id)",
+            "FOREIGN KEY (ledger_id) REFERENCES ledgers(ledger_id)"
+          ]
+        },
+        {
+          "kind": "table",
+          "name": "mandates_history",
+          "create": "CREATE TABLE IF NOT EXISTS mandates_history (\n  mandate_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  ledger_id TEXT NOT NULL,\n  status_note TEXT NOT NULL,\n  holder TEXT,\n  state TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (mandate_id, version)\n);",
+          "drop": "DROP TABLE IF EXISTS mandates_history;",
+          "columns": [
+            {
+              "name": "mandate_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            },
+            {
+              "name": "base_version",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "ledger_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "status_note",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "holder",
+              "definition": "TEXT"
+            },
+            {
+              "name": "state",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version_status",
+              "definition": "TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED'))"
+            },
+            {
+              "name": "effective_from",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "effective_to",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "source",
+              "definition": "TEXT CHECK (source IN ('USER', 'CHAIN'))"
+            },
+            {
+              "name": "tx_hashes",
+              "definition": "BYTEA[] NOT NULL DEFAULT '{}'"
+            },
+            {
+              "name": "proposed_by",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_by_org",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "actions",
+              "definition": "JSONB NOT NULL DEFAULT '[]'"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (mandate_id, version)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "mandates_ledger_id_idx",
+          "table": "mandates",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_ledger_id_idx ON mandates (ledger_id);",
+          "drop": "DROP INDEX IF EXISTS mandates_ledger_id_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_one_open",
+          "table": "mandates_history",
+          "create": "CREATE UNIQUE INDEX IF NOT EXISTS mandates_history_one_open\n  ON mandates_history (mandate_id)\n  WHERE version_status = 'DRAFT';",
+          "drop": "DROP INDEX IF EXISTS mandates_history_one_open;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_effective_idx",
+          "table": "mandates_history",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_effective_idx\n  ON mandates_history (mandate_id, effective_from DESC)\n  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');",
+          "drop": "DROP INDEX IF EXISTS mandates_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_pending_idx",
+          "table": "mandates_history",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_pending_idx\n  ON mandates_history (mandate_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS mandates_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "mandates_history_rejected_idx",
+          "table": "mandates_history",
+          "create": "CREATE INDEX IF NOT EXISTS mandates_history_rejected_idx\n  ON mandates_history (mandate_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS mandates_history_rejected_idx;"
+        },
+        {
+          "kind": "function",
+          "name": "mandates_history_guard",
+          "create": "CREATE OR REPLACE FUNCTION mandates_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  -- A version is born a draft. There is no way to insert one that is\n  -- already in effect: taking effect is a step, and a step is recorded.\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.version_status <> 'DRAFT' THEN\n      RAISE EXCEPTION 'sdm: mandates_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.mandate_id, NEW.version, NEW.version_status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: mandates_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- And the decision trail the same way: a step is appended, and what\n  -- was recorded stays recorded.\n  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)\n        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)\n       WHERE i <= jsonb_array_length(OLD.actions))\n     IS DISTINCT FROM OLD.actions THEN\n    RAISE EXCEPTION 'sdm: mandates_history.actions is append-only for % version %', OLD.mandate_id, OLD.version\n      USING ERRCODE = 'SD007';\n  END IF;\n\n  -- Where a version may go: a draft takes effect or is rejected, and\n  -- the version in effect is superseded by a newer one. Nothing else,\n  -- and nothing at all out of SUPERSEDED or REJECTED.\n  IF NEW.version_status IS DISTINCT FROM OLD.version_status\n     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN\n    RAISE EXCEPTION 'sdm: mandates_history % version % cannot go from % to %', OLD.mandate_id, OLD.version, OLD.version_status, NEW.version_status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- A draft is editable: that is what a draft is for.\n  IF OLD.version_status = 'DRAFT' THEN\n    RETURN NEW;\n  END IF;\n\n  IF OLD.version_status = 'EFFECTIVE' THEN\n    -- In effect: the application's own status may still be written, and\n    -- effective_to is set when a newer version supersedes this one.\n    -- The data is what took effect.\n    IF (NEW.mandate_id, NEW.version, NEW.base_version, NEW.ledger_id, NEW.status_note, NEW.holder, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)\n       IS DISTINCT FROM\n       (OLD.mandate_id, OLD.version, OLD.base_version, OLD.ledger_id, OLD.status_note, OLD.holder, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN\n      RAISE EXCEPTION 'sdm: mandates_history % version % is in effect: its data cannot change, propose a new version instead', OLD.mandate_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to\n       AND NEW.version_status <> 'SUPERSEDED' THEN\n      RAISE EXCEPTION 'sdm: mandates_history % version % closes its period when it is superseded, not before', OLD.mandate_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the\n  -- version is part of the record: only the trail still grows.\n  IF (NEW.mandate_id, NEW.version, NEW.base_version, NEW.ledger_id, NEW.status_note, NEW.holder, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.state, NEW.effective_to, NEW.tx_hashes)\n     IS DISTINCT FROM\n     (OLD.mandate_id, OLD.version, OLD.base_version, OLD.ledger_id, OLD.status_note, OLD.holder, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.state, OLD.effective_to, OLD.tx_hashes) THEN\n    RAISE EXCEPTION 'sdm: mandates_history % version % is %: nothing but its actions can change', OLD.mandate_id, OLD.version, OLD.version_status\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS mandates_history_guard();"
+        },
+        {
+          "kind": "trigger",
+          "name": "mandates_history_guard_trigger",
+          "table": "mandates_history",
+          "create": "DROP TRIGGER IF EXISTS mandates_history_guard_trigger ON mandates_history;\nCREATE TRIGGER mandates_history_guard_trigger\nBEFORE INSERT OR UPDATE ON mandates_history\nFOR EACH ROW EXECUTE FUNCTION mandates_history_guard();",
+          "drop": "DROP TRIGGER IF EXISTS mandates_history_guard_trigger ON mandates_history;"
+        },
+        {
+          "kind": "function",
+          "name": "mandates_check_version",
+          "create": "CREATE OR REPLACE FUNCTION mandates_check_version()\nRETURNS TRIGGER AS $$\nDECLARE\n  h mandates_history;\nBEGIN\n  SELECT * INTO h FROM mandates_history\n   WHERE mandate_id = NEW.mandate_id AND version = NEW.version;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'sdm: no mandates_history row for % version %', NEW.mandate_id, NEW.version\n      USING ERRCODE = 'SD001';\n  END IF;\n\n  IF h.version_status <> 'EFFECTIVE' THEN\n    RAISE EXCEPTION 'sdm: mandates % cannot hold version %: it is %, not the version in effect', NEW.mandate_id, NEW.version, h.version_status\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  IF (NEW.ledger_id, NEW.status_note, NEW.holder, NEW.state)\n     IS DISTINCT FROM\n     (h.ledger_id, h.status_note, h.holder, h.state) THEN\n    RAISE EXCEPTION 'sdm: mandates % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.mandate_id, NEW.version\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS mandates_check_version();"
+        },
+        {
+          "kind": "trigger",
+          "name": "mandates_check_version_trigger",
+          "table": "mandates",
+          "create": "DROP TRIGGER IF EXISTS mandates_check_version_trigger ON mandates;\nCREATE TRIGGER mandates_check_version_trigger\nBEFORE INSERT OR UPDATE ON mandates\nFOR EACH ROW EXECUTE FUNCTION mandates_check_version();",
+          "drop": "DROP TRIGGER IF EXISTS mandates_check_version_trigger ON mandates;"
+        },
+        {
+          "kind": "table",
+          "name": "requests",
+          "create": "CREATE TABLE IF NOT EXISTS requests (\n  request_id TEXT NOT NULL,\n  org_id TEXT NOT NULL,\n  instrument_ref TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  buyer_contact TEXT,\n  status TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  PRIMARY KEY (request_id),\n  FOREIGN KEY (org_id) REFERENCES organisations(org_id),\n  UNIQUE (instrument_ref)\n);",
+          "drop": "DROP TABLE IF EXISTS requests;",
+          "columns": [
+            {
+              "name": "request_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "instrument_ref",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "amount",
+              "definition": "numeric(78,0) NOT NULL"
+            },
+            {
+              "name": "buyer_contact",
+              "definition": "TEXT"
+            },
+            {
+              "name": "status",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (request_id)",
+            "FOREIGN KEY (org_id) REFERENCES organisations(org_id)",
+            "UNIQUE (instrument_ref)"
+          ]
+        },
+        {
+          "kind": "table",
+          "name": "requests_history",
+          "create": "CREATE TABLE IF NOT EXISTS requests_history (\n  request_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  org_id TEXT NOT NULL,\n  instrument_ref TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  buyer_contact TEXT,\n  status TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (request_id, version)\n);",
+          "drop": "DROP TABLE IF EXISTS requests_history;",
+          "columns": [
+            {
+              "name": "request_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            },
+            {
+              "name": "base_version",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "org_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "instrument_ref",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "amount",
+              "definition": "numeric(78,0) NOT NULL"
+            },
+            {
+              "name": "buyer_contact",
+              "definition": "TEXT"
+            },
+            {
+              "name": "status",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version_status",
+              "definition": "TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED'))"
+            },
+            {
+              "name": "effective_from",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "effective_to",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "source",
+              "definition": "TEXT CHECK (source IN ('USER', 'CHAIN'))"
+            },
+            {
+              "name": "tx_hashes",
+              "definition": "BYTEA[] NOT NULL DEFAULT '{}'"
+            },
+            {
+              "name": "proposed_by",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_by_org",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "actions",
+              "definition": "JSONB NOT NULL DEFAULT '[]'"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (request_id, version)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "requests_org_id_idx",
+          "table": "requests",
+          "create": "CREATE INDEX IF NOT EXISTS requests_org_id_idx ON requests (org_id);",
+          "drop": "DROP INDEX IF EXISTS requests_org_id_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "requests_history_one_open",
+          "table": "requests_history",
+          "create": "CREATE UNIQUE INDEX IF NOT EXISTS requests_history_one_open\n  ON requests_history (request_id)\n  WHERE version_status = 'DRAFT';",
+          "drop": "DROP INDEX IF EXISTS requests_history_one_open;"
+        },
+        {
+          "kind": "index",
+          "name": "requests_history_effective_idx",
+          "table": "requests_history",
+          "create": "CREATE INDEX IF NOT EXISTS requests_history_effective_idx\n  ON requests_history (request_id, effective_from DESC)\n  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');",
+          "drop": "DROP INDEX IF EXISTS requests_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "requests_history_pending_idx",
+          "table": "requests_history",
+          "create": "CREATE INDEX IF NOT EXISTS requests_history_pending_idx\n  ON requests_history (request_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS requests_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "requests_history_rejected_idx",
+          "table": "requests_history",
+          "create": "CREATE INDEX IF NOT EXISTS requests_history_rejected_idx\n  ON requests_history (request_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS requests_history_rejected_idx;"
+        },
+        {
+          "kind": "function",
+          "name": "requests_history_guard",
+          "create": "CREATE OR REPLACE FUNCTION requests_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  -- A version is born a draft. There is no way to insert one that is\n  -- already in effect: taking effect is a step, and a step is recorded.\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.version_status <> 'DRAFT' THEN\n      RAISE EXCEPTION 'sdm: requests_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.request_id, NEW.version, NEW.version_status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: requests_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- And the decision trail the same way: a step is appended, and what\n  -- was recorded stays recorded.\n  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)\n        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)\n       WHERE i <= jsonb_array_length(OLD.actions))\n     IS DISTINCT FROM OLD.actions THEN\n    RAISE EXCEPTION 'sdm: requests_history.actions is append-only for % version %', OLD.request_id, OLD.version\n      USING ERRCODE = 'SD007';\n  END IF;\n\n  -- Where a version may go: a draft takes effect or is rejected, and\n  -- the version in effect is superseded by a newer one. Nothing else,\n  -- and nothing at all out of SUPERSEDED or REJECTED.\n  IF NEW.version_status IS DISTINCT FROM OLD.version_status\n     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN\n    RAISE EXCEPTION 'sdm: requests_history % version % cannot go from % to %', OLD.request_id, OLD.version, OLD.version_status, NEW.version_status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- A draft is editable: that is what a draft is for.\n  IF OLD.version_status = 'DRAFT' THEN\n    RETURN NEW;\n  END IF;\n\n  IF OLD.version_status = 'EFFECTIVE' THEN\n    -- In effect: the application's own status may still be written, and\n    -- effective_to is set when a newer version supersedes this one.\n    -- The data is what took effect.\n    IF (NEW.request_id, NEW.version, NEW.base_version, NEW.org_id, NEW.instrument_ref, NEW.amount, NEW.buyer_contact, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)\n       IS DISTINCT FROM\n       (OLD.request_id, OLD.version, OLD.base_version, OLD.org_id, OLD.instrument_ref, OLD.amount, OLD.buyer_contact, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN\n      RAISE EXCEPTION 'sdm: requests_history % version % is in effect: its data cannot change, propose a new version instead', OLD.request_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to\n       AND NEW.version_status <> 'SUPERSEDED' THEN\n      RAISE EXCEPTION 'sdm: requests_history % version % closes its period when it is superseded, not before', OLD.request_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the\n  -- version is part of the record: only the trail still grows.\n  IF (NEW.request_id, NEW.version, NEW.base_version, NEW.org_id, NEW.instrument_ref, NEW.amount, NEW.buyer_contact, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.status, NEW.effective_to, NEW.tx_hashes)\n     IS DISTINCT FROM\n     (OLD.request_id, OLD.version, OLD.base_version, OLD.org_id, OLD.instrument_ref, OLD.amount, OLD.buyer_contact, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.status, OLD.effective_to, OLD.tx_hashes) THEN\n    RAISE EXCEPTION 'sdm: requests_history % version % is %: nothing but its actions can change', OLD.request_id, OLD.version, OLD.version_status\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS requests_history_guard();"
+        },
+        {
+          "kind": "trigger",
+          "name": "requests_history_guard_trigger",
+          "table": "requests_history",
+          "create": "DROP TRIGGER IF EXISTS requests_history_guard_trigger ON requests_history;\nCREATE TRIGGER requests_history_guard_trigger\nBEFORE INSERT OR UPDATE ON requests_history\nFOR EACH ROW EXECUTE FUNCTION requests_history_guard();",
+          "drop": "DROP TRIGGER IF EXISTS requests_history_guard_trigger ON requests_history;"
+        },
+        {
+          "kind": "function",
+          "name": "requests_check_version",
+          "create": "CREATE OR REPLACE FUNCTION requests_check_version()\nRETURNS TRIGGER AS $$\nDECLARE\n  h requests_history;\nBEGIN\n  SELECT * INTO h FROM requests_history\n   WHERE request_id = NEW.request_id AND version = NEW.version;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'sdm: no requests_history row for % version %', NEW.request_id, NEW.version\n      USING ERRCODE = 'SD001';\n  END IF;\n\n  IF h.version_status <> 'EFFECTIVE' THEN\n    RAISE EXCEPTION 'sdm: requests % cannot hold version %: it is %, not the version in effect', NEW.request_id, NEW.version, h.version_status\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  IF (NEW.org_id, NEW.instrument_ref, NEW.amount, NEW.buyer_contact, NEW.status)\n     IS DISTINCT FROM\n     (h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.status) THEN\n    RAISE EXCEPTION 'sdm: requests % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.request_id, NEW.version\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS requests_check_version();"
+        },
+        {
+          "kind": "trigger",
+          "name": "requests_check_version_trigger",
+          "table": "requests",
+          "create": "DROP TRIGGER IF EXISTS requests_check_version_trigger ON requests;\nCREATE TRIGGER requests_check_version_trigger\nBEFORE INSERT OR UPDATE ON requests\nFOR EACH ROW EXECUTE FUNCTION requests_check_version();",
+          "drop": "DROP TRIGGER IF EXISTS requests_check_version_trigger ON requests;"
+        },
+        {
+          "kind": "table",
+          "name": "requestdocumentss",
+          "create": "CREATE TABLE IF NOT EXISTS requestdocumentss (\n  request_id TEXT NOT NULL,\n  document_refs TEXT[] NOT NULL,\n  submitted_by TEXT NOT NULL,\n  state TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  PRIMARY KEY (request_id),\n  FOREIGN KEY (request_id) REFERENCES requests(request_id)\n);",
+          "drop": "DROP TABLE IF EXISTS requestdocumentss;",
+          "columns": [
+            {
+              "name": "request_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "document_refs",
+              "definition": "TEXT[] NOT NULL"
+            },
+            {
+              "name": "submitted_by",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "state",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (request_id)",
+            "FOREIGN KEY (request_id) REFERENCES requests(request_id)"
+          ]
+        },
+        {
+          "kind": "table",
+          "name": "requestdocumentss_history",
+          "create": "CREATE TABLE IF NOT EXISTS requestdocumentss_history (\n  request_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  document_refs TEXT[] NOT NULL,\n  submitted_by TEXT NOT NULL,\n  state TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (request_id, version)\n);",
+          "drop": "DROP TABLE IF EXISTS requestdocumentss_history;",
+          "columns": [
+            {
+              "name": "request_id",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version",
+              "definition": "INTEGER NOT NULL"
+            },
+            {
+              "name": "base_version",
+              "definition": "INTEGER"
+            },
+            {
+              "name": "document_refs",
+              "definition": "TEXT[] NOT NULL"
+            },
+            {
+              "name": "submitted_by",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "state",
+              "definition": "TEXT NOT NULL"
+            },
+            {
+              "name": "version_status",
+              "definition": "TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED'))"
+            },
+            {
+              "name": "effective_from",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "effective_to",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "source",
+              "definition": "TEXT CHECK (source IN ('USER', 'CHAIN'))"
+            },
+            {
+              "name": "tx_hashes",
+              "definition": "BYTEA[] NOT NULL DEFAULT '{}'"
+            },
+            {
+              "name": "proposed_by",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_by_org",
+              "definition": "TEXT"
+            },
+            {
+              "name": "proposed_at",
+              "definition": "TIMESTAMPTZ"
+            },
+            {
+              "name": "actions",
+              "definition": "JSONB NOT NULL DEFAULT '[]'"
+            },
+            {
+              "name": "remark",
+              "definition": "TEXT"
+            }
+          ],
+          "constraints": [
+            "PRIMARY KEY (request_id, version)"
+          ]
+        },
+        {
+          "kind": "index",
+          "name": "requestdocumentss_history_one_open",
+          "table": "requestdocumentss_history",
+          "create": "CREATE UNIQUE INDEX IF NOT EXISTS requestdocumentss_history_one_open\n  ON requestdocumentss_history (request_id)\n  WHERE version_status = 'DRAFT';",
+          "drop": "DROP INDEX IF EXISTS requestdocumentss_history_one_open;"
+        },
+        {
+          "kind": "index",
+          "name": "requestdocumentss_history_effective_idx",
+          "table": "requestdocumentss_history",
+          "create": "CREATE INDEX IF NOT EXISTS requestdocumentss_history_effective_idx\n  ON requestdocumentss_history (request_id, effective_from DESC)\n  WHERE version_status IN ('EFFECTIVE', 'SUPERSEDED');",
+          "drop": "DROP INDEX IF EXISTS requestdocumentss_history_effective_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "requestdocumentss_history_pending_idx",
+          "table": "requestdocumentss_history",
+          "create": "CREATE INDEX IF NOT EXISTS requestdocumentss_history_pending_idx\n  ON requestdocumentss_history (request_id, (version_status = 'REJECTED'), version DESC)\n  WHERE version_status IN ('DRAFT', 'REJECTED');",
+          "drop": "DROP INDEX IF EXISTS requestdocumentss_history_pending_idx;"
+        },
+        {
+          "kind": "index",
+          "name": "requestdocumentss_history_rejected_idx",
+          "table": "requestdocumentss_history",
+          "create": "CREATE INDEX IF NOT EXISTS requestdocumentss_history_rejected_idx\n  ON requestdocumentss_history (request_id, version DESC)\n  WHERE version_status = 'REJECTED';",
+          "drop": "DROP INDEX IF EXISTS requestdocumentss_history_rejected_idx;"
+        },
+        {
+          "kind": "function",
+          "name": "requestdocumentss_history_guard",
+          "create": "CREATE OR REPLACE FUNCTION requestdocumentss_history_guard()\nRETURNS TRIGGER AS $$\nBEGIN\n  -- A version is born a draft. There is no way to insert one that is\n  -- already in effect: taking effect is a step, and a step is recorded.\n  IF TG_OP = 'INSERT' THEN\n    IF NEW.version_status <> 'DRAFT' THEN\n      RAISE EXCEPTION 'sdm: requestdocumentss_history % version % cannot be inserted as %: a version is born a DRAFT', NEW.request_id, NEW.version, NEW.version_status\n        USING ERRCODE = 'SD003';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- tx_hashes records the chain transactions this version went through,\n  -- in order. A step may be appended; nothing may rewrite or drop one.\n  IF NEW.tx_hashes[1:COALESCE(array_length(OLD.tx_hashes, 1), 0)]\n     IS DISTINCT FROM OLD.tx_hashes THEN\n    RAISE EXCEPTION 'sdm: requestdocumentss_history.tx_hashes is append-only: % cannot become %', OLD.tx_hashes, NEW.tx_hashes\n      USING ERRCODE = 'SD006';\n  END IF;\n\n  -- And the decision trail the same way: a step is appended, and what\n  -- was recorded stays recorded.\n  IF (SELECT COALESCE(jsonb_agg(e ORDER BY i), '[]'::jsonb)\n        FROM jsonb_array_elements(NEW.actions) WITH ORDINALITY t(e, i)\n       WHERE i <= jsonb_array_length(OLD.actions))\n     IS DISTINCT FROM OLD.actions THEN\n    RAISE EXCEPTION 'sdm: requestdocumentss_history.actions is append-only for % version %', OLD.request_id, OLD.version\n      USING ERRCODE = 'SD007';\n  END IF;\n\n  -- Where a version may go: a draft takes effect or is rejected, and\n  -- the version in effect is superseded by a newer one. Nothing else,\n  -- and nothing at all out of SUPERSEDED or REJECTED.\n  IF NEW.version_status IS DISTINCT FROM OLD.version_status\n     AND (OLD.version_status, NEW.version_status) NOT IN (('DRAFT', 'EFFECTIVE'), ('DRAFT', 'REJECTED'), ('EFFECTIVE', 'SUPERSEDED')) THEN\n    RAISE EXCEPTION 'sdm: requestdocumentss_history % version % cannot go from % to %', OLD.request_id, OLD.version, OLD.version_status, NEW.version_status\n      USING ERRCODE = 'SD003';\n  END IF;\n\n  -- A draft is editable: that is what a draft is for.\n  IF OLD.version_status = 'DRAFT' THEN\n    RETURN NEW;\n  END IF;\n\n  IF OLD.version_status = 'EFFECTIVE' THEN\n    -- In effect: the application's own status may still be written, and\n    -- effective_to is set when a newer version supersedes this one.\n    -- The data is what took effect.\n    IF (NEW.request_id, NEW.version, NEW.base_version, NEW.document_refs, NEW.submitted_by, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark)\n       IS DISTINCT FROM\n       (OLD.request_id, OLD.version, OLD.base_version, OLD.document_refs, OLD.submitted_by, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark) THEN\n      RAISE EXCEPTION 'sdm: requestdocumentss_history % version % is in effect: its data cannot change, propose a new version instead', OLD.request_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    IF NEW.effective_to IS DISTINCT FROM OLD.effective_to\n       AND NEW.version_status <> 'SUPERSEDED' THEN\n      RAISE EXCEPTION 'sdm: requestdocumentss_history % version % closes its period when it is superseded, not before', OLD.request_id, OLD.version\n        USING ERRCODE = 'SD004';\n    END IF;\n    RETURN NEW;\n  END IF;\n\n  -- Settled — SUPERSEDED or REJECTED. The workflow is over and the\n  -- version is part of the record: only the trail still grows.\n  IF (NEW.request_id, NEW.version, NEW.base_version, NEW.document_refs, NEW.submitted_by, NEW.effective_from, NEW.source, NEW.proposed_by, NEW.proposed_by_org, NEW.proposed_at, NEW.remark, NEW.state, NEW.effective_to, NEW.tx_hashes)\n     IS DISTINCT FROM\n     (OLD.request_id, OLD.version, OLD.base_version, OLD.document_refs, OLD.submitted_by, OLD.effective_from, OLD.source, OLD.proposed_by, OLD.proposed_by_org, OLD.proposed_at, OLD.remark, OLD.state, OLD.effective_to, OLD.tx_hashes) THEN\n    RAISE EXCEPTION 'sdm: requestdocumentss_history % version % is %: nothing but its actions can change', OLD.request_id, OLD.version, OLD.version_status\n      USING ERRCODE = 'SD004';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS requestdocumentss_history_guard();"
+        },
+        {
+          "kind": "trigger",
+          "name": "requestdocumentss_history_guard_trigger",
+          "table": "requestdocumentss_history",
+          "create": "DROP TRIGGER IF EXISTS requestdocumentss_history_guard_trigger ON requestdocumentss_history;\nCREATE TRIGGER requestdocumentss_history_guard_trigger\nBEFORE INSERT OR UPDATE ON requestdocumentss_history\nFOR EACH ROW EXECUTE FUNCTION requestdocumentss_history_guard();",
+          "drop": "DROP TRIGGER IF EXISTS requestdocumentss_history_guard_trigger ON requestdocumentss_history;"
+        },
+        {
+          "kind": "function",
+          "name": "requestdocumentss_check_version",
+          "create": "CREATE OR REPLACE FUNCTION requestdocumentss_check_version()\nRETURNS TRIGGER AS $$\nDECLARE\n  h requestdocumentss_history;\nBEGIN\n  SELECT * INTO h FROM requestdocumentss_history\n   WHERE request_id = NEW.request_id AND version = NEW.version;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'sdm: no requestdocumentss_history row for % version %', NEW.request_id, NEW.version\n      USING ERRCODE = 'SD001';\n  END IF;\n\n  IF h.version_status <> 'EFFECTIVE' THEN\n    RAISE EXCEPTION 'sdm: requestdocumentss % cannot hold version %: it is %, not the version in effect', NEW.request_id, NEW.version, h.version_status\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  IF (NEW.document_refs, NEW.submitted_by, NEW.state)\n     IS DISTINCT FROM\n     (h.document_refs, h.submitted_by, h.state) THEN\n    RAISE EXCEPTION 'sdm: requestdocumentss % must hold the values of version %, which is in effect: change it by proposing a new version', NEW.request_id, NEW.version\n      USING ERRCODE = 'SD005';\n  END IF;\n\n  RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;",
+          "drop": "DROP FUNCTION IF EXISTS requestdocumentss_check_version();"
+        },
+        {
+          "kind": "trigger",
+          "name": "requestdocumentss_check_version_trigger",
+          "table": "requestdocumentss",
+          "create": "DROP TRIGGER IF EXISTS requestdocumentss_check_version_trigger ON requestdocumentss;\nCREATE TRIGGER requestdocumentss_check_version_trigger\nBEFORE INSERT OR UPDATE ON requestdocumentss\nFOR EACH ROW EXECUTE FUNCTION requestdocumentss_check_version();",
+          "drop": "DROP TRIGGER IF EXISTS requestdocumentss_check_version_trigger ON requestdocumentss;"
+        }
+      ],
+      "entities": [
+        {
+          "message": "Organisation",
+          "kind": "shared",
+          "table": "organisations",
+          "history": "organisations_history",
+          "fields": [
+            {
+              "name": "org_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "name",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "country",
+              "tier": "shared",
+              "column_type": "char(2)",
+              "sql_type": "char(2)",
+              "check": "country = upper(country)"
+            },
+            {
+              "name": "active",
+              "tier": "shared",
+              "column_type": "BOOLEAN"
+            }
+          ]
+        },
+        {
+          "message": "Invoice",
+          "kind": "shared+private",
+          "table": "invoices",
+          "history": "invoices_history",
+          "fields": [
+            {
+              "name": "invoice_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "seller_gst",
+              "tier": "private",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "buyer_name",
+              "tier": "private",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "org_id",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "amount",
+              "tier": "shared",
+              "column_type": "numeric(78,0)",
+              "sql_type": "numeric(78,0)",
+              "field_group": "money"
+            },
+            {
+              "name": "currency",
+              "tier": "shared",
+              "column_type": "char(3)",
+              "sql_type": "char(3)",
+              "check": "currency = upper(currency)",
+              "field_group": "money"
+            },
+            {
+              "name": "line_count",
+              "tier": "shared",
+              "column_type": "BIGINT",
+              "check": "line_count >= 0"
+            },
+            {
+              "name": "note",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "nullable": true
+            },
+            {
+              "name": "disputed",
+              "tier": "shared",
+              "column_type": "BOOLEAN"
+            },
+            {
+              "name": "doc_hash",
+              "tier": "shared",
+              "column_type": "BYTEA"
+            },
+            {
+              "name": "issued_at",
+              "tier": "shared",
+              "column_type": "TIMESTAMPTZ"
+            },
+            {
+              "name": "settled_at",
+              "tier": "shared",
+              "column_type": "TIMESTAMPTZ",
+              "nullable": true
+            },
+            {
+              "name": "tags",
+              "tier": "shared",
+              "column_type": "TEXT[]"
+            },
+            {
+              "name": "kind",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "total",
+              "tier": "shared",
+              "column_type": "JSONB",
+              "nullable": true
+            },
+            {
+              "name": "lines",
+              "tier": "shared",
+              "column_type": "JSONB"
+            },
+            {
+              "name": "metadata",
+              "tier": "shared",
+              "column_type": "JSONB"
+            },
+            {
+              "name": "status",
+              "tier": "shared",
+              "column_type": "TEXT"
+            }
+          ]
+        },
+        {
+          "message": "Reminder",
+          "kind": "local",
+          "table": "reminders",
+          "history": "reminders_history",
+          "fields": [
+            {
+              "name": "reminder_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "invoice_id",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "body",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "priority",
+              "tier": "shared",
+              "column_type": "INTEGER",
+              "nullable": true
+            },
+            {
+              "name": "due_at",
+              "tier": "shared",
+              "column_type": "TIMESTAMPTZ"
+            },
+            {
+              "name": "payload",
+              "tier": "shared",
+              "column_type": "JSONB",
+              "nullable": true
+            }
+          ]
+        },
+        {
+          "message": "Ledger",
+          "kind": "shared+private",
+          "table": "ledgers",
+          "unversioned": true,
+          "fields": [
+            {
+              "name": "ledger_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "account_ref",
+              "tier": "private",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "org_id",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "label",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "currency",
+              "tier": "shared",
+              "column_type": "char(3)",
+              "sql_type": "char(3)",
+              "check": "currency = upper(currency)"
+            },
+            {
+              "name": "balance",
+              "tier": "shared",
+              "column_type": "BIGINT",
+              "check": "balance >= 0"
+            },
+            {
+              "name": "note",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "nullable": true
+            }
+          ]
+        },
+        {
+          "message": "Device",
+          "kind": "local",
+          "table": "devices",
+          "unversioned": true,
+          "fields": [
+            {
+              "name": "device_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "owner",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "label",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "seen_at",
+              "tier": "shared",
+              "column_type": "TIMESTAMPTZ"
+            }
+          ]
+        },
+        {
+          "message": "Mandate",
+          "kind": "shared+private",
+          "table": "mandates",
+          "history": "mandates_history",
+          "fields": [
+            {
+              "name": "mandate_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "ledger_id",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "status_note",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "holder",
+              "tier": "private",
+              "column_type": "TEXT",
+              "nullable": true
+            },
+            {
+              "name": "state",
+              "tier": "shared",
+              "column_type": "TEXT"
+            }
+          ]
+        },
+        {
+          "message": "Request",
+          "kind": "shared+private",
+          "table": "requests",
+          "history": "requests_history",
+          "fields": [
+            {
+              "name": "request_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "org_id",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "instrument_ref",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "amount",
+              "tier": "shared",
+              "column_type": "numeric(78,0)",
+              "sql_type": "numeric(78,0)"
+            },
+            {
+              "name": "buyer_contact",
+              "tier": "private",
+              "column_type": "TEXT",
+              "nullable": true
+            },
+            {
+              "name": "status",
+              "tier": "shared",
+              "column_type": "TEXT"
+            }
+          ]
+        },
+        {
+          "message": "RequestDocuments",
+          "kind": "shared",
+          "table": "requestdocumentss",
+          "history": "requestdocumentss_history",
+          "fields": [
+            {
+              "name": "request_id",
+              "tier": "shared",
+              "column_type": "TEXT",
+              "primary_key": true
+            },
+            {
+              "name": "document_refs",
+              "tier": "shared",
+              "column_type": "TEXT[]"
+            },
+            {
+              "name": "submitted_by",
+              "tier": "shared",
+              "column_type": "TEXT"
+            },
+            {
+              "name": "state",
+              "tier": "shared",
+              "column_type": "TEXT"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

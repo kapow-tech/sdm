@@ -20,7 +20,7 @@ type actorKey struct{}
 // AND assigns it to the created_by column on INSERT. The AFTER UPDATE/DELETE
 // trigger reads the same session variable to populate
 // audit_pii_<name>s.changed_by. Direct GORM operations (db.Exec / db.Delete)
-// that do not pass through a generated repo method record '' for changed_by.
+// that do not pass through a generated repo method record ” for changed_by.
 func CtxWithActor(ctx context.Context, actorID string) context.Context {
 	return context.WithValue(ctx, actorKey{}, actorID)
 }

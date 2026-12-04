@@ -22,6 +22,19 @@ type SdmOptions struct {
 	AutoIncrement      bool
 	Json               bool // stored as Postgres JSONB and Go datatypes.JSON
 	References         string
+	// SQLType overrides the Postgres column type derived from the proto type,
+	// e.g. "numeric(78,0)". Read only by the typed-versioned storage mode.
+	SQLType string
+	// Check is a CHECK constraint expression for this column, emitted verbatim.
+	// Read only by the typed-versioned storage mode.
+	Check string
+	// FieldGroup names the group this field belongs to. Recorded in the
+	// migration state and otherwise unused today.
+	FieldGroup string
+	// AppStatus marks the enum field holding the application's own status, the
+	// one whose values may carry (sdm.effective) and (sdm.rejected). Read only
+	// by the typed-versioned storage mode.
+	AppStatus bool
 }
 
 // getFieldOptions extracts the sdm annotations from a proto field. Boolean
@@ -54,6 +67,42 @@ func getFieldOptions(field *protogen.Field) SdmOptions {
 		AutoIncrement:      getBool(sdm.E_AutoIncrement),
 		Json:               getBool(sdm.E_Json),
 		References:         getString(sdm.E_References),
+		SQLType:            getString(sdm.E_SqlType),
+		Check:              getString(sdm.E_Check),
+		FieldGroup:         getString(sdm.E_FieldGroup),
+		AppStatus:          getBool(sdm.E_AppStatus),
+	}
+}
+
+// EnumValueMarkers is the in-memory shape of the (sdm.*) annotations on one
+// value of an enum. They are read only for the enum an (sdm.app_status) field
+// uses, where they say what a step writing that value does to the version's
+// own lifecycle.
+type EnumValueMarkers struct {
+	// Effective marks a value that finishes a workflow successfully: the draft
+	// takes effect.
+	Effective bool
+	// Rejected marks a value that ends a workflow without the version taking
+	// effect: the draft is rejected and the current row is left alone.
+	Rejected bool
+}
+
+// Marked reports whether this value says anything about the version's
+// lifecycle. An unmarked value is an ordinary step along the way.
+func (m EnumValueMarkers) Marked() bool { return m.Effective || m.Rejected }
+
+// getEnumValueMarkers extracts the lifecycle markers from one enum value.
+func getEnumValueMarkers(v *protogen.EnumValue) EnumValueMarkers {
+	opts := v.Desc.Options()
+	getBool := func(ext protoreflect.ExtensionType) bool {
+		if proto.HasExtension(opts, ext) {
+			return proto.GetExtension(opts, ext).(bool)
+		}
+		return false
+	}
+	return EnumValueMarkers{
+		Effective: getBool(sdm.E_Effective),
+		Rejected:  getBool(sdm.E_Rejected),
 	}
 }
 
@@ -201,6 +250,58 @@ func sqlTypeForField(field *protogen.Field, opts SdmOptions) string {
 	return base
 }
 
+// isPiiColumn reports whether a field gets its own column on pii_<name>s.
+//
+// This is the one predicate that decides PII table membership, and four places
+// have to agree on it or the generated code does not match the generated
+// schema: the CREATE TABLE column list, the view's "read from p.<col> rather
+// than joining the chain" branch, the Pii struct, and the repo's Pii struct
+// literal.
+//
+// chain_identifier_key is included because the column is load-bearing: the view
+// joins the chain on p.<key>, the upsert's ON CONFLICT targets it, and the
+// strict UPDATE keys on it. query_index is included because its whole purpose
+// is to be a queryable column that is not personal data.
+func isPiiColumn(opts SdmOptions) bool {
+	return opts.PrimaryKey ||
+		opts.Pii ||
+		opts.QueryIndex ||
+		opts.ChainIdentifierKey ||
+		opts.References != ""
+}
+
+// isLocalEntity reports whether a message carries (sdm.local) = true: an entity
+// whose rows never leave this organisation. The typed-versioned storage mode
+// gives it a single current table — there is no private tier to separate from
+// a shared one — and leaves tx_hash NULL; the chain storage mode ignores the
+// option. It is still versioned unless (sdm.versioned) says otherwise.
+func isLocalEntity(msg *protogen.Message) bool {
+	opts := msg.Desc.Options()
+	if proto.HasExtension(opts, sdm.E_Local) {
+		return proto.GetExtension(opts, sdm.E_Local).(bool)
+	}
+	return false
+}
+
+// isVersionedEntity reports whether a message has the proposal lifecycle:
+// (sdm.versioned), which defaults to true when it is not set. It is
+// independent of isLocalEntity — local says nothing about versioning — and is
+// read only by the typed-versioned storage mode.
+func isVersionedEntity(msg *protogen.Message) bool {
+	opts := msg.Desc.Options()
+	if proto.HasExtension(opts, sdm.E_Versioned) {
+		return proto.GetExtension(opts, sdm.E_Versioned).(bool)
+	}
+	return true
+}
+
+// isOptionalField reports whether a field was declared with the proto3
+// `optional` keyword. That is the only thing that makes a typed column
+// nullable: everything else is NOT NULL.
+func isOptionalField(field *protogen.Field) bool {
+	return field.Desc.HasOptionalKeyword()
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Per-message introspection
 // ─────────────────────────────────────────────────────────────────────────────
@@ -237,6 +338,17 @@ func isChainOnly(msg *protogen.Message) bool {
 // closure — it matches the same logic as the chain-only chainAccept inside generateRepo.
 func chainAcceptDefault(opts SdmOptions) bool {
 	return !opts.ChainIdentifierKey
+}
+
+// isChainColumn reports whether a field's value is appended to chain_<name>s as
+// a versioned field_value. It is the complement of isPiiColumn for PII-backed
+// messages; for chain-only messages everything but the chain identifier key is
+// chained, because there is no PII table to hold the rest.
+func isChainColumn(opts SdmOptions, chainOnly bool) bool {
+	if chainOnly {
+		return !opts.ChainIdentifierKey
+	}
+	return !isPiiColumn(opts)
 }
 
 // chainKeyCols returns the columns used as the chain key for a message.

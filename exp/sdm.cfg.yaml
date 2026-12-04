@@ -1,0 +1,35 @@
+# Experiment: drive the whole sdm pipeline with the sqlc engine.
+#
+#   shop/shop.proto
+#     -> sql/schema/shop_sdm_schema.sql   (tables, triggers, views)
+#     -> sql/query/shop_sdm_queries.sql   (sqlc-tagged queries)
+#     -> sqlc generate
+#     -> sdmdb/                           (typed Go bindings)
+#     -> shop/shop_sdm_repo.go            (repo orchestrating those bindings)
+#
+# Run `make generate` in this directory.
+
+sdm: "dev"
+
+# The annotation protos live in the parent repo (imported as
+# "sdmprotos/annotations.proto"), so there is no need to
+# `buf export` them for this experiment.
+sdm-proto: ".."
+
+user-protos:
+  - "shop/shop.proto"
+
+# Generated Go sits next to the proto it came from (paths=source_relative).
+output: "."
+
+# SQL is split into schema/ and query/ under here; sqlc reads them separately.
+output-sql: "sql"
+
+engine: "sqlc"
+
+sqlc:
+  out: "sdmdb"
+  package: "sdmdb"
+
+create-audit-tables: true
+chain-drafts: false

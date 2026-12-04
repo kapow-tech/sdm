@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package ledger;
+
+option go_package = "github.com/kapow-tech/sdm/exp/drafts/ledger;ledger";
+
+import "sdmprotos/annotations.proto";
+
+// This proto exists to exercise the second generator configuration:
+// chain-drafts. It is deliberately small — the shapes that matter here are
+// "PII-backed" and "chain-only", not the type coverage that shop.proto
+// already provides.
+//
+// With chain-drafts on, the generator swaps SaveAll for Upsert / Update and
+// adds DraftChain / CommitChain / DropChain; chain rows carry a status, two
+// views are emitted, and Fetch takes a trailing `drafted bool`.
+
+// Account is PII-backed, so it gets both a PII row and chain history.
+message Account {
+  string id = 1 [(sdm.primary_key) = true];
+  string holder = 2 [
+    (sdm.pii) = true,
+    (sdm.unique) = true
+  ];
+
+  // Chain-stored, so edits to these can be staged and committed.
+  string status = 3;
+  int64 balance_minor = 4;
+}
+
+// Entry is chain-only: DraftChain is its primary write path.
+message Entry {
+  string entry_ref = 1 [(sdm.chain_identifier_key) = true];
+  string memo = 2;
+  int64 amount_minor = 3;
+}
