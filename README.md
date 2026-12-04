@@ -496,8 +496,8 @@ base_version      int         the version this one was proposed against;
 <pii fields>                  the same, but always nullable
 version_status    text        NOT NULL DEFAULT 'DRAFT',
                               CHECK over the four statuses below
-effective_from    date        when this version took effect
-effective_to      date        when it stopped; NULL while it still is
+effective_from    timestamptz when this version took effect
+effective_to      timestamptz when it stopped; NULL while it still is
 source            text        CHECK ('USER', 'CHAIN')
 tx_hashes         bytea[]     NOT NULL DEFAULT '{}' — every chain transaction
                               this version went through, in order; append-only
@@ -533,7 +533,7 @@ Plus three kinds of index on the history table:
 | Index | What it is for |
 |---|---|
 | `<name>s_history_one_open` | A unique index on the primary key where `version_status = 'DRAFT'`. This is what allows **one open draft per object**, and it is what every read of the draft looks it up by — so joining the draft on needs no ordering and no choosing. |
-| `<name>s_history_effective_idx` | `(<pk>, effective_from DESC)` where the status is `EFFECTIVE` or `SUPERSEDED` — the as-of read. |
+| `<name>s_history_effective_idx` | `(<pk>, effective_from DESC)` where the status is `EFFECTIVE` or `SUPERSEDED` — the as-of read. The column is a `timestamptz`, which a btree orders the same way a date was ordered, so as-of stays one backwards index scan. |
 | `<name>s_history_<col>_idx` | One per filterable column, partial on `DRAFT`. This is the draft side of a `ListWithOpen` filter: the same narrowing the current table's own index answers, over the objects that have no current row. |
 
 The partial indexes keep a with-open read off every version whose workflow is
@@ -718,20 +718,31 @@ the one thing this layout promises cannot happen. There is no statement, by any
 route, that leaves a current row holding something other than the version it
 says it holds.
 
-#### Effective dates
+#### Effective times
 
-The step that finishes a workflow sets `effective_from` to the date it was
-given with `sdm.WithEffectiveDate(d)`, else the date the proposal asked for
-with `sdm.WithEffectiveFrom(d)`, else today; and closes the version it replaces
-at exactly that date. The periods abut, are half-open `[from, to)`, and a date
-is covered by exactly one version, which is what `AsOf` reads.
+The step that finishes a workflow sets `effective_from` to the instant it was
+given with `sdm.WithEffectiveDate(t)`, else the one the proposal asked for with
+`sdm.WithEffectiveFrom(t)`, else `now()`; and closes the version it replaces at
+exactly that instant. The periods abut, are half-open `[from, to)`, and an
+instant is covered by exactly one version, which is what `AsOf` reads.
 
-The applier's date wins so that replaying a chain writes the dates the events
-carry rather than the day the replay happens to run on. The periods are dates,
-so two versions taking effect on the same day leave the earlier one with an
-empty period and `AsOf` on that day answers with the later: within a day, the
-version in effect is the last one to take effect. `History` still has every one
-of them.
+Both columns are `timestamptz` and the value is stored as given: nothing is
+rounded to a day. So two versions taking effect on the same day hold two real
+periods, and `AsOf` distinguishes them — a version that took effect at 14:00 is
+not in effect at 09:00, and asking at 09:00 answers with the one before it. The
+precision is a `timestamptz`'s, which is microseconds.
+
+The applier's instant wins so that replaying a chain writes the times the
+events carry rather than the moment the replay happens to run. The default is
+`now()`, which is the *transaction's* timestamp rather than a fresh clock
+reading, so the promotion and the supersede that closes the outgoing period
+agree to the microsecond and leave no gap between the two periods.
+
+There is no date-shaped read. `AsOf(ctx, id, on)` compares `on` as given, and
+asking about a whole day means passing that day's start in the zone the day is
+reckoned in — `time.Date(y, m, d, 0, 0, 0, 0, loc)`. sdm will not pick the zone
+for you: which zone a civil date means is the application's business, and an
+sdm that assumed UTC would be quietly wrong for everyone who does not.
 
 #### The same event twice
 
@@ -932,8 +943,8 @@ identity:
 
 | Option | Where it applies |
 |---|---|
-| `sdm.WithEffectiveFrom(d)` | `ProposeVersion` — a change agreed now and due later |
-| `sdm.WithEffectiveDate(d)` | `ApplyStep` — the date the finishing step puts the version into effect from, overriding both the above and the day it runs on |
+| `sdm.WithEffectiveFrom(t)` | `ProposeVersion` — a change agreed now and due later |
+| `sdm.WithEffectiveDate(t)` | `ApplyStep` — the instant the finishing step puts the version into effect from, overriding both the above and the moment it runs |
 | `sdm.WithRemark(s)` | `ProposeVersion` — the note that travels with the version itself |
 | `sdm.WithTxHash(h)` | the direct writes of an unversioned entity, which have no version to hang a trail on |
 
@@ -1054,10 +1065,10 @@ nothing else — it will not stop `CREATED` following `BUYER_APPROVED`, because
 it has no idea whether that is wrong.
 
 Also out of scope: **transaction state, retries and the outbox**, which belong
-to the application; choosing the effective date (a gateway typically uses the
-date the event carries and passes it as `sdm.WithEffectiveDate`; a future date
-is possible, and nothing schedules it — the version takes effect when the step
-arrives); keyset paging, which `ListWithOpen` does not do; sharing with other
+to the application; choosing the effective instant (a gateway typically uses the
+timestamp the event carries and passes it as `sdm.WithEffectiveDate`; a future
+time is possible, and nothing schedules it — the version takes effect when the
+step arrives); keyset paging, which `ListWithOpen` does not do; sharing with other
 organisations; and erasure.
 
 ### A worked example
@@ -2285,11 +2296,18 @@ is no chain table, no view and no `audit_pii_*` — and these take its place:
   "when did this one field last change" is a question about consecutive
   snapshots rather than a row to look up. `(sdm.field_group)` is the first
   step towards per-group drafts; per-field history is not planned.
-- **The effective date is not scheduled**. A future date — the proposal's
+- **The effective time is not scheduled**. A future instant — the proposal's
   `effective_from` or the applier's `sdm.WithEffectiveDate` — is recorded and
   read by `AsOf`, but the version becomes `EFFECTIVE` when the finishing step
-  arrives, not when the date does. Nothing in sdm wakes up, and until then
+  arrives, not when that instant does. Nothing in sdm wakes up, and until then
   `Get` reports a version `AsOf` says is not in effect yet.
+- **Nothing checks that a period runs forwards**. An event carrying an instant
+  earlier than the version it supersedes took effect leaves that version with
+  `effective_to` before its `effective_from`, and `AsOf` then answers for
+  neither across the gap. Applying events out of order is what produces it,
+  and sdm does not refuse it: there is no `CHECK`, on the grounds that a
+  backdated correction is a real thing and the database cannot tell it from a
+  mistake.
 - **`UNIQUE` and foreign keys are checked by the finishing step, not by
   `ProposeVersion`**. They live on the current table only — the history table
   holds many versions of one object, so it cannot carry them — which means a

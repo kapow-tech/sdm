@@ -144,7 +144,7 @@ func buildTypedMessageObjects(msg *protogen.Message, opts Options) []SchemaObjec
 	w.P("  WHERE version_status = 'DRAFT';")
 	objs = append(objs, indexObject(n.OpenIndex(), n.History, w.String()))
 
-	// Backs AsOf: the version whose effective period covers a date.
+	// Backs AsOf: the version whose effective period covers an instant.
 	w = &sqlWriter{}
 	w.P("CREATE INDEX IF NOT EXISTS ", n.AsOfIndex())
 	w.P("  ON ", n.History, " (", n.PKCol, ", effective_from DESC)")
@@ -287,8 +287,11 @@ func typedHistoryTable(msg *protogen.Message, n typedNames, pk *protogen.Field) 
 	}
 	cols = append(cols,
 		ColumnDef{"version_status", fmt.Sprintf("TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN (%s))", sqlList(typedStatuses))},
-		ColumnDef{"effective_from", "DATE"},
-		ColumnDef{"effective_to", "DATE"},
+		// The period is an instant, not a day. A version that takes effect at
+		// 14:00 is not in effect at 09:00, and AsOf answers that exactly; two
+		// versions taking effect on the same day both hold a real period.
+		ColumnDef{"effective_from", "TIMESTAMPTZ"},
+		ColumnDef{"effective_to", "TIMESTAMPTZ"},
 		ColumnDef{"source", "TEXT CHECK (source IN ('USER', 'CHAIN'))"},
 		// Every transaction that moved this version along, oldest first. The
 		// guard allows appending to it and nothing else.

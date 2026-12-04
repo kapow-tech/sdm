@@ -11,27 +11,32 @@ import (
 // mode.
 //
 // The method surface is a different shape from the chain layout's, because the
-// write path is: a change is proposed, the application decides on it, and then
-// it is applied. Nothing writes a current row directly.
+// write path is: a change is proposed as a draft, the application records the
+// steps it goes through, and the step the application marks as the one that
+// settles it is what takes it into effect. Nothing writes a current row
+// directly.
 //
 // An unversioned entity — (sdm.versioned) = false — has the read half of that
 // and four direct writes instead of the rest: Insert, Update, Upsert, Delete.
 // See typed_plain.go.
 //
-//	Get / GetWithOpen / List / Count    the version in effect
-//	Propose / SetStatus / DiscardDraft  this organisation's own draft
-//	RecordFromChain                     one step of the approval, as the chain
-//	                                    reports it
-//	Apply                               an APPROVED version into effect
-//	ApplyFromChain                      record and apply in one go
+//	Get / List / Count                  the version in effect
+//	ListWithOpen / CountWithOpen        with what is waiting beside it
+//	ProposeVersion / UpdateDraftPII     this organisation's own draft
+//	DiscardDraft                        abandon it
+//	ApplyStep                           record a step, and settle the version
+//	                                    when the step's status is marked
 //	History / GetVersion / AsOf         every version, and the one in effect
-//	                                    on a date
+//	                                    at an instant
 //
-// Approvals happen on chain, so DRAFT is the only status an organisation holds
-// alone: every step after it arrives as an event and is recorded by every
-// organisation's applier. Only the organisation that proposed a version holds
-// its private values — in every other one the private columns of that version
-// are NULL, and no private row is written when it is applied.
+// sdm owns one of the three statuses in play. The version's own — DRAFT,
+// EFFECTIVE, SUPERSEDED, REJECTED — is sdm's, and ApplyStep moves it only
+// where an (sdm.effective) or (sdm.rejected) marker on the application's
+// status says a workflow has ended. What the application's own workflow is
+// doing is its column, and what a transaction is doing is not here at all.
+//
+// Only the organisation that proposed a version holds its private values — in
+// every other one the (sdm.pii) columns of that version are NULL.
 //
 // Reads come back as <Name>Current and <Name>Version, which wrap the proto
 // message rather than restating its fields: the typed columns are the message,
@@ -233,7 +238,8 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 		g.P("  // nothing about where a transaction has got to.")
 		g.P("  VersionStatus sdm.VersionStatus")
 		g.P("  // EffectiveFrom and EffectiveTo bound the period this version was in")
-		g.P("  // effect, as [from, to): EffectiveTo is nil while it still is. Both are nil")
+		g.P("  // effect, as [from, to) over instants, not days: EffectiveTo is nil while")
+		g.P("  // it still is in effect. Both are nil")
 		g.P("  // until the version is applied.")
 		g.P("  EffectiveFrom *time.Time")
 		g.P("  EffectiveTo   *time.Time")
@@ -487,11 +493,15 @@ func generateTypedMessageRepo(g *protogen.GeneratedFile, msg *protogen.Message, 
 	g.P("  return raw.asVersion()")
 	g.P("}")
 	g.P()
-	g.P("// AsOf reads the version of ", article(model), " ", model, " that was in effect on a date.")
-	g.P("// Only applied versions have a period, so a draft or a rejected proposal is")
-	g.P("// never the answer. The periods abut and do not overlap, so a date before the")
-	g.P("// first version took effect reports pgx.ErrNoRows and any later one returns")
-	g.P("// exactly one version.")
+	g.P("// AsOf reads the version of ", article(model), " ", model, " that was in effect at an")
+	g.P("// instant. Only applied versions have a period, so a draft or a rejected")
+	g.P("// proposal is never the answer. The periods abut and do not overlap, so a time")
+	g.P("// before the first version took effect reports pgx.ErrNoRows and any later one")
+	g.P("// returns exactly one version.")
+	g.P("//")
+	g.P("// on is compared as given, to the microsecond a timestamptz keeps. Asking by day")
+	g.P("// means passing that day's start in the zone the day is reckoned in: there is")
+	g.P("// no date overload, because sdm would have to pick the zone to offer one.")
 	g.P("func (r *", model, "Repo) AsOf(ctx context.Context, ", keyParam, " ", keyType, ", on time.Time) (*", model, "Version, error) {")
 	g.P("  var raw ", lower, "VersionRow")
 	g.P("  if err := r.db.QueryRow(ctx, ", q.AsOf.GoConst(), ", ", typedKeyArgExpr(pk, keyParam), ", on).Scan(raw.dests()...); err != nil {")

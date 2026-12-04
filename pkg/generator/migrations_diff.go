@@ -621,7 +621,7 @@ func alterColumn(table string, from, to ColumnDef) (stmts []string, ok bool) {
 	col := to.Name
 	if !strings.EqualFold(ft, tt) {
 		nt := plainType(tt)
-		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s::%s;", table, col, nt, col, nt))
+		stmts = append(stmts, fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s USING %s;", table, col, nt, castExpr(ft, tt, col)))
 	}
 	if fd != td {
 		if td == "" {
@@ -638,6 +638,39 @@ func alterColumn(table string, from, to ColumnDef) (stmts []string, ok bool) {
 		}
 	}
 	return stmts, len(stmts) > 0
+}
+
+// castExpr is the USING expression that turns a value of type from into one of
+// type to. A plain col::to is right for almost everything, and wrong for one
+// pair: a date and a timestamptz differ by a time zone, and casting between
+// them reads the session's TimeZone, so the same migration run against two
+// deployments would write different instants. Those two go through UTC
+// explicitly — the zone a bitemporal period is recorded in — which makes the
+// statement mean the same thing wherever it runs, and makes the down migration
+// the exact inverse of the up as far as a day boundary allows. Going back to a
+// date is lossy whatever expression does it: the time of day is gone.
+func castExpr(from, to, col string) string {
+	f, t := normalizeTimeType(from), normalizeTimeType(to)
+	switch {
+	case f == "DATE" && t == "TIMESTAMPTZ":
+		return fmt.Sprintf("%s::timestamp AT TIME ZONE 'UTC'", col)
+	case f == "TIMESTAMPTZ" && t == "DATE":
+		return fmt.Sprintf("(%s AT TIME ZONE 'UTC')::date", col)
+	}
+	return fmt.Sprintf("%s::%s", col, plainType(to))
+}
+
+// normalizeTimeType folds the spellings Postgres accepts for the two types
+// castExpr cares about onto one name each, so a column written either way is
+// recognised.
+func normalizeTimeType(t string) string {
+	switch strings.ToUpper(strings.Join(strings.Fields(plainType(t)), " ")) {
+	case "DATE":
+		return "DATE"
+	case "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE":
+		return "TIMESTAMPTZ"
+	}
+	return ""
 }
 
 var slugCleanRe = regexp.MustCompile(`[^a-z0-9_]+`)

@@ -234,7 +234,7 @@ func TestFrozenDataRefused(t *testing.T) {
 		{"the remark of the version in effect", effective.InvoiceId, v1,
 			`UPDATE invoices_history SET remark = 'edited' WHERE invoice_id = $1 AND version = $2`},
 		{"when a version took effect", effective.InvoiceId, v1,
-			`UPDATE invoices_history SET effective_from = DATE '2020-01-01' WHERE invoice_id = $1 AND version = $2`},
+			`UPDATE invoices_history SET effective_from = TIMESTAMPTZ '2020-01-01 00:00:00Z' WHERE invoice_id = $1 AND version = $2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := pool.Exec(ctx, tc.sql, tc.id, tc.version)

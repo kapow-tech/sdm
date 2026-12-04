@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "last_number": 4,
+  "last_number": 5,
   "protos": [
     {
       "name": "registry",
@@ -41,7 +41,7 @@
         {
           "kind": "table",
           "name": "organisations_history",
-          "create": "CREATE TABLE IF NOT EXISTS organisations_history (\n  org_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  name TEXT NOT NULL,\n  country char(2) NOT NULL CHECK (country = upper(country)),\n  active BOOLEAN NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from DATE,\n  effective_to DATE,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (org_id, version)\n);",
+          "create": "CREATE TABLE IF NOT EXISTS organisations_history (\n  org_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  name TEXT NOT NULL,\n  country char(2) NOT NULL CHECK (country = upper(country)),\n  active BOOLEAN NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (org_id, version)\n);",
           "drop": "DROP TABLE IF EXISTS organisations_history;",
           "columns": [
             {
@@ -74,11 +74,11 @@
             },
             {
               "name": "effective_from",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "effective_to",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "source",
@@ -258,7 +258,7 @@
         {
           "kind": "table",
           "name": "invoices_history",
-          "create": "CREATE TABLE IF NOT EXISTS invoices_history (\n  invoice_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  seller_gst TEXT,\n  buyer_name TEXT,\n  org_id TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  currency char(3) NOT NULL CHECK (currency = upper(currency)),\n  line_count BIGINT NOT NULL CHECK (line_count >= 0),\n  note TEXT,\n  disputed BOOLEAN NOT NULL,\n  doc_hash BYTEA NOT NULL,\n  issued_at TIMESTAMPTZ NOT NULL,\n  settled_at TIMESTAMPTZ,\n  tags TEXT[] NOT NULL,\n  kind TEXT NOT NULL,\n  total JSONB,\n  lines JSONB NOT NULL,\n  metadata JSONB NOT NULL,\n  status TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from DATE,\n  effective_to DATE,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (invoice_id, version)\n);",
+          "create": "CREATE TABLE IF NOT EXISTS invoices_history (\n  invoice_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  seller_gst TEXT,\n  buyer_name TEXT,\n  org_id TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  currency char(3) NOT NULL CHECK (currency = upper(currency)),\n  line_count BIGINT NOT NULL CHECK (line_count >= 0),\n  note TEXT,\n  disputed BOOLEAN NOT NULL,\n  doc_hash BYTEA NOT NULL,\n  issued_at TIMESTAMPTZ NOT NULL,\n  settled_at TIMESTAMPTZ,\n  tags TEXT[] NOT NULL,\n  kind TEXT NOT NULL,\n  total JSONB,\n  lines JSONB NOT NULL,\n  metadata JSONB NOT NULL,\n  status TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (invoice_id, version)\n);",
           "drop": "DROP TABLE IF EXISTS invoices_history;",
           "columns": [
             {
@@ -347,11 +347,11 @@
             },
             {
               "name": "effective_from",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "effective_to",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "source",
@@ -504,7 +504,7 @@
         {
           "kind": "table",
           "name": "reminders_history",
-          "create": "CREATE TABLE IF NOT EXISTS reminders_history (\n  reminder_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  invoice_id TEXT NOT NULL,\n  body TEXT NOT NULL,\n  priority INTEGER,\n  due_at TIMESTAMPTZ NOT NULL,\n  payload JSONB,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from DATE,\n  effective_to DATE,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (reminder_id, version)\n);",
+          "create": "CREATE TABLE IF NOT EXISTS reminders_history (\n  reminder_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  invoice_id TEXT NOT NULL,\n  body TEXT NOT NULL,\n  priority INTEGER,\n  due_at TIMESTAMPTZ NOT NULL,\n  payload JSONB,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (reminder_id, version)\n);",
           "drop": "DROP TABLE IF EXISTS reminders_history;",
           "columns": [
             {
@@ -545,11 +545,11 @@
             },
             {
               "name": "effective_from",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "effective_to",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "source",
@@ -797,7 +797,7 @@
         {
           "kind": "table",
           "name": "mandates_history",
-          "create": "CREATE TABLE IF NOT EXISTS mandates_history (\n  mandate_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  ledger_id TEXT NOT NULL,\n  status_note TEXT NOT NULL,\n  holder TEXT,\n  state TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from DATE,\n  effective_to DATE,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (mandate_id, version)\n);",
+          "create": "CREATE TABLE IF NOT EXISTS mandates_history (\n  mandate_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  ledger_id TEXT NOT NULL,\n  status_note TEXT NOT NULL,\n  holder TEXT,\n  state TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (mandate_id, version)\n);",
           "drop": "DROP TABLE IF EXISTS mandates_history;",
           "columns": [
             {
@@ -834,11 +834,11 @@
             },
             {
               "name": "effective_from",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "effective_to",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "source",
@@ -978,7 +978,7 @@
         {
           "kind": "table",
           "name": "requests_history",
-          "create": "CREATE TABLE IF NOT EXISTS requests_history (\n  request_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  org_id TEXT NOT NULL,\n  instrument_ref TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  buyer_contact TEXT,\n  status TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from DATE,\n  effective_to DATE,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (request_id, version)\n);",
+          "create": "CREATE TABLE IF NOT EXISTS requests_history (\n  request_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  org_id TEXT NOT NULL,\n  instrument_ref TEXT NOT NULL,\n  amount numeric(78,0) NOT NULL,\n  buyer_contact TEXT,\n  status TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (request_id, version)\n);",
           "drop": "DROP TABLE IF EXISTS requests_history;",
           "columns": [
             {
@@ -1019,11 +1019,11 @@
             },
             {
               "name": "effective_from",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "effective_to",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "source",
@@ -1154,7 +1154,7 @@
         {
           "kind": "table",
           "name": "requestdocumentss_history",
-          "create": "CREATE TABLE IF NOT EXISTS requestdocumentss_history (\n  request_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  document_refs TEXT[] NOT NULL,\n  submitted_by TEXT NOT NULL,\n  state TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from DATE,\n  effective_to DATE,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (request_id, version)\n);",
+          "create": "CREATE TABLE IF NOT EXISTS requestdocumentss_history (\n  request_id TEXT NOT NULL,\n  version INTEGER NOT NULL,\n  base_version INTEGER,\n  document_refs TEXT[] NOT NULL,\n  submitted_by TEXT NOT NULL,\n  state TEXT NOT NULL,\n  version_status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (version_status IN ('DRAFT', 'EFFECTIVE', 'SUPERSEDED', 'REJECTED')),\n  effective_from TIMESTAMPTZ,\n  effective_to TIMESTAMPTZ,\n  source TEXT CHECK (source IN ('USER', 'CHAIN')),\n  tx_hashes BYTEA[] NOT NULL DEFAULT '{}',\n  proposed_by TEXT,\n  proposed_by_org TEXT,\n  proposed_at TIMESTAMPTZ,\n  actions JSONB NOT NULL DEFAULT '[]',\n  remark TEXT,\n  PRIMARY KEY (request_id, version)\n);",
           "drop": "DROP TABLE IF EXISTS requestdocumentss_history;",
           "columns": [
             {
@@ -1187,11 +1187,11 @@
             },
             {
               "name": "effective_from",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "effective_to",
-              "definition": "DATE"
+              "definition": "TIMESTAMPTZ"
             },
             {
               "name": "source",

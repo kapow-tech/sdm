@@ -680,7 +680,7 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 		w := &sqlWriter{}
 		w.P("UPDATE ", n.History)
 		w.P("   SET version_status = 'EFFECTIVE',")
-		w.P("       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)")
+		w.P("       effective_from = COALESCE($3::timestamptz, effective_from, now())")
 		w.P(" WHERE ", n.PKCol, " = $1")
 		w.P("   AND version = $2")
 		w.P("   AND version_status = 'DRAFT'")
@@ -689,14 +689,18 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Name: "Promote" + n.Model + "Version",
 			Kind: "one",
 			Doc: []string{
-				"Takes a draft into effect, and returns the date it takes effect from: the",
-				"date the step named, else the date the proposal asked for, else today. The",
-				"applier's own date wins so that replaying a chain writes the dates the",
-				"events carry rather than the day the replay happens to run on, which is",
-				"what lets two organisations that have seen the same events hold the same",
-				"periods.",
+				"Takes a draft into effect, and returns the instant it takes effect from:",
+				"the one the step named, else the one the proposal asked for, else now. It",
+				"is stored as given — nothing is rounded to a day — so two versions taking",
+				"effect on the same day hold two real periods.",
 				"",
-				"Returning the date is what the next statement needs: the version this one",
+				"The applier's own instant wins so that replaying a chain writes the times",
+				"the events carry rather than the moment the replay happens to run, which",
+				"is what lets two organisations that have seen the same events hold the",
+				"same periods. now() is the transaction's timestamp, so the promotion and",
+				"the supersede that closes the outgoing period read the identical instant.",
+				"",
+				"Returning it is what the next statement needs: the version this one",
 				"replaces is closed exactly where this one opens.",
 			},
 			SQL: w.String(),
@@ -716,9 +720,10 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Kind: "execrows",
 			Doc: []string{
 				"Retires the version that was in effect, closing its period where the new",
-				"one opens. The periods are half-open, so a date is covered by exactly one",
-				"version and AsOf has exactly one answer. Affects no rows for the first",
-				"version of an object, which replaces nothing.",
+				"one opens — the instant the statement above returned, not a second clock",
+				"reading. The periods are half-open, so an instant is covered by exactly",
+				"one version and AsOf has exactly one answer. Affects no rows for the",
+				"first version of an object, which replaces nothing.",
 			},
 			SQL: w.String(),
 		}
@@ -838,7 +843,12 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 	// ── AsOf ──────────────────────────────────────────────────────────────
 	// Periods are half-open — [effective_from, effective_to) — because a
 	// version taking effect sets the outgoing one's effective_to to where the
-	// incoming one starts. So a date is covered by exactly one version.
+	// incoming one starts. So an instant is covered by exactly one version.
+	//
+	// The bound is a timestamptz and is compared as given: there is no date
+	// overload, because interpreting a civil date would mean choosing a time
+	// zone, and which zone a date means is the application's business. A
+	// caller asking by day passes the start of that day in the zone it means.
 	{
 		w := &sqlWriter{}
 		w.P("SELECT ", typedColumnList(typedHistoryColumns(msg, n, "h", "")))
@@ -853,11 +863,11 @@ func buildTypedQueries(msg *protogen.Message, n typedNames) typedQueries {
 			Name: "Get" + n.Model + "AsOf",
 			Kind: "one",
 			Doc: []string{
-				"The version of one " + n.Model + " that was in effect on a given date.",
+				"The version of one " + n.Model + " that was in effect at a given instant.",
 				"Only a version that took effect has a period, so drafts and rejected",
-				"versions are not candidates. The periods abut and do not overlap, so a",
-				"date before the first version returns nothing and any later date returns",
-				"exactly one row.",
+				"versions are not candidates. The periods abut and do not overlap, so an",
+				"instant before the first version returns nothing and any later one",
+				"returns exactly one row.",
 			},
 			SQL: w.String(),
 		}

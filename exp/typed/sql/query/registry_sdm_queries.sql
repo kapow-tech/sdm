@@ -391,18 +391,22 @@ UPDATE organisations_history
    AND version_status = 'EFFECTIVE';
 
 -- name: PromoteOrganisationVersion :one
--- Takes a draft into effect, and returns the date it takes effect from: the
--- date the step named, else the date the proposal asked for, else today. The
--- applier's own date wins so that replaying a chain writes the dates the
--- events carry rather than the day the replay happens to run on, which is
--- what lets two organisations that have seen the same events hold the same
--- periods.
+-- Takes a draft into effect, and returns the instant it takes effect from:
+-- the one the step named, else the one the proposal asked for, else now. It
+-- is stored as given — nothing is rounded to a day — so two versions taking
+-- effect on the same day hold two real periods.
 --
--- Returning the date is what the next statement needs: the version this one
+-- The applier's own instant wins so that replaying a chain writes the times
+-- the events carry rather than the moment the replay happens to run, which
+-- is what lets two organisations that have seen the same events hold the
+-- same periods. now() is the transaction's timestamp, so the promotion and
+-- the supersede that closes the outgoing period read the identical instant.
+--
+-- Returning it is what the next statement needs: the version this one
 -- replaces is closed exactly where this one opens.
 UPDATE organisations_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE org_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -410,9 +414,10 @@ RETURNING effective_from;
 
 -- name: SupersedeOrganisationVersion :execrows
 -- Retires the version that was in effect, closing its period where the new
--- one opens. The periods are half-open, so a date is covered by exactly one
--- version and AsOf has exactly one answer. Affects no rows for the first
--- version of an object, which replaces nothing.
+-- one opens — the instant the statement above returned, not a second clock
+-- reading. The periods are half-open, so an instant is covered by exactly
+-- one version and AsOf has exactly one answer. Affects no rows for the
+-- first version of an object, which replaces nothing.
 UPDATE organisations_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE org_id = $1
@@ -489,11 +494,11 @@ SELECT h.org_id,
  ORDER BY h.version;
 
 -- name: GetOrganisationAsOf :one
--- The version of one Organisation that was in effect on a given date.
+-- The version of one Organisation that was in effect at a given instant.
 -- Only a version that took effect has a period, so drafts and rejected
--- versions are not candidates. The periods abut and do not overlap, so a
--- date before the first version returns nothing and any later date returns
--- exactly one row.
+-- versions are not candidates. The periods abut and do not overlap, so an
+-- instant before the first version returns nothing and any later one
+-- returns exactly one row.
 SELECT h.org_id,
        h.version,
        h.base_version,
@@ -1195,18 +1200,22 @@ UPDATE invoices_history
    AND version_status = 'EFFECTIVE';
 
 -- name: PromoteInvoiceVersion :one
--- Takes a draft into effect, and returns the date it takes effect from: the
--- date the step named, else the date the proposal asked for, else today. The
--- applier's own date wins so that replaying a chain writes the dates the
--- events carry rather than the day the replay happens to run on, which is
--- what lets two organisations that have seen the same events hold the same
--- periods.
+-- Takes a draft into effect, and returns the instant it takes effect from:
+-- the one the step named, else the one the proposal asked for, else now. It
+-- is stored as given — nothing is rounded to a day — so two versions taking
+-- effect on the same day hold two real periods.
 --
--- Returning the date is what the next statement needs: the version this one
+-- The applier's own instant wins so that replaying a chain writes the times
+-- the events carry rather than the moment the replay happens to run, which
+-- is what lets two organisations that have seen the same events hold the
+-- same periods. now() is the transaction's timestamp, so the promotion and
+-- the supersede that closes the outgoing period read the identical instant.
+--
+-- Returning it is what the next statement needs: the version this one
 -- replaces is closed exactly where this one opens.
 UPDATE invoices_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE invoice_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -1214,9 +1223,10 @@ RETURNING effective_from;
 
 -- name: SupersedeInvoiceVersion :execrows
 -- Retires the version that was in effect, closing its period where the new
--- one opens. The periods are half-open, so a date is covered by exactly one
--- version and AsOf has exactly one answer. Affects no rows for the first
--- version of an object, which replaces nothing.
+-- one opens — the instant the statement above returned, not a second clock
+-- reading. The periods are half-open, so an instant is covered by exactly
+-- one version and AsOf has exactly one answer. Affects no rows for the
+-- first version of an object, which replaces nothing.
 UPDATE invoices_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE invoice_id = $1
@@ -1321,11 +1331,11 @@ SELECT h.invoice_id,
  ORDER BY h.version;
 
 -- name: GetInvoiceAsOf :one
--- The version of one Invoice that was in effect on a given date.
+-- The version of one Invoice that was in effect at a given instant.
 -- Only a version that took effect has a period, so drafts and rejected
--- versions are not candidates. The periods abut and do not overlap, so a
--- date before the first version returns nothing and any later date returns
--- exactly one row.
+-- versions are not candidates. The periods abut and do not overlap, so an
+-- instant before the first version returns nothing and any later one
+-- returns exactly one row.
 SELECT h.invoice_id,
        h.version,
        h.base_version,
@@ -1944,18 +1954,22 @@ UPDATE reminders_history
    AND version_status = 'EFFECTIVE';
 
 -- name: PromoteReminderVersion :one
--- Takes a draft into effect, and returns the date it takes effect from: the
--- date the step named, else the date the proposal asked for, else today. The
--- applier's own date wins so that replaying a chain writes the dates the
--- events carry rather than the day the replay happens to run on, which is
--- what lets two organisations that have seen the same events hold the same
--- periods.
+-- Takes a draft into effect, and returns the instant it takes effect from:
+-- the one the step named, else the one the proposal asked for, else now. It
+-- is stored as given — nothing is rounded to a day — so two versions taking
+-- effect on the same day hold two real periods.
 --
--- Returning the date is what the next statement needs: the version this one
+-- The applier's own instant wins so that replaying a chain writes the times
+-- the events carry rather than the moment the replay happens to run, which
+-- is what lets two organisations that have seen the same events hold the
+-- same periods. now() is the transaction's timestamp, so the promotion and
+-- the supersede that closes the outgoing period read the identical instant.
+--
+-- Returning it is what the next statement needs: the version this one
 -- replaces is closed exactly where this one opens.
 UPDATE reminders_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE reminder_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -1963,9 +1977,10 @@ RETURNING effective_from;
 
 -- name: SupersedeReminderVersion :execrows
 -- Retires the version that was in effect, closing its period where the new
--- one opens. The periods are half-open, so a date is covered by exactly one
--- version and AsOf has exactly one answer. Affects no rows for the first
--- version of an object, which replaces nothing.
+-- one opens — the instant the statement above returned, not a second clock
+-- reading. The periods are half-open, so an instant is covered by exactly
+-- one version and AsOf has exactly one answer. Affects no rows for the
+-- first version of an object, which replaces nothing.
 UPDATE reminders_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE reminder_id = $1
@@ -2046,11 +2061,11 @@ SELECT h.reminder_id,
  ORDER BY h.version;
 
 -- name: GetReminderAsOf :one
--- The version of one Reminder that was in effect on a given date.
+-- The version of one Reminder that was in effect at a given instant.
 -- Only a version that took effect has a period, so drafts and rejected
--- versions are not candidates. The periods abut and do not overlap, so a
--- date before the first version returns nothing and any later date returns
--- exactly one row.
+-- versions are not candidates. The periods abut and do not overlap, so an
+-- instant before the first version returns nothing and any later one
+-- returns exactly one row.
 SELECT h.reminder_id,
        h.version,
        h.base_version,
@@ -2810,18 +2825,22 @@ UPDATE mandates_history
    AND version_status = 'EFFECTIVE';
 
 -- name: PromoteMandateVersion :one
--- Takes a draft into effect, and returns the date it takes effect from: the
--- date the step named, else the date the proposal asked for, else today. The
--- applier's own date wins so that replaying a chain writes the dates the
--- events carry rather than the day the replay happens to run on, which is
--- what lets two organisations that have seen the same events hold the same
--- periods.
+-- Takes a draft into effect, and returns the instant it takes effect from:
+-- the one the step named, else the one the proposal asked for, else now. It
+-- is stored as given — nothing is rounded to a day — so two versions taking
+-- effect on the same day hold two real periods.
 --
--- Returning the date is what the next statement needs: the version this one
+-- The applier's own instant wins so that replaying a chain writes the times
+-- the events carry rather than the moment the replay happens to run, which
+-- is what lets two organisations that have seen the same events hold the
+-- same periods. now() is the transaction's timestamp, so the promotion and
+-- the supersede that closes the outgoing period read the identical instant.
+--
+-- Returning it is what the next statement needs: the version this one
 -- replaces is closed exactly where this one opens.
 UPDATE mandates_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE mandate_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -2829,9 +2848,10 @@ RETURNING effective_from;
 
 -- name: SupersedeMandateVersion :execrows
 -- Retires the version that was in effect, closing its period where the new
--- one opens. The periods are half-open, so a date is covered by exactly one
--- version and AsOf has exactly one answer. Affects no rows for the first
--- version of an object, which replaces nothing.
+-- one opens — the instant the statement above returned, not a second clock
+-- reading. The periods are half-open, so an instant is covered by exactly
+-- one version and AsOf has exactly one answer. Affects no rows for the
+-- first version of an object, which replaces nothing.
 UPDATE mandates_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE mandate_id = $1
@@ -2910,11 +2930,11 @@ SELECT h.mandate_id,
  ORDER BY h.version;
 
 -- name: GetMandateAsOf :one
--- The version of one Mandate that was in effect on a given date.
+-- The version of one Mandate that was in effect at a given instant.
 -- Only a version that took effect has a period, so drafts and rejected
--- versions are not candidates. The periods abut and do not overlap, so a
--- date before the first version returns nothing and any later date returns
--- exactly one row.
+-- versions are not candidates. The periods abut and do not overlap, so an
+-- instant before the first version returns nothing and any later one
+-- returns exactly one row.
 SELECT h.mandate_id,
        h.version,
        h.base_version,
@@ -3500,18 +3520,22 @@ UPDATE requests_history
    AND version_status = 'EFFECTIVE';
 
 -- name: PromoteRequestVersion :one
--- Takes a draft into effect, and returns the date it takes effect from: the
--- date the step named, else the date the proposal asked for, else today. The
--- applier's own date wins so that replaying a chain writes the dates the
--- events carry rather than the day the replay happens to run on, which is
--- what lets two organisations that have seen the same events hold the same
--- periods.
+-- Takes a draft into effect, and returns the instant it takes effect from:
+-- the one the step named, else the one the proposal asked for, else now. It
+-- is stored as given — nothing is rounded to a day — so two versions taking
+-- effect on the same day hold two real periods.
 --
--- Returning the date is what the next statement needs: the version this one
+-- The applier's own instant wins so that replaying a chain writes the times
+-- the events carry rather than the moment the replay happens to run, which
+-- is what lets two organisations that have seen the same events hold the
+-- same periods. now() is the transaction's timestamp, so the promotion and
+-- the supersede that closes the outgoing period read the identical instant.
+--
+-- Returning it is what the next statement needs: the version this one
 -- replaces is closed exactly where this one opens.
 UPDATE requests_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE request_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -3519,9 +3543,10 @@ RETURNING effective_from;
 
 -- name: SupersedeRequestVersion :execrows
 -- Retires the version that was in effect, closing its period where the new
--- one opens. The periods are half-open, so a date is covered by exactly one
--- version and AsOf has exactly one answer. Affects no rows for the first
--- version of an object, which replaces nothing.
+-- one opens — the instant the statement above returned, not a second clock
+-- reading. The periods are half-open, so an instant is covered by exactly
+-- one version and AsOf has exactly one answer. Affects no rows for the
+-- first version of an object, which replaces nothing.
 UPDATE requests_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE request_id = $1
@@ -3602,11 +3627,11 @@ SELECT h.request_id,
  ORDER BY h.version;
 
 -- name: GetRequestAsOf :one
--- The version of one Request that was in effect on a given date.
+-- The version of one Request that was in effect at a given instant.
 -- Only a version that took effect has a period, so drafts and rejected
--- versions are not candidates. The periods abut and do not overlap, so a
--- date before the first version returns nothing and any later date returns
--- exactly one row.
+-- versions are not candidates. The periods abut and do not overlap, so an
+-- instant before the first version returns nothing and any later one
+-- returns exactly one row.
 SELECT h.request_id,
        h.version,
        h.base_version,
@@ -4159,18 +4184,22 @@ UPDATE requestdocumentss_history
    AND version_status = 'EFFECTIVE';
 
 -- name: PromoteRequestDocumentsVersion :one
--- Takes a draft into effect, and returns the date it takes effect from: the
--- date the step named, else the date the proposal asked for, else today. The
--- applier's own date wins so that replaying a chain writes the dates the
--- events carry rather than the day the replay happens to run on, which is
--- what lets two organisations that have seen the same events hold the same
--- periods.
+-- Takes a draft into effect, and returns the instant it takes effect from:
+-- the one the step named, else the one the proposal asked for, else now. It
+-- is stored as given — nothing is rounded to a day — so two versions taking
+-- effect on the same day hold two real periods.
 --
--- Returning the date is what the next statement needs: the version this one
+-- The applier's own instant wins so that replaying a chain writes the times
+-- the events carry rather than the moment the replay happens to run, which
+-- is what lets two organisations that have seen the same events hold the
+-- same periods. now() is the transaction's timestamp, so the promotion and
+-- the supersede that closes the outgoing period read the identical instant.
+--
+-- Returning it is what the next statement needs: the version this one
 -- replaces is closed exactly where this one opens.
 UPDATE requestdocumentss_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE request_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -4178,9 +4207,10 @@ RETURNING effective_from;
 
 -- name: SupersedeRequestDocumentsVersion :execrows
 -- Retires the version that was in effect, closing its period where the new
--- one opens. The periods are half-open, so a date is covered by exactly one
--- version and AsOf has exactly one answer. Affects no rows for the first
--- version of an object, which replaces nothing.
+-- one opens — the instant the statement above returned, not a second clock
+-- reading. The periods are half-open, so an instant is covered by exactly
+-- one version and AsOf has exactly one answer. Affects no rows for the
+-- first version of an object, which replaces nothing.
 UPDATE requestdocumentss_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE request_id = $1
@@ -4257,11 +4287,11 @@ SELECT h.request_id,
  ORDER BY h.version;
 
 -- name: GetRequestDocumentsAsOf :one
--- The version of one RequestDocuments that was in effect on a given date.
+-- The version of one RequestDocuments that was in effect at a given instant.
 -- Only a version that took effect has a period, so drafts and rejected
--- versions are not candidates. The periods abut and do not overlap, so a
--- date before the first version returns nothing and any later date returns
--- exactly one row.
+-- versions are not candidates. The periods abut and do not overlap, so an
+-- instant before the first version returns nothing and any later one
+-- returns exactly one row.
 SELECT h.request_id,
        h.version,
        h.base_version,

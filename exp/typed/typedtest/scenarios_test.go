@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -442,10 +441,4 @@ func countVersions(t *testing.T, ctx context.Context, repo *registry.InvoiceRepo
 		t.Fatal(err)
 	}
 	return len(vs)
-}
-
-// day is the date part of a time, which is what effective_from and
-// effective_to hold.
-func day(t time.Time) time.Time {
-	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }

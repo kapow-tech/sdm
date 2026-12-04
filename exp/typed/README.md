@@ -106,10 +106,13 @@ organisation's private values carried forward into a version another
 organisation proposed, and reaching the current row when it takes effect.
 Recovery into an empty database: a first event that is already the finishing
 one, a first event that rejects, and a step naming an unknown version with no
-values to write it from (`ErrNoSuchVersion`). Then the effective date: two
-versions taking effect on dates the steps named rather than the day the test
-runs, `AsOf` answering across the boundary, and a replay of the same events
-leaving both periods exactly where they were.
+values to write it from (`ErrNoSuchVersion`). Then the effective time: two
+versions taking effect at instants the steps named rather than the moment the
+test runs, asserted exactly — the columns are `timestamptz` and nothing rounds
+them — `AsOf` answering on either side of a boundary one microsecond wide, a
+third version taking effect later on the same day as the second so that both
+hold a real period, and a replay of the same events leaving every period
+exactly where it was.
 
 **`unversioned_test.go`** — the other half of the matrix. Ledger is
 `(sdm.versioned) = false` with a private tier, Device is unversioned and

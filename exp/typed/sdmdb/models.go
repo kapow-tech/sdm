@@ -61,8 +61,8 @@ type InvoicesHistory struct {
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -102,8 +102,8 @@ type MandatesHistory struct {
 	Holder        pgtype.Text        `json:"holder"`
 	State         string             `json:"state"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -129,8 +129,8 @@ type OrganisationsHistory struct {
 	Country       string             `json:"country"`
 	Active        bool               `json:"active"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -160,8 +160,8 @@ type RemindersHistory struct {
 	DueAt         pgtype.Timestamptz `json:"due_at"`
 	Payload       []byte             `json:"payload"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -197,8 +197,8 @@ type RequestdocumentssHistory struct {
 	SubmittedBy   string             `json:"submitted_by"`
 	State         string             `json:"state"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -218,8 +218,8 @@ type RequestsHistory struct {
 	BuyerContact  pgtype.Text        `json:"buyer_contact"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`

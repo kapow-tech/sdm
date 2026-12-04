@@ -171,11 +171,11 @@ type Querier interface {
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
 	GetInvoice(ctx context.Context, invoiceID string) (GetInvoiceRow, error)
-	// The version of one Invoice that was in effect on a given date.
+	// The version of one Invoice that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	GetInvoiceAsOf(ctx context.Context, arg GetInvoiceAsOfParams) (GetInvoiceAsOfRow, error)
 	// Which version of one Invoice is in effect, under a row lock. It is
 	// what a new draft is numbered after and what a finishing step checks a
@@ -213,11 +213,11 @@ type Querier interface {
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
 	GetMandate(ctx context.Context, mandateID string) (GetMandateRow, error)
-	// The version of one Mandate that was in effect on a given date.
+	// The version of one Mandate that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	GetMandateAsOf(ctx context.Context, arg GetMandateAsOfParams) (MandatesHistory, error)
 	// Which version of one Mandate is in effect, under a row lock. It is
 	// what a new draft is numbered after and what a finishing step checks a
@@ -251,11 +251,11 @@ type Querier interface {
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
 	GetOrganisation(ctx context.Context, orgID string) (GetOrganisationRow, error)
-	// The version of one Organisation that was in effect on a given date.
+	// The version of one Organisation that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	GetOrganisationAsOf(ctx context.Context, arg GetOrganisationAsOfParams) (GetOrganisationAsOfRow, error)
 	// Which version of one Organisation is in effect, under a row lock. It is
 	// what a new draft is numbered after and what a finishing step checks a
@@ -289,11 +289,11 @@ type Querier interface {
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
 	GetReminder(ctx context.Context, reminderID string) (GetReminderRow, error)
-	// The version of one Reminder that was in effect on a given date.
+	// The version of one Reminder that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams) (RemindersHistory, error)
 	// Which version of one Reminder is in effect, under a row lock. It is
 	// what a new draft is numbered after and what a finishing step checks a
@@ -327,11 +327,11 @@ type Querier interface {
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
 	GetRequest(ctx context.Context, requestID string) (GetRequestRow, error)
-	// The version of one Request that was in effect on a given date.
+	// The version of one Request that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	GetRequestAsOf(ctx context.Context, arg GetRequestAsOfParams) (GetRequestAsOfRow, error)
 	// Which version of one Request is in effect, under a row lock. It is
 	// what a new draft is numbered after and what a finishing step checks a
@@ -343,11 +343,11 @@ type Querier interface {
 	// which version they are, and the label EFFECTIVE, which is what a row of
 	// this table always is.
 	GetRequestDocuments(ctx context.Context, requestID string) (GetRequestDocumentsRow, error)
-	// The version of one RequestDocuments that was in effect on a given date.
+	// The version of one RequestDocuments that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	GetRequestDocumentsAsOf(ctx context.Context, arg GetRequestDocumentsAsOfParams) (RequestdocumentssHistory, error)
 	// Which version of one RequestDocuments is in effect, under a row lock. It is
 	// what a new draft is numbered after and what a finishing step checks a
@@ -771,66 +771,90 @@ type Querier interface {
 	// No row at all means this organisation has never seen the version: another
 	// organisation proposed it, and AdoptRequestDraft is what writes it.
 	ProbeRequestVersion(ctx context.Context, arg ProbeRequestVersionParams) (ProbeRequestVersionRow, error)
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
-	// replaces is closed exactly where this one opens.
-	PromoteInvoiceVersion(ctx context.Context, arg PromoteInvoiceVersionParams) (pgtype.Date, error)
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
-	PromoteMandateVersion(ctx context.Context, arg PromoteMandateVersionParams) (pgtype.Date, error)
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	PromoteInvoiceVersion(ctx context.Context, arg PromoteInvoiceVersionParams) (pgtype.Timestamptz, error)
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
-	// replaces is closed exactly where this one opens.
-	PromoteOrganisationVersion(ctx context.Context, arg PromoteOrganisationVersionParams) (pgtype.Date, error)
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
-	PromoteReminderVersion(ctx context.Context, arg PromoteReminderVersionParams) (pgtype.Date, error)
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	PromoteMandateVersion(ctx context.Context, arg PromoteMandateVersionParams) (pgtype.Timestamptz, error)
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
-	// replaces is closed exactly where this one opens.
-	PromoteRequestDocumentsVersion(ctx context.Context, arg PromoteRequestDocumentsVersionParams) (pgtype.Date, error)
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
-	PromoteRequestVersion(ctx context.Context, arg PromoteRequestVersionParams) (pgtype.Date, error)
+	PromoteOrganisationVersion(ctx context.Context, arg PromoteOrganisationVersionParams) (pgtype.Timestamptz, error)
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
+	//
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
+	// replaces is closed exactly where this one opens.
+	PromoteReminderVersion(ctx context.Context, arg PromoteReminderVersionParams) (pgtype.Timestamptz, error)
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
+	//
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
+	// replaces is closed exactly where this one opens.
+	PromoteRequestDocumentsVersion(ctx context.Context, arg PromoteRequestDocumentsVersionParams) (pgtype.Timestamptz, error)
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
+	//
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
+	// replaces is closed exactly where this one opens.
+	PromoteRequestVersion(ctx context.Context, arg PromoteRequestVersionParams) (pgtype.Timestamptz, error)
 	// Ends a draft's workflow without it taking effect. The current row is not
 	// touched: nothing about the object in effect changes, because this version
 	// never was in effect. The version is kept — a change that was proposed and
@@ -940,34 +964,40 @@ type Querier interface {
 	// a new version.
 	StepRequestEffective(ctx context.Context, arg StepRequestEffectiveParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	SupersedeInvoiceVersion(ctx context.Context, arg SupersedeInvoiceVersionParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	SupersedeMandateVersion(ctx context.Context, arg SupersedeMandateVersionParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	SupersedeOrganisationVersion(ctx context.Context, arg SupersedeOrganisationVersionParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	SupersedeReminderVersion(ctx context.Context, arg SupersedeReminderVersionParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	SupersedeRequestDocumentsVersion(ctx context.Context, arg SupersedeRequestDocumentsVersionParams) (int64, error)
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	SupersedeRequestVersion(ctx context.Context, arg SupersedeRequestVersionParams) (int64, error)
 	// Replaces the values of one Device, which has to exist: it affects
 	// no rows otherwise, and the repo reports that as sdm.ErrNoSuchObject rather

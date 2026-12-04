@@ -75,7 +75,7 @@ func TestApplyStepIsSafeTwice(t *testing.T) {
 		t.Errorf("%d actions after replaying the final step, want %d",
 			len(again.Actions), len(effective.Actions))
 	}
-	if !equalDate(again.EffectiveFrom, effective.EffectiveFrom) {
+	if !sameInstant(again.EffectiveFrom, effective.EffectiveFrom) {
 		t.Errorf("effective_from moved on the replay: %v, want %v",
 			again.EffectiveFrom, effective.EffectiveFrom)
 	}
@@ -247,16 +247,22 @@ func TestRecoveryIntoEmptyDatabase(t *testing.T) {
 }
 
 // TestEffectiveDateFromTheApplier is what lets two organisations that have
-// seen the same events hold the same periods: the date comes from the event,
-// not from the day the applier happens to run on.
+// seen the same events hold the same periods: the instant comes from the
+// event, not from the moment the applier happens to run.
+//
+// The instants carry a time of day, and the assertions are exact. That is the
+// point of the test as much as the provenance is: effective_from is a
+// timestamptz stored as given, so an implementation that rounded to a day
+// would fail here rather than quietly agreeing.
 func TestEffectiveDateFromTheApplier(t *testing.T) {
 	ctx := ctxActor(t, "alice", "acme")
 	repo := registry.NewInvoiceRepo(pool)
 	m := sampleInvoice(uniqueID("inv"), newOrg(t))
 
-	// A date that is not today, so "the day it ran" and "the date it carries"
-	// cannot be confused.
-	first := day(time.Now().UTC().AddDate(0, 0, -30))
+	// A time that is not now, so "the moment it ran" and "the time it carries"
+	// cannot be confused. Whole microseconds: that is a timestamptz's
+	// precision, and the comparisons below do not round.
+	first := time.Date(2026, 3, 14, 9, 15, 30, 123456000, time.UTC)
 	v1, err := repo.ProposeVersion(ctx, m.InvoiceId, m)
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +272,7 @@ func TestEffectiveDateFromTheApplier(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	second := day(time.Now().UTC().AddDate(0, 0, -10))
+	second := time.Date(2026, 4, 2, 16, 45, 0, 500000000, time.UTC)
 	next := proto.Clone(m).(*registry.Invoice)
 	next.LineCount = 8
 	v2, err := repo.ProposeVersion(ctx, m.InvoiceId, next)
@@ -286,36 +292,95 @@ func TestEffectiveDateFromTheApplier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !equalDate(one.EffectiveFrom, &first) {
+	if !sameInstant(one.EffectiveFrom, &first) {
 		t.Errorf("v%d took effect on %v, want %v", v1, one.EffectiveFrom, first)
 	}
-	if !equalDate(one.EffectiveTo, &second) {
+	if !sameInstant(one.EffectiveTo, &second) {
 		t.Errorf("v%d closes at %v, want %v", v1, one.EffectiveTo, second)
 	}
-	if !equalDate(two.EffectiveFrom, &second) {
+	if !sameInstant(two.EffectiveFrom, &second) {
 		t.Errorf("v%d took effect on %v, want %v", v2, two.EffectiveFrom, second)
 	}
 
-	// Which is what AsOf reads.
+	// Which is what AsOf reads. The period is half-open, so its own start
+	// belongs to it and its end does not — down to the microsecond.
 	for _, tc := range []struct {
 		on   time.Time
 		want int32
 	}{
 		{first, v1},
-		{second.AddDate(0, 0, -1), v1},
+		{second.Add(-time.Microsecond), v1},
 		{second, v2},
 		{time.Now().UTC(), v2},
 	} {
 		got, err := repo.AsOf(ctx, m.InvoiceId, tc.on)
 		if err != nil {
-			t.Fatalf("AsOf %s: %v", tc.on.Format(time.DateOnly), err)
+			t.Fatalf("AsOf %s: %v", tc.on.Format(time.RFC3339Nano), err)
 		}
 		if got.Version != tc.want {
-			t.Errorf("AsOf %s is version %d, want %d", tc.on.Format(time.DateOnly), got.Version, tc.want)
+			t.Errorf("AsOf %s is version %d, want %d",
+				tc.on.Format(time.RFC3339Nano), got.Version, tc.want)
 		}
 	}
-	if _, err := repo.AsOf(ctx, m.InvoiceId, first.AddDate(0, 0, -1)); err == nil {
-		t.Error("AsOf before the first version returned a row")
+	if _, err := repo.AsOf(ctx, m.InvoiceId, first.Add(-time.Microsecond)); err == nil {
+		t.Error("AsOf one microsecond before the first version returned a row")
+	}
+
+	// Two versions taking effect on the same day, which a DATE column could
+	// not hold: it closed the earlier one where the later one opened, both on
+	// the same day, leaving the earlier with an empty period that AsOf could
+	// never answer with. Now both periods are real and the boundary between
+	// them is a time of day.
+	third := second.Add(3 * time.Hour)
+	if sameDay := third.Year() == second.Year() && third.YearDay() == second.YearDay(); !sameDay {
+		t.Fatalf("the fixture is wrong: %s and %s are not the same day", second, third)
+	}
+	later := proto.Clone(m).(*registry.Invoice)
+	later.LineCount = 12
+	v3, err := repo.ProposeVersion(ctx, m.InvoiceId, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ApplyStep(ctx, m.InvoiceId, v3, registry.Invoice_BUYER_APPROVED, nil,
+		sdm.Action{TxHash: txHash("date3")}, sdm.WithEffectiveDate(third)); err != nil {
+		t.Fatal(err)
+	}
+	twoAgain, err := repo.GetVersion(ctx, m.InvoiceId, v2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	three, err := repo.GetVersion(ctx, m.InvoiceId, v3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameInstant(twoAgain.EffectiveFrom, &second) || !sameInstant(twoAgain.EffectiveTo, &third) {
+		t.Errorf("v%d holds [%v, %v), want [%v, %v)",
+			v2, twoAgain.EffectiveFrom, twoAgain.EffectiveTo, second, third)
+	}
+	if twoAgain.EffectiveFrom.Equal(*twoAgain.EffectiveTo) {
+		t.Errorf("v%d has an empty period at %v", v2, twoAgain.EffectiveFrom)
+	}
+	if !sameInstant(three.EffectiveFrom, &third) || three.EffectiveTo != nil {
+		t.Errorf("v%d holds [%v, %v), want [%v, nil)",
+			v3, three.EffectiveFrom, three.EffectiveTo, third)
+	}
+	for _, tc := range []struct {
+		on   time.Time
+		want int32
+	}{
+		{second, v2},
+		{third.Add(-time.Microsecond), v2},
+		{third, v3},
+	} {
+		got, err := repo.AsOf(ctx, m.InvoiceId, tc.on)
+		if err != nil {
+			t.Fatalf("AsOf %s: %v", tc.on.Format(time.RFC3339Nano), err)
+		}
+		if got.Version != tc.want {
+			t.Errorf("AsOf %s is version %d, want %d — both versions took effect on %s",
+				tc.on.Format(time.RFC3339Nano), got.Version, tc.want,
+				second.Format(time.DateOnly))
+		}
 	}
 
 	// The periods survive a replay of the same events: the dates are recorded,
@@ -328,8 +393,8 @@ func TestEffectiveDateFromTheApplier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !equalDate(replayed.EffectiveFrom, one.EffectiveFrom) ||
-		!equalDate(replayed.EffectiveTo, one.EffectiveTo) {
+	if !sameInstant(replayed.EffectiveFrom, one.EffectiveFrom) ||
+		!sameInstant(replayed.EffectiveTo, one.EffectiveTo) {
 		t.Errorf("the replay moved the period: [%v, %v), want [%v, %v)",
 			replayed.EffectiveFrom, replayed.EffectiveTo, one.EffectiveFrom, one.EffectiveTo)
 	}
@@ -338,13 +403,19 @@ func TestEffectiveDateFromTheApplier(t *testing.T) {
 	}
 }
 
-// equalDate compares two optional dates by their day.
-func equalDate(a, b *time.Time) bool {
+// sameInstant compares two optional instants exactly. It deliberately does not
+// round: rounding is what the DATE columns used to do, and a comparison that
+// rounded too would pass against an implementation that still truncated.
+//
+// A timestamptz keeps microseconds, so the values a test asserts on are built
+// with whole microseconds — a nanosecond would not survive the round trip, and
+// that is Postgres's precision rather than anything sdm chooses.
+func sameInstant(a, b *time.Time) bool {
 	switch {
 	case a == nil && b == nil:
 		return true
 	case a == nil || b == nil:
 		return false
 	}
-	return day(a.UTC()).Equal(day(b.UTC()))
+	return a.Equal(*b)
 }

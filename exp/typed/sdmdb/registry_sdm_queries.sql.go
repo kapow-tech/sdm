@@ -1591,8 +1591,8 @@ SELECT h.invoice_id,
 `
 
 type GetInvoiceAsOfParams struct {
-	InvoiceID     string      `json:"invoice_id"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
+	InvoiceID     string             `json:"invoice_id"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 }
 
 type GetInvoiceAsOfRow struct {
@@ -1617,8 +1617,8 @@ type GetInvoiceAsOfRow struct {
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -1628,11 +1628,11 @@ type GetInvoiceAsOfRow struct {
 	Remark        pgtype.Text        `json:"remark"`
 }
 
-// The version of one Invoice that was in effect on a given date.
+// The version of one Invoice that was in effect at a given instant.
 // Only a version that took effect has a period, so drafts and rejected
-// versions are not candidates. The periods abut and do not overlap, so a
-// date before the first version returns nothing and any later date returns
-// exactly one row.
+// versions are not candidates. The periods abut and do not overlap, so an
+// instant before the first version returns nothing and any later one
+// returns exactly one row.
 func (q *Queries) GetInvoiceAsOf(ctx context.Context, arg GetInvoiceAsOfParams) (GetInvoiceAsOfRow, error) {
 	row := q.db.QueryRow(ctx, getInvoiceAsOf, arg.InvoiceID, arg.EffectiveFrom)
 	var i GetInvoiceAsOfRow
@@ -1844,8 +1844,8 @@ type GetInvoiceVersionRow struct {
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -1999,8 +1999,8 @@ type GetInvoiceWithOpenRow struct {
 	OpenMetadata      []byte             `json:"open_metadata"`
 	OpenStatus        string             `json:"open_status"`
 	OpenVersionStatus string             `json:"open_version_status"`
-	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
-	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenEffectiveFrom pgtype.Timestamptz `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Timestamptz `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
 	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
@@ -2199,15 +2199,15 @@ SELECT h.mandate_id,
 `
 
 type GetMandateAsOfParams struct {
-	MandateID     string      `json:"mandate_id"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
+	MandateID     string             `json:"mandate_id"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 }
 
-// The version of one Mandate that was in effect on a given date.
+// The version of one Mandate that was in effect at a given instant.
 // Only a version that took effect has a period, so drafts and rejected
-// versions are not candidates. The periods abut and do not overlap, so a
-// date before the first version returns nothing and any later date returns
-// exactly one row.
+// versions are not candidates. The periods abut and do not overlap, so an
+// instant before the first version returns nothing and any later one
+// returns exactly one row.
 func (q *Queries) GetMandateAsOf(ctx context.Context, arg GetMandateAsOfParams) (MandatesHistory, error) {
 	row := q.db.QueryRow(ctx, getMandateAsOf, arg.MandateID, arg.EffectiveFrom)
 	var i MandatesHistory
@@ -2411,8 +2411,8 @@ type GetMandateWithOpenRow struct {
 	OpenHolder        pgtype.Text        `json:"open_holder"`
 	OpenState         string             `json:"open_state"`
 	OpenVersionStatus string             `json:"open_version_status"`
-	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
-	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenEffectiveFrom pgtype.Timestamptz `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Timestamptz `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
 	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
@@ -2544,8 +2544,8 @@ SELECT h.org_id,
 `
 
 type GetOrganisationAsOfParams struct {
-	OrgID         string      `json:"org_id"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
+	OrgID         string             `json:"org_id"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 }
 
 type GetOrganisationAsOfRow struct {
@@ -2556,8 +2556,8 @@ type GetOrganisationAsOfRow struct {
 	Country       string             `json:"country"`
 	Active        bool               `json:"active"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -2567,11 +2567,11 @@ type GetOrganisationAsOfRow struct {
 	Remark        pgtype.Text        `json:"remark"`
 }
 
-// The version of one Organisation that was in effect on a given date.
+// The version of one Organisation that was in effect at a given instant.
 // Only a version that took effect has a period, so drafts and rejected
-// versions are not candidates. The periods abut and do not overlap, so a
-// date before the first version returns nothing and any later date returns
-// exactly one row.
+// versions are not candidates. The periods abut and do not overlap, so an
+// instant before the first version returns nothing and any later one
+// returns exactly one row.
 func (q *Queries) GetOrganisationAsOf(ctx context.Context, arg GetOrganisationAsOfParams) (GetOrganisationAsOfRow, error) {
 	row := q.db.QueryRow(ctx, getOrganisationAsOf, arg.OrgID, arg.EffectiveFrom)
 	var i GetOrganisationAsOfRow
@@ -2699,8 +2699,8 @@ type GetOrganisationVersionRow struct {
 	Country       string             `json:"country"`
 	Active        bool               `json:"active"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -2784,8 +2784,8 @@ type GetOrganisationWithOpenRow struct {
 	OpenCountry       string             `json:"open_country"`
 	OpenActive        bool               `json:"open_active"`
 	OpenVersionStatus string             `json:"open_version_status"`
-	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
-	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenEffectiveFrom pgtype.Timestamptz `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Timestamptz `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
 	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
@@ -2910,15 +2910,15 @@ SELECT h.reminder_id,
 `
 
 type GetReminderAsOfParams struct {
-	ReminderID    string      `json:"reminder_id"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
+	ReminderID    string             `json:"reminder_id"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 }
 
-// The version of one Reminder that was in effect on a given date.
+// The version of one Reminder that was in effect at a given instant.
 // Only a version that took effect has a period, so drafts and rejected
-// versions are not candidates. The periods abut and do not overlap, so a
-// date before the first version returns nothing and any later date returns
-// exactly one row.
+// versions are not candidates. The periods abut and do not overlap, so an
+// instant before the first version returns nothing and any later one
+// returns exactly one row.
 func (q *Queries) GetReminderAsOf(ctx context.Context, arg GetReminderAsOfParams) (RemindersHistory, error) {
 	row := q.db.QueryRow(ctx, getReminderAsOf, arg.ReminderID, arg.EffectiveFrom)
 	var i RemindersHistory
@@ -3132,8 +3132,8 @@ type GetReminderWithOpenRow struct {
 	OpenDueAt         pgtype.Timestamptz `json:"open_due_at"`
 	OpenPayload       []byte             `json:"open_payload"`
 	OpenVersionStatus string             `json:"open_version_status"`
-	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
-	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenEffectiveFrom pgtype.Timestamptz `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Timestamptz `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
 	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
@@ -3262,8 +3262,8 @@ SELECT h.request_id,
 `
 
 type GetRequestAsOfParams struct {
-	RequestID     string      `json:"request_id"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
+	RequestID     string             `json:"request_id"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 }
 
 type GetRequestAsOfRow struct {
@@ -3276,8 +3276,8 @@ type GetRequestAsOfRow struct {
 	BuyerContact  pgtype.Text        `json:"buyer_contact"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -3287,11 +3287,11 @@ type GetRequestAsOfRow struct {
 	Remark        pgtype.Text        `json:"remark"`
 }
 
-// The version of one Request that was in effect on a given date.
+// The version of one Request that was in effect at a given instant.
 // Only a version that took effect has a period, so drafts and rejected
-// versions are not candidates. The periods abut and do not overlap, so a
-// date before the first version returns nothing and any later date returns
-// exactly one row.
+// versions are not candidates. The periods abut and do not overlap, so an
+// instant before the first version returns nothing and any later one
+// returns exactly one row.
 func (q *Queries) GetRequestAsOf(ctx context.Context, arg GetRequestAsOfParams) (GetRequestAsOfRow, error) {
 	row := q.db.QueryRow(ctx, getRequestAsOf, arg.RequestID, arg.EffectiveFrom)
 	var i GetRequestAsOfRow
@@ -3404,15 +3404,15 @@ SELECT h.request_id,
 `
 
 type GetRequestDocumentsAsOfParams struct {
-	RequestID     string      `json:"request_id"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
+	RequestID     string             `json:"request_id"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 }
 
-// The version of one RequestDocuments that was in effect on a given date.
+// The version of one RequestDocuments that was in effect at a given instant.
 // Only a version that took effect has a period, so drafts and rejected
-// versions are not candidates. The periods abut and do not overlap, so a
-// date before the first version returns nothing and any later date returns
-// exactly one row.
+// versions are not candidates. The periods abut and do not overlap, so an
+// instant before the first version returns nothing and any later one
+// returns exactly one row.
 func (q *Queries) GetRequestDocumentsAsOf(ctx context.Context, arg GetRequestDocumentsAsOfParams) (RequestdocumentssHistory, error) {
 	row := q.db.QueryRow(ctx, getRequestDocumentsAsOf, arg.RequestID, arg.EffectiveFrom)
 	var i RequestdocumentssHistory
@@ -3606,8 +3606,8 @@ type GetRequestDocumentsWithOpenRow struct {
 	OpenSubmittedBy   string             `json:"open_submitted_by"`
 	OpenState         string             `json:"open_state"`
 	OpenVersionStatus string             `json:"open_version_status"`
-	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
-	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenEffectiveFrom pgtype.Timestamptz `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Timestamptz `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
 	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
@@ -3751,8 +3751,8 @@ type GetRequestVersionRow struct {
 	BuyerContact  pgtype.Text        `json:"buyer_contact"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -3846,8 +3846,8 @@ type GetRequestWithOpenRow struct {
 	OpenBuyerContact  pgtype.Text        `json:"open_buyer_contact"`
 	OpenStatus        string             `json:"open_status"`
 	OpenVersionStatus string             `json:"open_version_status"`
-	OpenEffectiveFrom pgtype.Date        `json:"open_effective_from"`
-	OpenEffectiveTo   pgtype.Date        `json:"open_effective_to"`
+	OpenEffectiveFrom pgtype.Timestamptz `json:"open_effective_from"`
+	OpenEffectiveTo   pgtype.Timestamptz `json:"open_effective_to"`
 	OpenSource        pgtype.Text        `json:"open_source"`
 	OpenTxHashes      [][]byte           `json:"open_tx_hashes"`
 	OpenProposedBy    pgtype.Text        `json:"open_proposed_by"`
@@ -3962,7 +3962,7 @@ type InsertInvoiceDraftParams struct {
 	Lines         []byte             `json:"lines"`
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	Remark        pgtype.Text        `json:"remark"`
@@ -4053,17 +4053,17 @@ RETURNING version
 `
 
 type InsertMandateDraftParams struct {
-	MandateID     string      `json:"mandate_id"`
-	Version       int32       `json:"version"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	LedgerID      string      `json:"ledger_id"`
-	StatusNote    string      `json:"status_note"`
-	Holder        pgtype.Text `json:"holder"`
-	State         string      `json:"state"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	ProposedBy    pgtype.Text `json:"proposed_by"`
-	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
-	Remark        pgtype.Text `json:"remark"`
+	MandateID     string             `json:"mandate_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	LedgerID      string             `json:"ledger_id"`
+	StatusNote    string             `json:"status_note"`
+	Holder        pgtype.Text        `json:"holder"`
+	State         string             `json:"state"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	Remark        pgtype.Text        `json:"remark"`
 }
 
 // Writes a proposal of this organisation's own into the history table: the
@@ -4100,16 +4100,16 @@ RETURNING version
 `
 
 type InsertOrganisationDraftParams struct {
-	OrgID         string      `json:"org_id"`
-	Version       int32       `json:"version"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	Name          string      `json:"name"`
-	Column5       string      `json:"column_5"`
-	Active        bool        `json:"active"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	ProposedBy    pgtype.Text `json:"proposed_by"`
-	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
-	Remark        pgtype.Text `json:"remark"`
+	OrgID         string             `json:"org_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	Name          string             `json:"name"`
+	Column5       string             `json:"column_5"`
+	Active        bool               `json:"active"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	Remark        pgtype.Text        `json:"remark"`
 }
 
 // Writes a proposal of this organisation's own into the history table: the
@@ -4153,7 +4153,7 @@ type InsertReminderDraftParams struct {
 	Priority      pgtype.Int4        `json:"priority"`
 	DueAt         pgtype.Timestamptz `json:"due_at"`
 	Payload       []byte             `json:"payload"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
 	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
 	Remark        pgtype.Text        `json:"remark"`
@@ -4194,16 +4194,16 @@ RETURNING version
 `
 
 type InsertRequestDocumentsDraftParams struct {
-	RequestID     string      `json:"request_id"`
-	Version       int32       `json:"version"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	DocumentRefs  []string    `json:"document_refs"`
-	SubmittedBy   string      `json:"submitted_by"`
-	State         string      `json:"state"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	ProposedBy    pgtype.Text `json:"proposed_by"`
-	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
-	Remark        pgtype.Text `json:"remark"`
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	DocumentRefs  []string           `json:"document_refs"`
+	SubmittedBy   string             `json:"submitted_by"`
+	State         string             `json:"state"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	Remark        pgtype.Text        `json:"remark"`
 }
 
 // Writes a proposal of this organisation's own into the history table: the
@@ -4239,18 +4239,18 @@ RETURNING version
 `
 
 type InsertRequestDraftParams struct {
-	RequestID     string      `json:"request_id"`
-	Version       int32       `json:"version"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	OrgID         string      `json:"org_id"`
-	InstrumentRef string      `json:"instrument_ref"`
-	Column6       string      `json:"column_6"`
-	BuyerContact  pgtype.Text `json:"buyer_contact"`
-	Status        string      `json:"status"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	ProposedBy    pgtype.Text `json:"proposed_by"`
-	ProposedByOrg pgtype.Text `json:"proposed_by_org"`
-	Remark        pgtype.Text `json:"remark"`
+	RequestID     string             `json:"request_id"`
+	Version       int32              `json:"version"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	OrgID         string             `json:"org_id"`
+	InstrumentRef string             `json:"instrument_ref"`
+	Column6       string             `json:"column_6"`
+	BuyerContact  pgtype.Text        `json:"buyer_contact"`
+	Status        string             `json:"status"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	ProposedBy    pgtype.Text        `json:"proposed_by"`
+	ProposedByOrg pgtype.Text        `json:"proposed_by_org"`
+	Remark        pgtype.Text        `json:"remark"`
 }
 
 // Writes a proposal of this organisation's own into the history table: the
@@ -4384,8 +4384,8 @@ type ListInvoiceHistoryRow struct {
 	Metadata      []byte             `json:"metadata"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -5386,8 +5386,8 @@ type ListOrganisationHistoryRow struct {
 	Country       string             `json:"country"`
 	Active        bool               `json:"active"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -6539,8 +6539,8 @@ type ListRequestHistoryRow struct {
 	BuyerContact  pgtype.Text        `json:"buyer_contact"`
 	Status        string             `json:"status"`
 	VersionStatus string             `json:"version_status"`
-	EffectiveFrom pgtype.Date        `json:"effective_from"`
-	EffectiveTo   pgtype.Date        `json:"effective_to"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	EffectiveTo   pgtype.Timestamptz `json:"effective_to"`
 	Source        pgtype.Text        `json:"source"`
 	TxHashes      [][]byte           `json:"tx_hashes"`
 	ProposedBy    pgtype.Text        `json:"proposed_by"`
@@ -7064,10 +7064,10 @@ type ProbeInvoiceVersionParams struct {
 }
 
 type ProbeInvoiceVersionRow struct {
-	VersionStatus string      `json:"version_status"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Replay        bool        `json:"replay"`
+	VersionStatus string             `json:"version_status"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	Replay        bool               `json:"replay"`
 }
 
 // What this organisation holds for one version of an Invoice,
@@ -7112,10 +7112,10 @@ type ProbeMandateVersionParams struct {
 }
 
 type ProbeMandateVersionRow struct {
-	VersionStatus string      `json:"version_status"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Replay        bool        `json:"replay"`
+	VersionStatus string             `json:"version_status"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	Replay        bool               `json:"replay"`
 }
 
 // What this organisation holds for one version of a Mandate,
@@ -7160,10 +7160,10 @@ type ProbeOrganisationVersionParams struct {
 }
 
 type ProbeOrganisationVersionRow struct {
-	VersionStatus string      `json:"version_status"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Replay        bool        `json:"replay"`
+	VersionStatus string             `json:"version_status"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	Replay        bool               `json:"replay"`
 }
 
 // What this organisation holds for one version of an Organisation,
@@ -7208,10 +7208,10 @@ type ProbeReminderVersionParams struct {
 }
 
 type ProbeReminderVersionRow struct {
-	VersionStatus string      `json:"version_status"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Replay        bool        `json:"replay"`
+	VersionStatus string             `json:"version_status"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	Replay        bool               `json:"replay"`
 }
 
 // What this organisation holds for one version of a Reminder,
@@ -7256,10 +7256,10 @@ type ProbeRequestDocumentsVersionParams struct {
 }
 
 type ProbeRequestDocumentsVersionRow struct {
-	VersionStatus string      `json:"version_status"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Replay        bool        `json:"replay"`
+	VersionStatus string             `json:"version_status"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	Replay        bool               `json:"replay"`
 }
 
 // What this organisation holds for one version of a RequestDocuments,
@@ -7304,10 +7304,10 @@ type ProbeRequestVersionParams struct {
 }
 
 type ProbeRequestVersionRow struct {
-	VersionStatus string      `json:"version_status"`
-	BaseVersion   pgtype.Int4 `json:"base_version"`
-	EffectiveFrom pgtype.Date `json:"effective_from"`
-	Replay        bool        `json:"replay"`
+	VersionStatus string             `json:"version_status"`
+	BaseVersion   pgtype.Int4        `json:"base_version"`
+	EffectiveFrom pgtype.Timestamptz `json:"effective_from"`
+	Replay        bool               `json:"replay"`
 }
 
 // What this organisation holds for one version of a Request,
@@ -7337,7 +7337,7 @@ func (q *Queries) ProbeRequestVersion(ctx context.Context, arg ProbeRequestVersi
 const promoteInvoiceVersion = `-- name: PromoteInvoiceVersion :one
 UPDATE invoices_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE invoice_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -7345,23 +7345,27 @@ RETURNING effective_from
 `
 
 type PromoteInvoiceVersionParams struct {
-	InvoiceID string      `json:"invoice_id"`
-	Version   int32       `json:"version"`
-	Column3   pgtype.Date `json:"column_3"`
+	InvoiceID string             `json:"invoice_id"`
+	Version   int32              `json:"version"`
+	Column3   pgtype.Timestamptz `json:"column_3"`
 }
 
-// Takes a draft into effect, and returns the date it takes effect from: the
-// date the step named, else the date the proposal asked for, else today. The
-// applier's own date wins so that replaying a chain writes the dates the
-// events carry rather than the day the replay happens to run on, which is
-// what lets two organisations that have seen the same events hold the same
-// periods.
+// Takes a draft into effect, and returns the instant it takes effect from:
+// the one the step named, else the one the proposal asked for, else now. It
+// is stored as given — nothing is rounded to a day — so two versions taking
+// effect on the same day hold two real periods.
 //
-// Returning the date is what the next statement needs: the version this one
+// The applier's own instant wins so that replaying a chain writes the times
+// the events carry rather than the moment the replay happens to run, which
+// is what lets two organisations that have seen the same events hold the
+// same periods. now() is the transaction's timestamp, so the promotion and
+// the supersede that closes the outgoing period read the identical instant.
+//
+// Returning it is what the next statement needs: the version this one
 // replaces is closed exactly where this one opens.
-func (q *Queries) PromoteInvoiceVersion(ctx context.Context, arg PromoteInvoiceVersionParams) (pgtype.Date, error) {
+func (q *Queries) PromoteInvoiceVersion(ctx context.Context, arg PromoteInvoiceVersionParams) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, promoteInvoiceVersion, arg.InvoiceID, arg.Version, arg.Column3)
-	var effective_from pgtype.Date
+	var effective_from pgtype.Timestamptz
 	err := row.Scan(&effective_from)
 	return effective_from, err
 }
@@ -7369,7 +7373,7 @@ func (q *Queries) PromoteInvoiceVersion(ctx context.Context, arg PromoteInvoiceV
 const promoteMandateVersion = `-- name: PromoteMandateVersion :one
 UPDATE mandates_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE mandate_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -7377,23 +7381,27 @@ RETURNING effective_from
 `
 
 type PromoteMandateVersionParams struct {
-	MandateID string      `json:"mandate_id"`
-	Version   int32       `json:"version"`
-	Column3   pgtype.Date `json:"column_3"`
+	MandateID string             `json:"mandate_id"`
+	Version   int32              `json:"version"`
+	Column3   pgtype.Timestamptz `json:"column_3"`
 }
 
-// Takes a draft into effect, and returns the date it takes effect from: the
-// date the step named, else the date the proposal asked for, else today. The
-// applier's own date wins so that replaying a chain writes the dates the
-// events carry rather than the day the replay happens to run on, which is
-// what lets two organisations that have seen the same events hold the same
-// periods.
+// Takes a draft into effect, and returns the instant it takes effect from:
+// the one the step named, else the one the proposal asked for, else now. It
+// is stored as given — nothing is rounded to a day — so two versions taking
+// effect on the same day hold two real periods.
 //
-// Returning the date is what the next statement needs: the version this one
+// The applier's own instant wins so that replaying a chain writes the times
+// the events carry rather than the moment the replay happens to run, which
+// is what lets two organisations that have seen the same events hold the
+// same periods. now() is the transaction's timestamp, so the promotion and
+// the supersede that closes the outgoing period read the identical instant.
+//
+// Returning it is what the next statement needs: the version this one
 // replaces is closed exactly where this one opens.
-func (q *Queries) PromoteMandateVersion(ctx context.Context, arg PromoteMandateVersionParams) (pgtype.Date, error) {
+func (q *Queries) PromoteMandateVersion(ctx context.Context, arg PromoteMandateVersionParams) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, promoteMandateVersion, arg.MandateID, arg.Version, arg.Column3)
-	var effective_from pgtype.Date
+	var effective_from pgtype.Timestamptz
 	err := row.Scan(&effective_from)
 	return effective_from, err
 }
@@ -7401,7 +7409,7 @@ func (q *Queries) PromoteMandateVersion(ctx context.Context, arg PromoteMandateV
 const promoteOrganisationVersion = `-- name: PromoteOrganisationVersion :one
 UPDATE organisations_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE org_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -7409,23 +7417,27 @@ RETURNING effective_from
 `
 
 type PromoteOrganisationVersionParams struct {
-	OrgID   string      `json:"org_id"`
-	Version int32       `json:"version"`
-	Column3 pgtype.Date `json:"column_3"`
+	OrgID   string             `json:"org_id"`
+	Version int32              `json:"version"`
+	Column3 pgtype.Timestamptz `json:"column_3"`
 }
 
-// Takes a draft into effect, and returns the date it takes effect from: the
-// date the step named, else the date the proposal asked for, else today. The
-// applier's own date wins so that replaying a chain writes the dates the
-// events carry rather than the day the replay happens to run on, which is
-// what lets two organisations that have seen the same events hold the same
-// periods.
+// Takes a draft into effect, and returns the instant it takes effect from:
+// the one the step named, else the one the proposal asked for, else now. It
+// is stored as given — nothing is rounded to a day — so two versions taking
+// effect on the same day hold two real periods.
 //
-// Returning the date is what the next statement needs: the version this one
+// The applier's own instant wins so that replaying a chain writes the times
+// the events carry rather than the moment the replay happens to run, which
+// is what lets two organisations that have seen the same events hold the
+// same periods. now() is the transaction's timestamp, so the promotion and
+// the supersede that closes the outgoing period read the identical instant.
+//
+// Returning it is what the next statement needs: the version this one
 // replaces is closed exactly where this one opens.
-func (q *Queries) PromoteOrganisationVersion(ctx context.Context, arg PromoteOrganisationVersionParams) (pgtype.Date, error) {
+func (q *Queries) PromoteOrganisationVersion(ctx context.Context, arg PromoteOrganisationVersionParams) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, promoteOrganisationVersion, arg.OrgID, arg.Version, arg.Column3)
-	var effective_from pgtype.Date
+	var effective_from pgtype.Timestamptz
 	err := row.Scan(&effective_from)
 	return effective_from, err
 }
@@ -7433,7 +7445,7 @@ func (q *Queries) PromoteOrganisationVersion(ctx context.Context, arg PromoteOrg
 const promoteReminderVersion = `-- name: PromoteReminderVersion :one
 UPDATE reminders_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE reminder_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -7441,23 +7453,27 @@ RETURNING effective_from
 `
 
 type PromoteReminderVersionParams struct {
-	ReminderID string      `json:"reminder_id"`
-	Version    int32       `json:"version"`
-	Column3    pgtype.Date `json:"column_3"`
+	ReminderID string             `json:"reminder_id"`
+	Version    int32              `json:"version"`
+	Column3    pgtype.Timestamptz `json:"column_3"`
 }
 
-// Takes a draft into effect, and returns the date it takes effect from: the
-// date the step named, else the date the proposal asked for, else today. The
-// applier's own date wins so that replaying a chain writes the dates the
-// events carry rather than the day the replay happens to run on, which is
-// what lets two organisations that have seen the same events hold the same
-// periods.
+// Takes a draft into effect, and returns the instant it takes effect from:
+// the one the step named, else the one the proposal asked for, else now. It
+// is stored as given — nothing is rounded to a day — so two versions taking
+// effect on the same day hold two real periods.
 //
-// Returning the date is what the next statement needs: the version this one
+// The applier's own instant wins so that replaying a chain writes the times
+// the events carry rather than the moment the replay happens to run, which
+// is what lets two organisations that have seen the same events hold the
+// same periods. now() is the transaction's timestamp, so the promotion and
+// the supersede that closes the outgoing period read the identical instant.
+//
+// Returning it is what the next statement needs: the version this one
 // replaces is closed exactly where this one opens.
-func (q *Queries) PromoteReminderVersion(ctx context.Context, arg PromoteReminderVersionParams) (pgtype.Date, error) {
+func (q *Queries) PromoteReminderVersion(ctx context.Context, arg PromoteReminderVersionParams) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, promoteReminderVersion, arg.ReminderID, arg.Version, arg.Column3)
-	var effective_from pgtype.Date
+	var effective_from pgtype.Timestamptz
 	err := row.Scan(&effective_from)
 	return effective_from, err
 }
@@ -7465,7 +7481,7 @@ func (q *Queries) PromoteReminderVersion(ctx context.Context, arg PromoteReminde
 const promoteRequestDocumentsVersion = `-- name: PromoteRequestDocumentsVersion :one
 UPDATE requestdocumentss_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE request_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -7473,23 +7489,27 @@ RETURNING effective_from
 `
 
 type PromoteRequestDocumentsVersionParams struct {
-	RequestID string      `json:"request_id"`
-	Version   int32       `json:"version"`
-	Column3   pgtype.Date `json:"column_3"`
+	RequestID string             `json:"request_id"`
+	Version   int32              `json:"version"`
+	Column3   pgtype.Timestamptz `json:"column_3"`
 }
 
-// Takes a draft into effect, and returns the date it takes effect from: the
-// date the step named, else the date the proposal asked for, else today. The
-// applier's own date wins so that replaying a chain writes the dates the
-// events carry rather than the day the replay happens to run on, which is
-// what lets two organisations that have seen the same events hold the same
-// periods.
+// Takes a draft into effect, and returns the instant it takes effect from:
+// the one the step named, else the one the proposal asked for, else now. It
+// is stored as given — nothing is rounded to a day — so two versions taking
+// effect on the same day hold two real periods.
 //
-// Returning the date is what the next statement needs: the version this one
+// The applier's own instant wins so that replaying a chain writes the times
+// the events carry rather than the moment the replay happens to run, which
+// is what lets two organisations that have seen the same events hold the
+// same periods. now() is the transaction's timestamp, so the promotion and
+// the supersede that closes the outgoing period read the identical instant.
+//
+// Returning it is what the next statement needs: the version this one
 // replaces is closed exactly where this one opens.
-func (q *Queries) PromoteRequestDocumentsVersion(ctx context.Context, arg PromoteRequestDocumentsVersionParams) (pgtype.Date, error) {
+func (q *Queries) PromoteRequestDocumentsVersion(ctx context.Context, arg PromoteRequestDocumentsVersionParams) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, promoteRequestDocumentsVersion, arg.RequestID, arg.Version, arg.Column3)
-	var effective_from pgtype.Date
+	var effective_from pgtype.Timestamptz
 	err := row.Scan(&effective_from)
 	return effective_from, err
 }
@@ -7497,7 +7517,7 @@ func (q *Queries) PromoteRequestDocumentsVersion(ctx context.Context, arg Promot
 const promoteRequestVersion = `-- name: PromoteRequestVersion :one
 UPDATE requests_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE request_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
@@ -7505,23 +7525,27 @@ RETURNING effective_from
 `
 
 type PromoteRequestVersionParams struct {
-	RequestID string      `json:"request_id"`
-	Version   int32       `json:"version"`
-	Column3   pgtype.Date `json:"column_3"`
+	RequestID string             `json:"request_id"`
+	Version   int32              `json:"version"`
+	Column3   pgtype.Timestamptz `json:"column_3"`
 }
 
-// Takes a draft into effect, and returns the date it takes effect from: the
-// date the step named, else the date the proposal asked for, else today. The
-// applier's own date wins so that replaying a chain writes the dates the
-// events carry rather than the day the replay happens to run on, which is
-// what lets two organisations that have seen the same events hold the same
-// periods.
+// Takes a draft into effect, and returns the instant it takes effect from:
+// the one the step named, else the one the proposal asked for, else now. It
+// is stored as given — nothing is rounded to a day — so two versions taking
+// effect on the same day hold two real periods.
 //
-// Returning the date is what the next statement needs: the version this one
+// The applier's own instant wins so that replaying a chain writes the times
+// the events carry rather than the moment the replay happens to run, which
+// is what lets two organisations that have seen the same events hold the
+// same periods. now() is the transaction's timestamp, so the promotion and
+// the supersede that closes the outgoing period read the identical instant.
+//
+// Returning it is what the next statement needs: the version this one
 // replaces is closed exactly where this one opens.
-func (q *Queries) PromoteRequestVersion(ctx context.Context, arg PromoteRequestVersionParams) (pgtype.Date, error) {
+func (q *Queries) PromoteRequestVersion(ctx context.Context, arg PromoteRequestVersionParams) (pgtype.Timestamptz, error) {
 	row := q.db.QueryRow(ctx, promoteRequestVersion, arg.RequestID, arg.Version, arg.Column3)
-	var effective_from pgtype.Date
+	var effective_from pgtype.Timestamptz
 	err := row.Scan(&effective_from)
 	return effective_from, err
 }
@@ -8390,15 +8414,16 @@ UPDATE invoices_history
 `
 
 type SupersedeInvoiceVersionParams struct {
-	InvoiceID   string      `json:"invoice_id"`
-	Version     int32       `json:"version"`
-	EffectiveTo pgtype.Date `json:"effective_to"`
+	InvoiceID   string             `json:"invoice_id"`
+	Version     int32              `json:"version"`
+	EffectiveTo pgtype.Timestamptz `json:"effective_to"`
 }
 
 // Retires the version that was in effect, closing its period where the new
-// one opens. The periods are half-open, so a date is covered by exactly one
-// version and AsOf has exactly one answer. Affects no rows for the first
-// version of an object, which replaces nothing.
+// one opens — the instant the statement above returned, not a second clock
+// reading. The periods are half-open, so an instant is covered by exactly
+// one version and AsOf has exactly one answer. Affects no rows for the
+// first version of an object, which replaces nothing.
 func (q *Queries) SupersedeInvoiceVersion(ctx context.Context, arg SupersedeInvoiceVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeInvoiceVersion, arg.InvoiceID, arg.Version, arg.EffectiveTo)
 	if err != nil {
@@ -8416,15 +8441,16 @@ UPDATE mandates_history
 `
 
 type SupersedeMandateVersionParams struct {
-	MandateID   string      `json:"mandate_id"`
-	Version     int32       `json:"version"`
-	EffectiveTo pgtype.Date `json:"effective_to"`
+	MandateID   string             `json:"mandate_id"`
+	Version     int32              `json:"version"`
+	EffectiveTo pgtype.Timestamptz `json:"effective_to"`
 }
 
 // Retires the version that was in effect, closing its period where the new
-// one opens. The periods are half-open, so a date is covered by exactly one
-// version and AsOf has exactly one answer. Affects no rows for the first
-// version of an object, which replaces nothing.
+// one opens — the instant the statement above returned, not a second clock
+// reading. The periods are half-open, so an instant is covered by exactly
+// one version and AsOf has exactly one answer. Affects no rows for the
+// first version of an object, which replaces nothing.
 func (q *Queries) SupersedeMandateVersion(ctx context.Context, arg SupersedeMandateVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeMandateVersion, arg.MandateID, arg.Version, arg.EffectiveTo)
 	if err != nil {
@@ -8442,15 +8468,16 @@ UPDATE organisations_history
 `
 
 type SupersedeOrganisationVersionParams struct {
-	OrgID       string      `json:"org_id"`
-	Version     int32       `json:"version"`
-	EffectiveTo pgtype.Date `json:"effective_to"`
+	OrgID       string             `json:"org_id"`
+	Version     int32              `json:"version"`
+	EffectiveTo pgtype.Timestamptz `json:"effective_to"`
 }
 
 // Retires the version that was in effect, closing its period where the new
-// one opens. The periods are half-open, so a date is covered by exactly one
-// version and AsOf has exactly one answer. Affects no rows for the first
-// version of an object, which replaces nothing.
+// one opens — the instant the statement above returned, not a second clock
+// reading. The periods are half-open, so an instant is covered by exactly
+// one version and AsOf has exactly one answer. Affects no rows for the
+// first version of an object, which replaces nothing.
 func (q *Queries) SupersedeOrganisationVersion(ctx context.Context, arg SupersedeOrganisationVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeOrganisationVersion, arg.OrgID, arg.Version, arg.EffectiveTo)
 	if err != nil {
@@ -8468,15 +8495,16 @@ UPDATE reminders_history
 `
 
 type SupersedeReminderVersionParams struct {
-	ReminderID  string      `json:"reminder_id"`
-	Version     int32       `json:"version"`
-	EffectiveTo pgtype.Date `json:"effective_to"`
+	ReminderID  string             `json:"reminder_id"`
+	Version     int32              `json:"version"`
+	EffectiveTo pgtype.Timestamptz `json:"effective_to"`
 }
 
 // Retires the version that was in effect, closing its period where the new
-// one opens. The periods are half-open, so a date is covered by exactly one
-// version and AsOf has exactly one answer. Affects no rows for the first
-// version of an object, which replaces nothing.
+// one opens — the instant the statement above returned, not a second clock
+// reading. The periods are half-open, so an instant is covered by exactly
+// one version and AsOf has exactly one answer. Affects no rows for the
+// first version of an object, which replaces nothing.
 func (q *Queries) SupersedeReminderVersion(ctx context.Context, arg SupersedeReminderVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeReminderVersion, arg.ReminderID, arg.Version, arg.EffectiveTo)
 	if err != nil {
@@ -8494,15 +8522,16 @@ UPDATE requestdocumentss_history
 `
 
 type SupersedeRequestDocumentsVersionParams struct {
-	RequestID   string      `json:"request_id"`
-	Version     int32       `json:"version"`
-	EffectiveTo pgtype.Date `json:"effective_to"`
+	RequestID   string             `json:"request_id"`
+	Version     int32              `json:"version"`
+	EffectiveTo pgtype.Timestamptz `json:"effective_to"`
 }
 
 // Retires the version that was in effect, closing its period where the new
-// one opens. The periods are half-open, so a date is covered by exactly one
-// version and AsOf has exactly one answer. Affects no rows for the first
-// version of an object, which replaces nothing.
+// one opens — the instant the statement above returned, not a second clock
+// reading. The periods are half-open, so an instant is covered by exactly
+// one version and AsOf has exactly one answer. Affects no rows for the
+// first version of an object, which replaces nothing.
 func (q *Queries) SupersedeRequestDocumentsVersion(ctx context.Context, arg SupersedeRequestDocumentsVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeRequestDocumentsVersion, arg.RequestID, arg.Version, arg.EffectiveTo)
 	if err != nil {
@@ -8520,15 +8549,16 @@ UPDATE requests_history
 `
 
 type SupersedeRequestVersionParams struct {
-	RequestID   string      `json:"request_id"`
-	Version     int32       `json:"version"`
-	EffectiveTo pgtype.Date `json:"effective_to"`
+	RequestID   string             `json:"request_id"`
+	Version     int32              `json:"version"`
+	EffectiveTo pgtype.Timestamptz `json:"effective_to"`
 }
 
 // Retires the version that was in effect, closing its period where the new
-// one opens. The periods are half-open, so a date is covered by exactly one
-// version and AsOf has exactly one answer. Affects no rows for the first
-// version of an object, which replaces nothing.
+// one opens — the instant the statement above returned, not a second clock
+// reading. The periods are half-open, so an instant is covered by exactly
+// one version and AsOf has exactly one answer. Affects no rows for the
+// first version of an object, which replaces nothing.
 func (q *Queries) SupersedeRequestVersion(ctx context.Context, arg SupersedeRequestVersionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, supersedeRequestVersion, arg.RequestID, arg.Version, arg.EffectiveTo)
 	if err != nil {

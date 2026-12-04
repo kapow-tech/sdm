@@ -126,21 +126,21 @@ type Page struct {
 // WriteOptions carries the parts of a write that are neither the values nor
 // the identity. Set them with the With* options.
 type WriteOptions struct {
-	// EffectiveFrom is the date a proposed version should take effect from,
+	// EffectiveFrom is the instant a proposed version should take effect from,
 	// for a change agreed now and due later. Left unset, the step that
-	// finishes the workflow makes the version effective from the day it runs.
-	// Nothing schedules a future date: the version becomes EFFECTIVE when the
-	// step says so, and effective_from is what AsOf reads.
+	// finishes the workflow makes the version effective from the moment it
+	// runs. Nothing schedules a future time: the version becomes EFFECTIVE
+	// when the step says so, and effective_from is what AsOf reads.
 	EffectiveFrom *time.Time
 	// Remark is the note that travels with the version itself. A note about a
 	// decision belongs on the Action instead.
 	Remark *string
-	// EffectiveDate is the date the step that finishes a workflow puts the
-	// version into effect from, overriding both the date the proposal asked
-	// for and the day the step runs on. Set it with WithEffectiveDate.
+	// EffectiveDate is the instant the step that finishes a workflow puts the
+	// version into effect from, overriding both the time the proposal asked
+	// for and the moment the step runs. Set it with WithEffectiveDate.
 	//
 	// It is what makes applying deterministic: an applier replaying the chain
-	// writes the date the event carries rather than the day it happens to
+	// writes the time the event carries rather than the moment it happens to
 	// catch up, so two organisations that have seen the same events hold the
 	// same periods.
 	EffectiveDate *time.Time
@@ -155,24 +155,29 @@ type WriteOptions struct {
 // WriteOption configures one write.
 type WriteOption func(*WriteOptions)
 
-// WithEffectiveFrom sets the date the proposed version takes effect from.
-func WithEffectiveFrom(d time.Time) WriteOption {
-	return func(o *WriteOptions) { o.EffectiveFrom = &d }
+// WithEffectiveFrom sets the instant the proposed version takes effect from.
+// It is stored as given: pass the start of a day to mean a whole day, in
+// whichever zone that day belongs to.
+func WithEffectiveFrom(t time.Time) WriteOption {
+	return func(o *WriteOptions) { o.EffectiveFrom = &t }
 }
 
-// WithEffectiveDate sets the date a finishing step puts the version into
-// effect from — the date part of d, read in UTC. The version becomes EFFECTIVE
-// from that date and the version it replaces is closed there, so the two
-// periods still abut and AsOf still has exactly one answer.
+// WithEffectiveDate sets the instant a finishing step puts the version into
+// effect from. It is stored exactly as given — nothing is rounded to a day —
+// and the version it replaces is closed at that same instant, so the two
+// periods abut and AsOf still has exactly one answer.
 //
-// Without it: the version's own effective_from, or the current date where the
-// proposal named none.
-func WithEffectiveDate(d time.Time) WriteOption {
-	return func(o *WriteOptions) {
-		d = d.UTC()
-		day := time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC)
-		o.EffectiveDate = &day
-	}
+// A timestamptz keeps microseconds, so a t carrying nanoseconds reads back
+// truncated to the microsecond. Nothing else about it is altered.
+//
+// To mean a whole day, pass that day's start in the zone the day is reckoned
+// in: time.Date(y, m, d, 0, 0, 0, 0, loc). sdm will not choose the zone for
+// you, because which zone a civil date means belongs to the application.
+//
+// Without it: the version's own effective_from, or now where the proposal
+// named none.
+func WithEffectiveDate(t time.Time) WriteOption {
+	return func(o *WriteOptions) { o.EffectiveDate = &t }
 }
 
 // WithRemark sets the remark stored with the version itself, or, for an

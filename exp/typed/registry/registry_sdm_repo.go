@@ -613,27 +613,32 @@ RETURNING version;`
    AND version = $2
    AND version_status = 'EFFECTIVE';`
 
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	promoteOrganisationVersionSQL = `UPDATE organisations_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE org_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
 RETURNING effective_from;`
 
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	supersedeOrganisationVersionSQL = `UPDATE organisations_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE org_id = $1
@@ -705,11 +710,11 @@ SELECT h.org_id, h.name, h.country, h.active, h.version
  WHERE h.org_id = $1
  ORDER BY h.version;`
 
-	// The version of one Organisation that was in effect on a given date.
+	// The version of one Organisation that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	getOrganisationAsOfSQL = `SELECT h.org_id,
        h.version,
        h.base_version,
@@ -907,7 +912,8 @@ type OrganisationVersion struct {
 	// nothing about where a transaction has got to.
 	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
-	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// effect, as [from, to) over instants, not days: EffectiveTo is nil while
+	// it still is in effect. Both are nil
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
@@ -1979,11 +1985,15 @@ func (r *OrganisationRepo) GetVersion(ctx context.Context, orgId string, version
 	return raw.asVersion()
 }
 
-// AsOf reads the version of an Organisation that was in effect on a date.
-// Only applied versions have a period, so a draft or a rejected proposal is
-// never the answer. The periods abut and do not overlap, so a date before the
-// first version took effect reports pgx.ErrNoRows and any later one returns
-// exactly one version.
+// AsOf reads the version of an Organisation that was in effect at an
+// instant. Only applied versions have a period, so a draft or a rejected
+// proposal is never the answer. The periods abut and do not overlap, so a time
+// before the first version took effect reports pgx.ErrNoRows and any later one
+// returns exactly one version.
+//
+// on is compared as given, to the microsecond a timestamptz keeps. Asking by day
+// means passing that day's start in the zone the day is reckoned in: there is
+// no date overload, because sdm would have to pick the zone to offer one.
 func (r *OrganisationRepo) AsOf(ctx context.Context, orgId string, on time.Time) (*OrganisationVersion, error) {
 	var raw organisationVersionRow
 	if err := r.db.QueryRow(ctx, getOrganisationAsOfSQL, orgId, on).Scan(raw.dests()...); err != nil {
@@ -2843,27 +2853,32 @@ RETURNING version;`
    AND version = $2
    AND version_status = 'EFFECTIVE';`
 
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	promoteInvoiceVersionSQL = `UPDATE invoices_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE invoice_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
 RETURNING effective_from;`
 
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	supersedeInvoiceVersionSQL = `UPDATE invoices_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE invoice_id = $1
@@ -2963,11 +2978,11 @@ SELECT h.invoice_id, h.seller_gst, h.buyer_name, h.org_id, h.amount, h.currency,
  WHERE h.invoice_id = $1
  ORDER BY h.version;`
 
-	// The version of one Invoice that was in effect on a given date.
+	// The version of one Invoice that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	getInvoiceAsOfSQL = `SELECT h.invoice_id,
        h.version,
        h.base_version,
@@ -3222,7 +3237,8 @@ type InvoiceVersion struct {
 	// nothing about where a transaction has got to.
 	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
-	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// effect, as [from, to) over instants, not days: EffectiveTo is nil while
+	// it still is in effect. Both are nil
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
@@ -4743,11 +4759,15 @@ func (r *InvoiceRepo) GetVersion(ctx context.Context, invoiceId string, version 
 	return raw.asVersion()
 }
 
-// AsOf reads the version of an Invoice that was in effect on a date.
-// Only applied versions have a period, so a draft or a rejected proposal is
-// never the answer. The periods abut and do not overlap, so a date before the
-// first version took effect reports pgx.ErrNoRows and any later one returns
-// exactly one version.
+// AsOf reads the version of an Invoice that was in effect at an
+// instant. Only applied versions have a period, so a draft or a rejected
+// proposal is never the answer. The periods abut and do not overlap, so a time
+// before the first version took effect reports pgx.ErrNoRows and any later one
+// returns exactly one version.
+//
+// on is compared as given, to the microsecond a timestamptz keeps. Asking by day
+// means passing that day's start in the zone the day is reckoned in: there is
+// no date overload, because sdm would have to pick the zone to offer one.
 func (r *InvoiceRepo) AsOf(ctx context.Context, invoiceId string, on time.Time) (*InvoiceVersion, error) {
 	var raw invoiceVersionRow
 	if err := r.db.QueryRow(ctx, getInvoiceAsOfSQL, invoiceId, on).Scan(raw.dests()...); err != nil {
@@ -5385,27 +5405,32 @@ RETURNING version;`
    AND version = $2
    AND version_status = 'EFFECTIVE';`
 
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	promoteReminderVersionSQL = `UPDATE reminders_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE reminder_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
 RETURNING effective_from;`
 
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	supersedeReminderVersionSQL = `UPDATE reminders_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE reminder_id = $1
@@ -5481,11 +5506,11 @@ SELECT h.reminder_id, h.invoice_id, h.body, h.priority, h.due_at, h.payload, h.v
  WHERE h.reminder_id = $1
  ORDER BY h.version;`
 
-	// The version of one Reminder that was in effect on a given date.
+	// The version of one Reminder that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	getReminderAsOfSQL = `SELECT h.reminder_id,
        h.version,
        h.base_version,
@@ -5691,7 +5716,8 @@ type ReminderVersion struct {
 	// nothing about where a transaction has got to.
 	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
-	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// effect, as [from, to) over instants, not days: EffectiveTo is nil while
+	// it still is in effect. Both are nil
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
@@ -6813,11 +6839,15 @@ func (r *ReminderRepo) GetVersion(ctx context.Context, reminderId string, versio
 	return raw.asVersion()
 }
 
-// AsOf reads the version of a Reminder that was in effect on a date.
-// Only applied versions have a period, so a draft or a rejected proposal is
-// never the answer. The periods abut and do not overlap, so a date before the
-// first version took effect reports pgx.ErrNoRows and any later one returns
-// exactly one version.
+// AsOf reads the version of a Reminder that was in effect at an
+// instant. Only applied versions have a period, so a draft or a rejected
+// proposal is never the answer. The periods abut and do not overlap, so a time
+// before the first version took effect reports pgx.ErrNoRows and any later one
+// returns exactly one version.
+//
+// on is compared as given, to the microsecond a timestamptz keeps. Asking by day
+// means passing that day's start in the zone the day is reckoned in: there is
+// no date overload, because sdm would have to pick the zone to offer one.
 func (r *ReminderRepo) AsOf(ctx context.Context, reminderId string, on time.Time) (*ReminderVersion, error) {
 	var raw reminderVersionRow
 	if err := r.db.QueryRow(ctx, getReminderAsOfSQL, reminderId, on).Scan(raw.dests()...); err != nil {
@@ -8328,27 +8358,32 @@ RETURNING version;`
    AND version = $2
    AND version_status = 'EFFECTIVE';`
 
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	promoteMandateVersionSQL = `UPDATE mandates_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE mandate_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
 RETURNING effective_from;`
 
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	supersedeMandateVersionSQL = `UPDATE mandates_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE mandate_id = $1
@@ -8422,11 +8457,11 @@ SELECT h.mandate_id, h.ledger_id, h.status_note, h.holder, h.state, h.version
  WHERE h.mandate_id = $1
  ORDER BY h.version;`
 
-	// The version of one Mandate that was in effect on a given date.
+	// The version of one Mandate that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	getMandateAsOfSQL = `SELECT h.mandate_id,
        h.version,
        h.base_version,
@@ -8629,7 +8664,8 @@ type MandateVersion struct {
 	// nothing about where a transaction has got to.
 	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
-	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// effect, as [from, to) over instants, not days: EffectiveTo is nil while
+	// it still is in effect. Both are nil
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
@@ -9786,11 +9822,15 @@ func (r *MandateRepo) GetVersion(ctx context.Context, mandateId string, version 
 	return raw.asVersion()
 }
 
-// AsOf reads the version of a Mandate that was in effect on a date.
-// Only applied versions have a period, so a draft or a rejected proposal is
-// never the answer. The periods abut and do not overlap, so a date before the
-// first version took effect reports pgx.ErrNoRows and any later one returns
-// exactly one version.
+// AsOf reads the version of a Mandate that was in effect at an
+// instant. Only applied versions have a period, so a draft or a rejected
+// proposal is never the answer. The periods abut and do not overlap, so a time
+// before the first version took effect reports pgx.ErrNoRows and any later one
+// returns exactly one version.
+//
+// on is compared as given, to the microsecond a timestamptz keeps. Asking by day
+// means passing that day's start in the zone the day is reckoned in: there is
+// no date overload, because sdm would have to pick the zone to offer one.
 func (r *MandateRepo) AsOf(ctx context.Context, mandateId string, on time.Time) (*MandateVersion, error) {
 	var raw mandateVersionRow
 	if err := r.db.QueryRow(ctx, getMandateAsOfSQL, mandateId, on).Scan(raw.dests()...); err != nil {
@@ -10446,27 +10486,32 @@ RETURNING version;`
    AND version = $2
    AND version_status = 'EFFECTIVE';`
 
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	promoteRequestVersionSQL = `UPDATE requests_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE request_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
 RETURNING effective_from;`
 
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	supersedeRequestVersionSQL = `UPDATE requests_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE request_id = $1
@@ -10542,11 +10587,11 @@ SELECT h.request_id, h.org_id, h.instrument_ref, h.amount, h.buyer_contact, h.st
  WHERE h.request_id = $1
  ORDER BY h.version;`
 
-	// The version of one Request that was in effect on a given date.
+	// The version of one Request that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	getRequestAsOfSQL = `SELECT h.request_id,
        h.version,
        h.base_version,
@@ -10753,7 +10798,8 @@ type RequestVersion struct {
 	// nothing about where a transaction has got to.
 	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
-	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// effect, as [from, to) over instants, not days: EffectiveTo is nil while
+	// it still is in effect. Both are nil
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
@@ -11942,11 +11988,15 @@ func (r *RequestRepo) GetVersion(ctx context.Context, requestId string, version 
 	return raw.asVersion()
 }
 
-// AsOf reads the version of a Request that was in effect on a date.
-// Only applied versions have a period, so a draft or a rejected proposal is
-// never the answer. The periods abut and do not overlap, so a date before the
-// first version took effect reports pgx.ErrNoRows and any later one returns
-// exactly one version.
+// AsOf reads the version of a Request that was in effect at an
+// instant. Only applied versions have a period, so a draft or a rejected
+// proposal is never the answer. The periods abut and do not overlap, so a time
+// before the first version took effect reports pgx.ErrNoRows and any later one
+// returns exactly one version.
+//
+// on is compared as given, to the microsecond a timestamptz keeps. Asking by day
+// means passing that day's start in the zone the day is reckoned in: there is
+// no date overload, because sdm would have to pick the zone to offer one.
 func (r *RequestRepo) AsOf(ctx context.Context, requestId string, on time.Time) (*RequestVersion, error) {
 	var raw requestVersionRow
 	if err := r.db.QueryRow(ctx, getRequestAsOfSQL, requestId, on).Scan(raw.dests()...); err != nil {
@@ -12552,27 +12602,32 @@ RETURNING version;`
    AND version = $2
    AND version_status = 'EFFECTIVE';`
 
-	// Takes a draft into effect, and returns the date it takes effect from: the
-	// date the step named, else the date the proposal asked for, else today. The
-	// applier's own date wins so that replaying a chain writes the dates the
-	// events carry rather than the day the replay happens to run on, which is
-	// what lets two organisations that have seen the same events hold the same
-	// periods.
+	// Takes a draft into effect, and returns the instant it takes effect from:
+	// the one the step named, else the one the proposal asked for, else now. It
+	// is stored as given — nothing is rounded to a day — so two versions taking
+	// effect on the same day hold two real periods.
 	//
-	// Returning the date is what the next statement needs: the version this one
+	// The applier's own instant wins so that replaying a chain writes the times
+	// the events carry rather than the moment the replay happens to run, which
+	// is what lets two organisations that have seen the same events hold the
+	// same periods. now() is the transaction's timestamp, so the promotion and
+	// the supersede that closes the outgoing period read the identical instant.
+	//
+	// Returning it is what the next statement needs: the version this one
 	// replaces is closed exactly where this one opens.
 	promoteRequestDocumentsVersionSQL = `UPDATE requestdocumentss_history
    SET version_status = 'EFFECTIVE',
-       effective_from = COALESCE($3::date, effective_from, CURRENT_DATE)
+       effective_from = COALESCE($3::timestamptz, effective_from, now())
  WHERE request_id = $1
    AND version = $2
    AND version_status = 'DRAFT'
 RETURNING effective_from;`
 
 	// Retires the version that was in effect, closing its period where the new
-	// one opens. The periods are half-open, so a date is covered by exactly one
-	// version and AsOf has exactly one answer. Affects no rows for the first
-	// version of an object, which replaces nothing.
+	// one opens — the instant the statement above returned, not a second clock
+	// reading. The periods are half-open, so an instant is covered by exactly
+	// one version and AsOf has exactly one answer. Affects no rows for the
+	// first version of an object, which replaces nothing.
 	supersedeRequestDocumentsVersionSQL = `UPDATE requestdocumentss_history
    SET version_status = 'SUPERSEDED', effective_to = $3
  WHERE request_id = $1
@@ -12644,11 +12699,11 @@ SELECT h.request_id, h.document_refs, h.submitted_by, h.state, h.version
  WHERE h.request_id = $1
  ORDER BY h.version;`
 
-	// The version of one RequestDocuments that was in effect on a given date.
+	// The version of one RequestDocuments that was in effect at a given instant.
 	// Only a version that took effect has a period, so drafts and rejected
-	// versions are not candidates. The periods abut and do not overlap, so a
-	// date before the first version returns nothing and any later date returns
-	// exactly one row.
+	// versions are not candidates. The periods abut and do not overlap, so an
+	// instant before the first version returns nothing and any later one
+	// returns exactly one row.
 	getRequestDocumentsAsOfSQL = `SELECT h.request_id,
        h.version,
        h.base_version,
@@ -12846,7 +12901,8 @@ type RequestDocumentsVersion struct {
 	// nothing about where a transaction has got to.
 	VersionStatus sdm.VersionStatus
 	// EffectiveFrom and EffectiveTo bound the period this version was in
-	// effect, as [from, to): EffectiveTo is nil while it still is. Both are nil
+	// effect, as [from, to) over instants, not days: EffectiveTo is nil while
+	// it still is in effect. Both are nil
 	// until the version is applied.
 	EffectiveFrom *time.Time
 	EffectiveTo   *time.Time
@@ -13917,11 +13973,15 @@ func (r *RequestDocumentsRepo) GetVersion(ctx context.Context, requestId string,
 	return raw.asVersion()
 }
 
-// AsOf reads the version of a RequestDocuments that was in effect on a date.
-// Only applied versions have a period, so a draft or a rejected proposal is
-// never the answer. The periods abut and do not overlap, so a date before the
-// first version took effect reports pgx.ErrNoRows and any later one returns
-// exactly one version.
+// AsOf reads the version of a RequestDocuments that was in effect at an
+// instant. Only applied versions have a period, so a draft or a rejected
+// proposal is never the answer. The periods abut and do not overlap, so a time
+// before the first version took effect reports pgx.ErrNoRows and any later one
+// returns exactly one version.
+//
+// on is compared as given, to the microsecond a timestamptz keeps. Asking by day
+// means passing that day's start in the zone the day is reckoned in: there is
+// no date overload, because sdm would have to pick the zone to offer one.
 func (r *RequestDocumentsRepo) AsOf(ctx context.Context, requestId string, on time.Time) (*RequestDocumentsVersion, error) {
 	var raw requestDocumentsVersionRow
 	if err := r.db.QueryRow(ctx, getRequestDocumentsAsOfSQL, requestId, on).Scan(raw.dests()...); err != nil {
